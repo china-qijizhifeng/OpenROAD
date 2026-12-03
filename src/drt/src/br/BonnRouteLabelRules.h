@@ -12,17 +12,17 @@
 #include <cstdint>
 #include <vector>
 
-#include "br/BonnRouteDR.h"
 #include "br/BrCore.h"
+#include "br/BrDRInternal.h"
 #include "br/BrSameNetLabels.h"
 
 namespace drt {
 
-class BonnRouteDR::LabelRules final : public br::SameNetLabelRules
+class BonnRouteDRImpl::LabelRules final : public br::SameNetLabelRules
 {
  public:
   // `valid`: the legal access options per term of the connect call.
-  LabelRules(const BonnRouteDR& router,
+  LabelRules(const BonnRouteDRImpl& router,
              const NetData& net,
              const std::vector<std::vector<char>>& valid);
 
@@ -49,7 +49,7 @@ class BonnRouteDR::LabelRules final : public br::SameNetLabelRules
   template <typename Sink>
   void placeOption(const AccessOption& option, Sink&& sink);
 
-  const BonnRouteDR& router_;
+  const BonnRouteDRImpl& router_;
   const NetData& net_;
   const std::vector<std::vector<char>>* source_valid_;
   const br::SearchRequest* request_ = nullptr;
