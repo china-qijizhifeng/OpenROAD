@@ -3,9 +3,11 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "odb/db.h"
@@ -94,8 +96,20 @@ class GDSWriter
   /** Writes a Text Presentation to _file */
   void writeTextPres(const dbGDSTextPres& pres);
 
+  void flushBuffer();
+  void writeBytes(const void* data, size_t len);
+  void writeRecordHeader(uint16_t length, RecordType type, DataType data_type);
+  void writeNoDataRecord(RecordType type);
+  void writeInt16Record(RecordType type, int16_t value);
+  void writeInt32Record(RecordType type, int32_t value);
+  void writeReal8Record(RecordType type, double value);
+  void writeStringRecord(RecordType type, std::string_view str);
+  void writeXYData(const Point* points, size_t count);
+
   /** Output filestream */
   std::ofstream file_;
+  /** Large write buffer to avoid per-integer stream writes */
+  std::vector<char> out_buf_;
   /** Current dbGDSLib object */
   dbGDSLib* lib_{nullptr};
 

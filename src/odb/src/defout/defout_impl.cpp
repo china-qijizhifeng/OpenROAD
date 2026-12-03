@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -19,9 +21,15 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 #include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "odb/PtrSetMap.h"
 #include "odb/db.h"
@@ -67,11 +75,95 @@ static const int max_name_length = 256;
 template <typename T>
 std::vector<T*> sortedSet(dbSet<T>& to_sort)
 {
-  std::vector<T*> sorted(to_sort.begin(), to_sort.end());
-  std::sort(sorted.begin(), sorted.end(), [](T* a, T* b) {
-    return a->getName() < b->getName();
-  });
+  struct NamedObj
+  {
+    const char* name;
+    T* obj;
+  };
+  std::vector<NamedObj> named;
+  named.reserve(to_sort.size());
+  for (T* obj : to_sort) {
+    named.push_back({obj->getConstName(), obj});
+  }
+  std::sort(
+      named.begin(), named.end(), [](const NamedObj& a, const NamedObj& b) {
+        return std::strcmp(a.name, b.name) < 0;
+      });
+  std::vector<T*> sorted;
+  sorted.reserve(named.size());
+  for (const NamedObj& entry : named) {
+    sorted.push_back(entry.obj);
+  }
   return sorted;
+}
+
+inline void appendInt(std::string& out, int value)
+{
+  char buf[16];
+  auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+  out.append(buf, static_cast<size_t>(ptr - buf));
+}
+
+inline void appendUInt(std::string& out, uint32_t value)
+{
+  char buf[16];
+  auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+  out.append(buf, static_cast<size_t>(ptr - buf));
+}
+
+template <typename Item, typename FormatFn>
+void writeFormattedChunks(std::ostream& out,
+                          const std::vector<Item>& items,
+                          size_t est_bytes_per_item,
+                          FormatFn&& format_item)
+{
+  const size_t n = items.size();
+  if (n == 0) {
+    return;
+  }
+
+  constexpr size_t kMinParallelItems = 2048;
+  size_t num_chunks = 1;
+#ifdef _OPENMP
+  const int max_threads = omp_get_max_threads();
+  if (max_threads > 1 && n >= kMinParallelItems) {
+    num_chunks = std::min<size_t>(static_cast<size_t>(max_threads) * 4,
+                                  (n + 511) / 512);
+  }
+#endif
+
+  if (num_chunks <= 1) {
+    std::string buf;
+    buf.reserve(n * est_bytes_per_item);
+    for (size_t i = 0; i < n; ++i) {
+      format_item(items[i], buf);
+    }
+    out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+    return;
+  }
+
+  std::vector<std::string> chunks(num_chunks);
+  const size_t chunk_size = (n + num_chunks - 1) / num_chunks;
+
+#pragma omp parallel for schedule(dynamic, 1)
+  for (size_t c = 0; c < num_chunks; ++c) {
+    const size_t begin = c * chunk_size;
+    if (begin >= n) {
+      continue;
+    }
+    const size_t end = std::min(n, begin + chunk_size);
+    std::string& buf = chunks[c];
+    buf.reserve((end - begin) * est_bytes_per_item);
+    for (size_t i = begin; i < end; ++i) {
+      format_item(items[i], buf);
+    }
+  }
+
+  for (const std::string& buf : chunks) {
+    if (!buf.empty()) {
+      out.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+    }
+  }
 }
 
 const char* defOrient(const dbOrientType& orient)
@@ -495,23 +587,24 @@ void DefOut::Impl::writeInsts(dbBlock* block)
 
   auto sorted_insts = sortedSet(insts);
 
-  int inst_cnt = 0;
-  for (dbInst* inst : sorted_insts) {
-    if (_select_inst_map && !(*_select_inst_map)[inst]) {
-      continue;
+  std::vector<dbInst*> selected_insts;
+  const std::vector<dbInst*>* insts_to_write = &sorted_insts;
+  if (_select_inst_map) {
+    selected_insts.reserve(sorted_insts.size());
+    for (dbInst* inst : sorted_insts) {
+      if ((*_select_inst_map)[inst]) {
+        selected_insts.push_back(inst);
+      }
     }
-    inst_cnt++;
+    insts_to_write = &selected_insts;
   }
 
-  *_out << "COMPONENTS " << inst_cnt << " ;\n";
+  *_out << "COMPONENTS " << insts_to_write->size() << " ;\n";
 
-  // Sort the components for consistent output
-  for (dbInst* inst : sorted_insts) {
-    if (_select_inst_map && !(*_select_inst_map)[inst]) {
-      continue;
-    }
-    writeInst(inst);
-  }
+  writeFormattedChunks(
+      *_out, *insts_to_write, 96, [this](dbInst* inst, std::string& buf) {
+        formatInst(inst, buf);
+      });
 
   *_out << "END COMPONENTS\n";
 }
@@ -602,12 +695,14 @@ void DefOut::Impl::writeLayerRule(dbTechLayerRule* rule)
   *_out << "\n";
 }
 
-void DefOut::Impl::writeInst(dbInst* inst)
+void DefOut::Impl::formatInst(dbInst* inst, std::string& out) const
 {
   dbMaster* master = inst->getMaster();
-  std::string mname = master->getName();
 
-  *_out << "    - " << inst->getName() << " " << mname;
+  out.append("    - ");
+  out.append(inst->getConstName());
+  out.push_back(' ');
+  out.append(master->getConstName());
 
   dbSourceType source = inst->getSourceType();
 
@@ -616,19 +711,19 @@ void DefOut::Impl::writeInst(dbInst* inst)
       break;
 
     case dbSourceType::NETLIST:
-      *_out << " + SOURCE NETLIST";
+      out.append(" + SOURCE NETLIST");
       break;
 
     case dbSourceType::DIST:
-      *_out << " + SOURCE DIST";
+      out.append(" + SOURCE DIST");
       break;
 
     case dbSourceType::USER:
-      *_out << " + SOURCE USER";
+      out.append(" + SOURCE USER");
       break;
 
     case dbSourceType::TIMING:
-      *_out << " + SOURCE TIMING";
+      out.append(" + SOURCE TIMING");
       break;
 
     case dbSourceType::TEST:
@@ -648,44 +743,60 @@ void DefOut::Impl::writeInst(dbInst* inst)
       break;
 
     case dbPlacementStatus::UNPLACED: {
-      *_out << " + UNPLACED";
+      out.append(" + UNPLACED");
       break;
     }
 
     case dbPlacementStatus::SUGGESTED:
     case dbPlacementStatus::PLACED: {
-      *_out << " + PLACED ( " << x << " " << y << " ) " << orient;
+      out.append(" + PLACED ( ");
+      appendInt(out, x);
+      out.push_back(' ');
+      appendInt(out, y);
+      out.append(" ) ");
+      out.append(orient);
       break;
     }
 
     case dbPlacementStatus::LOCKED:
     case dbPlacementStatus::FIRM: {
-      *_out << " + FIXED ( " << x << " " << y << " ) " << orient;
+      out.append(" + FIXED ( ");
+      appendInt(out, x);
+      out.push_back(' ');
+      appendInt(out, y);
+      out.append(" ) ");
+      out.append(orient);
       break;
     }
 
     case dbPlacementStatus::COVER: {
-      *_out << " + COVER ( " << x << " " << y << " ) " << orient;
+      out.append(" + COVER ( ");
+      appendInt(out, x);
+      out.push_back(' ');
+      appendInt(out, y);
+      out.append(" ) ");
+      out.append(orient);
       break;
     }
   }
 
   if (inst->getWeight() != 0) {
-    *_out << " + WEIGHT " << inst->getWeight();
+    out.append(" + WEIGHT ");
+    appendInt(out, inst->getWeight());
   }
 
   dbRegion* region = inst->getRegion();
 
   if (region) {
     if (!region->getBoundaries().empty()) {
-      std::string rname = region->getName();
-      *_out << " + REGION " << rname;
+      out.append(" + REGION ");
+      out.append(region->getName());
     }
   }
 
   if (hasProperties(inst, COMPONENT)) {
-    *_out << " + PROPERTY ";
-    writeProperties(inst);
+    out.append(" + PROPERTY ");
+    formatProperties(inst, out);
   }
 
   if (_version >= DefOut::DEF_5_6) {
@@ -697,12 +808,21 @@ void DefOut::Impl::writeInst(dbInst* inst)
       int right = defdist(box->xMax());
       int top = defdist(box->yMax());
 
-      *_out << " + HALO " << (box->isSoft() ? "SOFT " : "") << left << " "
-            << bottom << " " << right << " " << top;
+      out.append(" + HALO ");
+      if (box->isSoft()) {
+        out.append("SOFT ");
+      }
+      appendInt(out, left);
+      out.push_back(' ');
+      appendInt(out, bottom);
+      out.push_back(' ');
+      appendInt(out, right);
+      out.push_back(' ');
+      appendInt(out, top);
     }
   }
 
-  *_out << " ;\n";
+  out.append(" ;\n");
 }
 
 void DefOut::Impl::writeBTerms(dbBlock* block)
@@ -1253,6 +1373,40 @@ void DefOut::Impl::writeBlockages(dbBlock* block)
   }
 }
 
+void DefOut::Impl::formatFill(dbFill* fill, std::string& out) const
+{
+  out.append("    - LAYER ");
+  out.append(fill->getTechLayer()->getConstName());
+
+  uint32_t mask = fill->maskNumber();
+  if (mask != 0) {
+    out.append(" + MASK ");
+    appendUInt(out, mask);
+  }
+
+  if (fill->needsOPC()) {
+    out.append(" + OPC");
+  }
+
+  Rect r;
+  fill->getRect(r);
+
+  int x1 = defdist(r.xMin());
+  int y1 = defdist(r.yMin());
+  int x2 = defdist(r.xMax());
+  int y2 = defdist(r.yMax());
+
+  out.append(" RECT ( ");
+  appendInt(out, x1);
+  out.push_back(' ');
+  appendInt(out, y1);
+  out.append(" ) ( ");
+  appendInt(out, x2);
+  out.push_back(' ');
+  appendInt(out, y2);
+  out.append(" ) ;\n");
+}
+
 void DefOut::Impl::writeFills(dbBlock* block)
 {
   dbSet<dbFill> fills = block->getFills();
@@ -1264,29 +1418,16 @@ void DefOut::Impl::writeFills(dbBlock* block)
 
   *_out << "FILLS " << num_fills << " ;\n";
 
+  std::vector<dbFill*> fill_vec;
+  fill_vec.reserve(num_fills);
   for (dbFill* fill : fills) {
-    *_out << "    - LAYER " << fill->getTechLayer()->getName();
-
-    uint32_t mask = fill->maskNumber();
-    if (mask != 0) {
-      *_out << " + MASK " << mask;
-    }
-
-    if (fill->needsOPC()) {
-      *_out << " + OPC";
-    }
-
-    Rect r;
-    fill->getRect(r);
-
-    int x1 = defdist(r.xMin());
-    int y1 = defdist(r.yMin());
-    int x2 = defdist(r.xMax());
-    int y2 = defdist(r.yMax());
-
-    *_out << " RECT ( " << x1 << " " << y1 << " ) ( " << x2 << " " << y2
-          << " ) ;\n";
+    fill_vec.push_back(fill);
   }
+
+  writeFormattedChunks(
+      *_out, fill_vec, 64, [this](dbFill* fill, std::string& buf) {
+        formatFill(fill, buf);
+      });
 
   *_out << "END FILLS\n";
 }
@@ -1295,21 +1436,11 @@ void DefOut::Impl::writeNets(dbBlock* block)
 {
   dbSet<dbNet> nets = block->getNets();
 
-  int net_cnt = 0;
-  int snet_cnt = 0;
-
-  dbSet<dbNet>::iterator itr;
-  dbMap<dbNet, char> regular_net(nets);
-
   auto sorted_nets = sortedSet(nets);
 
-  // Build map of mterm names and associated nets
-  std::unordered_map<std::string, odb::PtrSet<dbNet>> snet_term_map;
-  for (auto* inst : block->getInsts()) {
-    for (auto* iterm : inst->getITerms()) {
-      snet_term_map[iterm->getMTerm()->getName()].insert(iterm->getNet());
-    }
-  }
+  std::vector<dbNet*> special_nets;
+  std::vector<dbNet*> regular_nets;
+  regular_nets.reserve(sorted_nets.size());
 
   for (dbNet* net : sorted_nets) {
     if (_select_net_map) {
@@ -1319,59 +1450,74 @@ void DefOut::Impl::writeNets(dbBlock* block)
     }
 
     if (!net->isSpecial()) {
-      regular_net[net] = 1;
-      net_cnt++;
+      regular_nets.push_back(net);
     } else {
-      regular_net[net] = 0;
-      snet_cnt++;
+      special_nets.push_back(net);
 
       // Check for non-special iterms.
       for (dbITerm* iterm : net->getITerms()) {
         if (!iterm->isSpecial()) {
-          regular_net[net] = 1;
-          net_cnt++;
+          regular_nets.push_back(net);
           break;
         }
       }
     }
   }
 
-  if (snet_cnt > 0) {
-    *_out << "SPECIALNETS " << snet_cnt << " ;\n";
+  if (!special_nets.empty()) {
+    // Track whether each mterm name is connected to a single unique net across
+    // all instances (needed to decide wildcard "* <mterm>" emission).
+    struct NetTracker
+    {
+      dbNet* first_net{nullptr};
+      uint8_t count{0};
+    };
+    std::unordered_map<std::string_view, NetTracker> mterm_nets;
+    for (auto* inst : block->getInsts()) {
+      for (auto* iterm : inst->getITerms()) {
+        const std::string_view mname = iterm->getMTerm()->getConstName();
+        NetTracker& tracker = mterm_nets[mname];
+        dbNet* inet = iterm->getNet();
+        if (tracker.count == 0) {
+          tracker.first_net = inet;
+          tracker.count = 1;
+        } else if (tracker.count == 1 && tracker.first_net != inet) {
+          tracker.count = 2;
+        }
+      }
+    }
 
-    for (dbNet* net : sorted_nets) {
-      if (_select_net_map && !(*_select_net_map)[net]) {
-        continue;
+    std::unordered_set<std::string_view> wildcard_mterms;
+    for (const auto& [mname, tracker] : mterm_nets) {
+      if (tracker.count == 1) {
+        wildcard_mterms.insert(mname);
       }
-      if (net->isSpecial()) {
-        writeSNet(net, snet_term_map);
-      }
+    }
+
+    *_out << "SPECIALNETS " << special_nets.size() << " ;\n";
+
+    for (dbNet* net : special_nets) {
+      writeSNet(net, wildcard_mterms);
     }
 
     *_out << "END SPECIALNETS\n";
   }
 
-  *_out << "NETS " << net_cnt << " ;\n";
+  *_out << "NETS " << regular_nets.size() << " ;\n";
 
-  for (dbNet* net : sorted_nets) {
-    if (_select_net_map && !(*_select_net_map)[net]) {
-      continue;
-    }
-
-    if (regular_net[net] == 1) {
-      writeNet(net);
-    }
-  }
+  writeFormattedChunks(
+      *_out, regular_nets, 256, [this](dbNet* net, std::string& buf) {
+        formatNet(net, buf);
+      });
 
   *_out << "END NETS\n";
 }
 
 void DefOut::Impl::writeSNet(
     dbNet* net,
-    const std::unordered_map<std::string, odb::PtrSet<dbNet>>& snet_term_map)
+    const std::unordered_set<std::string_view>& wildcard_mterms)
 {
-  std::string nname = net->getName();
-  *_out << "    - " << nname;
+  *_out << "    - " << net->getConstName();
 
   int i = 0;
 
@@ -1379,7 +1525,7 @@ void DefOut::Impl::writeSNet(
     if ((++i & 7) == 0) {
       *_out << "\n    ";
     }
-    *_out << " ( PIN " << bterm->getName() << " )";
+    *_out << " ( PIN " << bterm->getConstName() << " )";
   }
 
   char ttname[max_name_length];
@@ -1392,11 +1538,7 @@ void DefOut::Impl::writeSNet(
     dbInst* inst = iterm->getInst();
     dbMTerm* mterm = iterm->getMTerm();
     char* mtname = mterm->getName(inst, &ttname[0]);
-    bool iswildcard = false;
-    if (snet_term_map.at(mterm->getName()).size() == 1) {
-      // mterm is unique to this net, so we can use wildcard
-      iswildcard = true;
-    }
+    bool iswildcard = wildcard_mterms.contains(mterm->getConstName());
     if (iswildcard) {
       if (wild_names.find(mtname) == wild_names.end()) {
         *_out << " ( * " << mtname << " )";
@@ -1405,19 +1547,15 @@ void DefOut::Impl::writeSNet(
       }
     } else {
       if ((++i & 7) == 0) {
-        std::string iname = inst->getName();
-        *_out << "\n      ( " << iname << " " << mtname << " )";
+        *_out << "\n      ( " << inst->getConstName() << " " << mtname << " )";
       } else {
-        std::string iname = inst->getName();
-        *_out << " ( " << iname << " " << mtname << " )";
+        *_out << " ( " << inst->getConstName() << " " << mtname << " )";
       }
     }
   }
 
   const char* sig_type = defSigType(net->getSigType());
   *_out << " + USE " << sig_type;
-
-  _non_default_rule = nullptr;
 
   for (dbSWire* swire : net->getSWires()) {
     writeSWire(swire);
@@ -1465,7 +1603,9 @@ void DefOut::Impl::writeSNet(
   *_out << " ;\n";
 }
 
-void DefOut::Impl::writeWire(dbWire* wire)
+void DefOut::Impl::formatWire(dbWire* wire,
+                              dbTechNonDefaultRule* non_default_rule,
+                              std::string& out) const
 {
   dbWireDecoder decode;
   dbTechLayer* layer;
@@ -1494,7 +1634,7 @@ void DefOut::Impl::writeWire(dbWire* wire)
         }
 
         layer = decode.getLayer();
-        const std::string lname = layer->getName();
+        const char* lname = layer->getConstName();
 
         dbWireType wire_type = decode.getWireType();
         if (wire->getNet()->getWireType() == dbWireType::FIXED) {
@@ -1502,13 +1642,17 @@ void DefOut::Impl::writeWire(dbWire* wire)
         }
 
         if ((path_cnt == 0) || (wire_type != prev_wire_type)) {
-          *_out << "\n      + " << wire_type.getString() << " " << lname;
+          out.append("\n      + ");
+          out.append(wire_type.getString());
+          out.push_back(' ');
+          out.append(lname);
         } else {
-          *_out << "\n      NEW " << lname;
+          out.append("\n      NEW ");
+          out.append(lname);
         }
 
-        if (_non_default_rule && (decode.peek() != dbWireDecoder::RULE)) {
-          *_out << " TAPER";
+        if (non_default_rule && (decode.peek() != dbWireDecoder::RULE)) {
+          out.append(" TAPER");
         }
 
         prev_wire_type = wire_type;
@@ -1526,11 +1670,15 @@ void DefOut::Impl::writeWire(dbWire* wire)
         y = defdist(y);
 
         if ((++point_cnt & 7) == 0) {
-          *_out << "\n    ";
+          out.append("\n    ");
         }
 
         if (virtual_point) {
-          *_out << " VIRTUAL ( " << x << " " << y << " )";
+          out.append(" VIRTUAL ( ");
+          appendInt(out, x);
+          out.push_back(' ');
+          appendInt(out, y);
+          out.append(" )");
           virtual_point = false;
           prev_x = x;
           prev_y = y;
@@ -1538,17 +1686,28 @@ void DefOut::Impl::writeWire(dbWire* wire)
           break;
         }
 
-        std::string mask_statement;
-        if (point_cnt % 2 == 0 && color) {
-          mask_statement = fmt::format("MASK {}", color.value());
-        }
-
         if (point_cnt == 1) {
-          *_out << " ( " << x << " " << y << " )";
+          out.append(" ( ");
+          appendInt(out, x);
+          out.push_back(' ');
+          appendInt(out, y);
+          out.append(" )");
         } else if (x == prev_x) {
-          *_out << mask_statement << " ( * " << y << " )";
+          if (point_cnt % 2 == 0 && color) {
+            out.append("MASK ");
+            appendUInt(out, color.value());
+          }
+          out.append(" ( * ");
+          appendInt(out, y);
+          out.append(" )");
         } else if (y == prev_y) {
-          *_out << mask_statement << " ( " << x << " * )";
+          if (point_cnt % 2 == 0 && color) {
+            out.append("MASK ");
+            appendUInt(out, color.value());
+          }
+          out.append(" ( ");
+          appendInt(out, x);
+          out.append(" * )");
         }
 
         prev_x = x;
@@ -1565,11 +1724,15 @@ void DefOut::Impl::writeWire(dbWire* wire)
         ext = defdist(ext);
 
         if ((++point_cnt & 7) == 0) {
-          *_out << "\n    ";
+          out.append("\n    ");
         }
 
         if (virtual_point) {
-          *_out << " VIRTUAL ( " << x << " " << y << " )";
+          out.append(" VIRTUAL ( ");
+          appendInt(out, x);
+          out.push_back(' ');
+          appendInt(out, y);
+          out.append(" )");
           virtual_point = false;
           prev_x = x;
           prev_y = y;
@@ -1578,13 +1741,29 @@ void DefOut::Impl::writeWire(dbWire* wire)
         }
 
         if (point_cnt == 1) {
-          *_out << " ( " << x << " " << y << " " << ext << " )";
+          out.append(" ( ");
+          appendInt(out, x);
+          out.push_back(' ');
+          appendInt(out, y);
+          out.push_back(' ');
+          appendInt(out, ext);
+          out.append(" )");
         } else if ((x == prev_x) && (y == prev_y)) {
-          *_out << " ( * * " << ext << " )";
+          out.append(" ( * * ");
+          appendInt(out, ext);
+          out.append(" )");
         } else if (x == prev_x) {
-          *_out << " ( * " << y << " " << ext << " )";
+          out.append(" ( * ");
+          appendInt(out, y);
+          out.push_back(' ');
+          appendInt(out, ext);
+          out.append(" )");
         } else if (y == prev_y) {
-          *_out << " ( " << x << " * " << ext << " )";
+          out.append(" ( ");
+          appendInt(out, x);
+          out.append(" * ");
+          appendInt(out, ext);
+          out.append(" )");
         }
 
         prev_x = x;
@@ -1595,53 +1774,49 @@ void DefOut::Impl::writeWire(dbWire* wire)
 
       case dbWireDecoder::VIA: {
         if ((++point_cnt & 7) == 0) {
-          *_out << "\n    ";
+          out.append("\n    ");
         }
 
         dbVia* via = decode.getVia();
 
-        std::string via_mask_statement;
+        out.push_back(' ');
         if ((_version >= DefOut::DEF_5_8) && viacolor) {
-          via_mask_statement = fmt::format("MASK {}{}{} ",
-                                           viacolor.value().top_color,
-                                           viacolor.value().cut_color,
-                                           viacolor.value().bottom_color);
+          out.append("MASK ");
+          appendUInt(out, viacolor.value().top_color);
+          appendUInt(out, viacolor.value().cut_color);
+          appendUInt(out, viacolor.value().bottom_color);
+          out.push_back(' ');
         }
 
         if ((_version >= DefOut::DEF_5_6) && via->isViaRotated()) {
-          std::string vname;
-
-          if (via->getTechVia()) {
-            vname = via->getTechVia()->getName();
-          } else {
-            vname = via->getBlockVia()->getName();
-          }
-
-          *_out << " " << via_mask_statement << vname << " "
-                << defOrient(via->getOrient());
+          const char* vname = via->getTechVia()
+                                  ? via->getTechVia()->getConstName()
+                                  : via->getBlockVia()->getConstName();
+          out.append(vname);
+          out.push_back(' ');
+          out.append(defOrient(via->getOrient()));
         } else {
-          std::string vname = via->getName();
-          *_out << " " << via_mask_statement << vname;
+          out.append(via->getConstName());
         }
         break;
       }
 
       case dbWireDecoder::TECH_VIA: {
         if ((++point_cnt & 7) == 0) {
-          *_out << "\n    ";
+          out.append("\n    ");
         }
 
-        std::string via_mask_statement;
+        out.push_back(' ');
         if ((_version >= DefOut::DEF_5_8) && viacolor) {
-          via_mask_statement = fmt::format("MASK {}{}{} ",
-                                           viacolor.value().top_color,
-                                           viacolor.value().cut_color,
-                                           viacolor.value().bottom_color);
+          out.append("MASK ");
+          appendUInt(out, viacolor.value().top_color);
+          appendUInt(out, viacolor.value().cut_color);
+          appendUInt(out, viacolor.value().bottom_color);
+          out.push_back(' ');
         }
 
         dbTechVia* via = decode.getTechVia();
-        std::string vname = via->getName();
-        *_out << " " << via_mask_statement << vname;
+        out.append(via->getConstName());
         break;
       }
 
@@ -1654,12 +1829,10 @@ void DefOut::Impl::writeWire(dbWire* wire)
           dbTechLayerRule* rule = decode.getRule();
           dbTechNonDefaultRule* taper_rule = rule->getNonDefaultRule();
 
-          if (_non_default_rule == nullptr) {
-            std::string name = taper_rule->getName();
-            *_out << " TAPERRULE " << name << " ";
-          } else if (_non_default_rule != taper_rule) {
-            std::string name = taper_rule->getName();
-            *_out << " TAPERRULE " << name << " ";
+          if (non_default_rule == nullptr || non_default_rule != taper_rule) {
+            out.append(" TAPERRULE ");
+            out.append(taper_rule->getConstName());
+            out.push_back(' ');
           }
         }
         break;
@@ -1667,7 +1840,7 @@ void DefOut::Impl::writeWire(dbWire* wire)
 
       case dbWireDecoder::RECT: {
         if ((++point_cnt & 7) == 0) {
-          *_out << "\n    ";
+          out.append("\n    ");
         }
 
         int deltaX1;
@@ -1680,13 +1853,20 @@ void DefOut::Impl::writeWire(dbWire* wire)
         deltaX2 = defdist(deltaX2);
         deltaY2 = defdist(deltaY2);
         if (color.has_value()) {
-          *_out << " RECT MASK " << color.value() << " ( " << deltaX1 << " "
-                << deltaY1 << " " << deltaX2 << " " << deltaY2 << " ) ";
-
+          out.append(" RECT MASK ");
+          out.push_back(static_cast<char>(color.value()));
+          out.append(" ( ");
         } else {
-          *_out << " RECT ( " << deltaX1 << " " << deltaY1 << " " << deltaX2
-                << " " << deltaY2 << " ) ";
+          out.append(" RECT ( ");
         }
+        appendInt(out, deltaX1);
+        out.push_back(' ');
+        appendInt(out, deltaY1);
+        out.push_back(' ');
+        appendInt(out, deltaX2);
+        out.push_back(' ');
+        appendInt(out, deltaY2);
+        out.append(" ) ");
         break;
       }
 
@@ -1886,10 +2066,10 @@ void DefOut::Impl::writeSpecialPath(dbSBox* box)
   *_out << " ( " << defdist(x2) << " " << defdist(y2) << " )";
 }
 
-void DefOut::Impl::writeNet(dbNet* net)
+void DefOut::Impl::formatNet(dbNet* net, std::string& out) const
 {
-  std::string nname = net->getName();
-  *_out << "    - " << nname;
+  out.append("    - ");
+  out.append(net->getConstName());
 
   char ttname[max_name_length];
   int i = 0;
@@ -1897,9 +2077,11 @@ void DefOut::Impl::writeNet(dbNet* net)
   for (dbBTerm* bterm : net->getBTerms()) {
     const char* pin_name = bterm->getConstName();
     if ((++i & 7) == 0) {
-      *_out << "\n     ";
+      out.append("\n     ");
     }
-    *_out << " ( PIN " << pin_name << " )";
+    out.append(" ( PIN ");
+    out.append(pin_name);
+    out.append(" )");
   }
 
   for (dbITerm* iterm : net->getITerms()) {
@@ -1912,35 +2094,39 @@ void DefOut::Impl::writeNet(dbNet* net)
       continue;  // for power nets in regular net section, tie-lo/hi
     }
     dbMTerm* mterm = iterm->getMTerm();
-    // std::string mtname = mterm->getName();
     char* mtname = mterm->getName(inst, &ttname[0]);
 
     if ((++i & 7) == 0) {
-      *_out << "\n     ";
+      out.append("\n     ");
     }
 
-    std::string iname = inst->getName();
-    *_out << " ( " << iname << " " << mtname << " )";
+    out.append(" ( ");
+    out.append(inst->getConstName());
+    out.push_back(' ');
+    out.append(mtname);
+    out.append(" )");
   }
 
   if (net->getXTalkClass() != 0) {
-    *_out << " + XTALK " << net->getXTalkClass();
+    out.append(" + XTALK ");
+    appendInt(out, net->getXTalkClass());
   }
 
   const char* sig_type = defSigType(net->getSigType());
-  *_out << " + USE " << sig_type;
+  out.append(" + USE ");
+  out.append(sig_type);
 
-  _non_default_rule = net->getNonDefaultRule();
+  dbTechNonDefaultRule* non_default_rule = net->getNonDefaultRule();
 
-  if (_non_default_rule) {
-    std::string n = _non_default_rule->getName();
-    *_out << " + NONDEFAULTRULE " << n;
+  if (non_default_rule) {
+    out.append(" + NONDEFAULTRULE ");
+    out.append(non_default_rule->getConstName());
   }
 
   dbWire* wire = net->getWire();
 
   if (wire) {
-    writeWire(wire);
+    formatWire(wire, non_default_rule, out);
   }
 
   dbSourceType source = net->getSourceType();
@@ -1950,40 +2136,41 @@ void DefOut::Impl::writeNet(dbNet* net)
       break;
 
     case dbSourceType::NETLIST:
-      *_out << " + SOURCE NETLIST";
+      out.append(" + SOURCE NETLIST");
       break;
 
     case dbSourceType::DIST:
-      *_out << " + SOURCE DIST";
+      out.append(" + SOURCE DIST");
       break;
 
     case dbSourceType::USER:
-      *_out << " + SOURCE USER";
+      out.append(" + SOURCE USER");
       break;
 
     case dbSourceType::TIMING:
-      *_out << " + SOURCE TIMING";
+      out.append(" + SOURCE TIMING");
       break;
 
     case dbSourceType::TEST:
-      *_out << " + SOURCE TEST";
+      out.append(" + SOURCE TEST");
       break;
   }
 
   if (net->hasFixedBump()) {
-    *_out << " + FIXEDBUMP";
+    out.append(" + FIXEDBUMP");
   }
 
   if (net->getWeight() != 1) {
-    *_out << " + WEIGHT " << net->getWeight();
+    out.append(" + WEIGHT ");
+    appendInt(out, net->getWeight());
   }
 
   if (hasProperties(net, NET)) {
-    *_out << " + PROPERTY ";
-    writeProperties(net);
+    out.append(" + PROPERTY ");
+    formatProperties(net, out);
   }
 
-  *_out << " ;\n";
+  out.append(" ;\n");
 }
 
 //
@@ -2071,6 +2258,52 @@ void DefOut::Impl::writePropertyDefinitions(dbBlock* block)
   *_out << "END PROPERTYDEFINITIONS\n";
 }
 
+void DefOut::Impl::formatPropValue(dbProperty* prop, std::string& out) const
+{
+  switch (prop->getType()) {
+    case dbProperty::STRING_PROP: {
+      dbStringProperty* p = (dbStringProperty*) prop;
+      out.push_back('"');
+      out.append(p->getValue());
+      out.append("\" ");
+      break;
+    }
+
+    case dbProperty::INT_PROP: {
+      dbIntProperty* p = (dbIntProperty*) prop;
+      appendInt(out, p->getValue());
+      out.push_back(' ');
+      break;
+    }
+
+    case dbProperty::DOUBLE_PROP: {
+      dbDoubleProperty* p = (dbDoubleProperty*) prop;
+      double v = p->getValue();
+      out.append(fmt::format("{:g} ", v));
+      break;
+    }
+
+    default:
+      break;
+  }
+}
+
+void DefOut::Impl::formatProperties(dbObject* object, std::string& out) const
+{
+  int cnt = 0;
+
+  for (dbProperty* prop : dbProperty::getProperties(object)) {
+    if (cnt && ((cnt & 3) == 0)) {
+      out.append("\n    ");
+    }
+
+    out.append(prop->getName());
+    out.push_back(' ');
+    formatPropValue(prop, out);
+    ++cnt;
+  }
+}
+
 void DefOut::Impl::writePropValue(dbProperty* prop)
 {
   switch (prop->getType()) {
@@ -2116,8 +2349,11 @@ void DefOut::Impl::writeProperties(dbObject* object)
   }
 }
 
-bool DefOut::Impl::hasProperties(dbObject* object, ObjType type)
+bool DefOut::Impl::hasProperties(dbObject* object, ObjType type) const
 {
+  if (_prop_defs[type].empty()) {
+    return false;
+  }
   for (dbProperty* prop : dbProperty::getProperties(object)) {
     std::string name = prop->getName();
 

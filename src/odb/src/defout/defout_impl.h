@@ -9,7 +9,9 @@
 #include <ostream>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "odb/PtrSetMap.h"
 #include "odb/db.h"
@@ -58,9 +60,12 @@ class DefOut::Impl
     SPECIALNET
   };
 
-  int defdist(int value) { return (int) (((double) value) * _dist_factor); }
+  int defdist(int value) const
+  {
+    return (int) (((double) value) * _dist_factor);
+  }
 
-  int defdist(uint32_t value)
+  int defdist(uint32_t value) const
   {
     return (uint32_t) (((double) value) * _dist_factor);
   }
@@ -76,7 +81,6 @@ class DefOut::Impl
   void writeNonDefaultRules(dbBlock* block);
   void writeNonDefaultRule(dbTechNonDefaultRule* rule);
   void writeLayerRule(dbTechLayerRule* rule);
-  void writeInst(dbInst* inst);
   void writeBTerms(dbBlock* block);
   void writeBTerm(dbBTerm* bterm);
   void writeBPin(dbBPin* bpin, int n);
@@ -86,17 +90,23 @@ class DefOut::Impl
   void writeBlockages(dbBlock* block);
   void writeFills(dbBlock* block);
   void writeNets(dbBlock* block);
-  void writeNet(dbNet* net);
-  void writeSNet(
-      dbNet* net,
-      const std::unordered_map<std::string, odb::PtrSet<dbNet>>& snet_term_map);
-  void writeWire(dbWire* wire);
+  void writeSNet(dbNet* net,
+                 const std::unordered_set<std::string_view>& wildcard_mterms);
   void writeSWire(dbSWire* wire);
   void writeSpecialPath(dbSBox* box);
   void writePropValue(dbProperty* prop);
   void writeProperties(dbObject* object);
   void writePinProperties(dbBlock* block);
-  bool hasProperties(dbObject* object, ObjType type);
+  bool hasProperties(dbObject* object, ObjType type) const;
+
+  void formatInst(dbInst* inst, std::string& out) const;
+  void formatFill(dbFill* fill, std::string& out) const;
+  void formatNet(dbNet* net, std::string& out) const;
+  void formatWire(dbWire* wire,
+                  dbTechNonDefaultRule* non_default_rule,
+                  std::string& out) const;
+  void formatPropValue(dbProperty* prop, std::string& out) const;
+  void formatProperties(dbObject* object, std::string& out) const;
 
   double _dist_factor{0};
   std::ostream* _out{nullptr};
@@ -104,7 +114,6 @@ class DefOut::Impl
   std::list<dbInst*> _select_inst_list;
   dbMap<dbNet, char>* _select_net_map{nullptr};
   dbMap<dbInst, char>* _select_inst_map{nullptr};
-  dbTechNonDefaultRule* _non_default_rule{nullptr};
   DefOut::Version _version{DefOut::DEF_5_8};
   std::map<std::string, bool> _prop_defs[9];
   utl::Logger* _logger;

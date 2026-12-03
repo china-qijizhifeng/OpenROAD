@@ -19,9 +19,11 @@ cc_library(
     includes = [
         "../../include",
     ],
+    copts = ["-fopenmp"],
     deps = [
         "//src/odb/src/db",
         "//src/utl",
+        "@openmp",
     ],
 )
 

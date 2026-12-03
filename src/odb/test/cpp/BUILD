@@ -92,6 +92,22 @@ cc_test(
 )
 
 cc_test(
+    name = "TestDefOut",
+    srcs = ["TestDefOut.cpp"],
+    copts = ["-fopenmp"],
+    deps = [
+        "//src/odb/src/db",
+        "//src/odb/src/defout",
+        "//src/odb/src/gdsin",
+        "//src/odb/src/gdsout",
+        "//src/utl",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+        "@openmp",
+    ],
+)
+
+cc_test(
     name = "TestGCellGrid",
     srcs = ["TestGCellGrid.cpp"],
     deps = [

@@ -9,10 +9,14 @@
 #include <endian.h>
 #endif
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "odb/db.h"
@@ -25,18 +29,125 @@ namespace odb::gds {
 
 using utl::ODB;
 
+namespace {
+constexpr size_t kBufferCapacity = 1U << 20;  // 1 MiB write buffer
+}  // namespace
+
 GDSWriter::GDSWriter(utl::Logger* logger) : logger_(logger)
 {
+}
+
+void GDSWriter::flushBuffer()
+{
+  if (!out_buf_.empty()) {
+    file_.write(out_buf_.data(), static_cast<std::streamsize>(out_buf_.size()));
+    out_buf_.clear();
+  }
+}
+
+void GDSWriter::writeBytes(const void* data, size_t len)
+{
+  if (len == 0) {
+    return;
+  }
+  if (out_buf_.size() + len > kBufferCapacity) {
+    flushBuffer();
+    if (len >= kBufferCapacity) {
+      file_.write(static_cast<const char*>(data),
+                  static_cast<std::streamsize>(len));
+      return;
+    }
+  }
+  const auto* bytes = static_cast<const char*>(data);
+  out_buf_.insert(out_buf_.end(), bytes, bytes + len);
+}
+
+void GDSWriter::writeRecordHeader(uint16_t length,
+                                  RecordType type,
+                                  DataType data_type)
+{
+  char hdr[4];
+  const uint16_t be_len = htobe16(length);
+  std::memcpy(hdr, &be_len, sizeof(be_len));
+  hdr[2] = static_cast<char>(fromRecordType(type));
+  hdr[3] = static_cast<char>(fromDataType(data_type));
+  writeBytes(hdr, sizeof(hdr));
+}
+
+void GDSWriter::writeNoDataRecord(RecordType type)
+{
+  writeRecordHeader(4, type, DataType::kNoData);
+}
+
+void GDSWriter::writeInt16Record(RecordType type, int16_t value)
+{
+  char buf[6];
+  const uint16_t be_len = htobe16(6);
+  const uint16_t be_val = htobe16(static_cast<uint16_t>(value));
+  std::memcpy(buf, &be_len, 2);
+  buf[2] = static_cast<char>(fromRecordType(type));
+  buf[3] = static_cast<char>(fromDataType(DataType::kInt2));
+  std::memcpy(buf + 4, &be_val, 2);
+  writeBytes(buf, sizeof(buf));
+}
+
+void GDSWriter::writeInt32Record(RecordType type, int32_t value)
+{
+  char buf[8];
+  const uint16_t be_len = htobe16(8);
+  const uint32_t be_val = htobe32(static_cast<uint32_t>(value));
+  std::memcpy(buf, &be_len, 2);
+  buf[2] = static_cast<char>(fromRecordType(type));
+  buf[3] = static_cast<char>(fromDataType(DataType::kInt4));
+  std::memcpy(buf + 4, &be_val, 4);
+  writeBytes(buf, sizeof(buf));
+}
+
+void GDSWriter::writeReal8Record(RecordType type, double value)
+{
+  char buf[12];
+  const uint16_t be_len = htobe16(12);
+  const uint64_t be_val = htobe64(double_to_real8(value));
+  std::memcpy(buf, &be_len, 2);
+  buf[2] = static_cast<char>(fromRecordType(type));
+  buf[3] = static_cast<char>(fromDataType(DataType::kReal8));
+  std::memcpy(buf + 4, &be_val, 8);
+  writeBytes(buf, sizeof(buf));
+}
+
+void GDSWriter::writeStringRecord(RecordType type, std::string_view str)
+{
+  writeRecordHeader(
+      static_cast<uint16_t>(4 + str.size()), type, DataType::kAsciiString);
+  writeBytes(str.data(), str.size());
+}
+
+void GDSWriter::writeXYData(const Point* points, size_t count)
+{
+  const size_t total_bytes = 4 + count * 8;
+  if (out_buf_.size() + total_bytes > kBufferCapacity) {
+    flushBuffer();
+  }
+  writeRecordHeader(
+      static_cast<uint16_t>(total_bytes), RecordType::XY, DataType::kInt4);
+  for (size_t i = 0; i < count; ++i) {
+    uint32_t xy[2] = {htobe32(static_cast<uint32_t>(points[i].x())),
+                      htobe32(static_cast<uint32_t>(points[i].y()))};
+    writeBytes(xy, sizeof(xy));
+  }
 }
 
 void GDSWriter::write_gds(dbGDSLib* lib, const std::string& filename)
 {
   lib_ = lib;
+  out_buf_.clear();
+  out_buf_.reserve(kBufferCapacity);
   file_.open(filename, std::ios::binary);
   if (!file_) {
     logger_->error(ODB, 447, "Could not open file {}", filename);
   }
   writeLib();
+  flushBuffer();
   if (file_.is_open()) {
     file_.close();
   }
@@ -72,24 +183,24 @@ void GDSWriter::calcRecSize(record_t& r)
 void GDSWriter::writeReal8(double real)
 {
   const uint64_t value = htobe64(double_to_real8(real));
-  file_.write(reinterpret_cast<const char*>(&value), sizeof(uint64_t));
+  writeBytes(&value, sizeof(uint64_t));
 }
 
 void GDSWriter::writeInt32(int32_t i)
 {
   const int32_t value = htobe32(i);
-  file_.write(reinterpret_cast<const char*>(&value), sizeof(int32_t));
+  writeBytes(&value, sizeof(int32_t));
 }
 
 void GDSWriter::writeInt16(int16_t i)
 {
   const int16_t value = htobe16(i);
-  file_.write(reinterpret_cast<const char*>(&value), sizeof(int16_t));
+  writeBytes(&value, sizeof(int16_t));
 }
 
 void GDSWriter::writeInt8(int8_t i)
 {
-  file_.write(reinterpret_cast<const char*>(&i), sizeof(int8_t));
+  writeBytes(&i, sizeof(int8_t));
 }
 
 void GDSWriter::writeRecord(record_t& r)
@@ -120,7 +231,7 @@ void GDSWriter::writeRecord(record_t& r)
     }
     case DataType::kAsciiString:
     case DataType::kBitArray: {
-      file_.write(r.data8.c_str(), r.data8.size());
+      writeBytes(r.data8.c_str(), r.data8.size());
       break;
     }
     case DataType::kNoData: {
@@ -249,64 +360,34 @@ void GDSWriter::writePropAttr(T* el)
 {
   const auto& props = el->getPropattr();
   for (const auto& pair : props) {
-    record_t r;
-    r.type = RecordType::PROPATTR;
-    r.dataType = DataType::kInt2;
-    r.data16 = {pair.first};
-    writeRecord(r);
-
-    record_t r2;
-    r2.type = RecordType::PROPVALUE;
-    r2.dataType = DataType::kAsciiString;
-    r2.data8 = pair.second;
-    writeRecord(r2);
+    writeInt16Record(RecordType::PROPATTR, pair.first);
+    writeStringRecord(RecordType::PROPVALUE, pair.second);
   }
 }
 
 void GDSWriter::writeLayer(const int16_t layer)
 {
-  record_t r;
-  r.type = RecordType::LAYER;
-  r.dataType = DataType::kInt2;
-  r.data16 = {layer};
-  writeRecord(r);
+  writeInt16Record(RecordType::LAYER, layer);
 }
 
 void GDSWriter::writeXY(const std::vector<Point>& points)
 {
-  record_t r;
-  r.type = RecordType::XY;
-  r.dataType = DataType::kInt4;
-  for (auto pt : points) {
-    r.data32.push_back(pt.x());
-    r.data32.push_back(pt.y());
-  }
-  writeRecord(r);
+  writeXYData(points.data(), points.size());
 }
 
 void GDSWriter::writeDataType(const int16_t data_type)
 {
-  record_t r;
-  r.type = RecordType::DATATYPE;
-  r.dataType = DataType::kInt2;
-  r.data16 = {data_type};
-  writeRecord(r);
+  writeInt16Record(RecordType::DATATYPE, data_type);
 }
 
 void GDSWriter::writeEndel()
 {
-  record_t r;
-  r.type = RecordType::ENDEL;
-  r.dataType = DataType::kNoData;
-  writeRecord(r);
+  writeNoDataRecord(RecordType::ENDEL);
 }
 
 void GDSWriter::writeBoundary(dbGDSBoundary* bnd)
 {
-  record_t r;
-  r.type = RecordType::BOUNDARY;
-  r.dataType = DataType::kNoData;
-  writeRecord(r);
+  writeNoDataRecord(RecordType::BOUNDARY);
 
   writeLayer(bnd->getLayer());
   writeDataType(bnd->getDatatype());
@@ -318,28 +399,17 @@ void GDSWriter::writeBoundary(dbGDSBoundary* bnd)
 
 void GDSWriter::writePath(dbGDSPath* path)
 {
-  record_t r;
-  r.type = RecordType::PATH;
-  r.dataType = DataType::kNoData;
-  writeRecord(r);
+  writeNoDataRecord(RecordType::PATH);
 
   writeLayer(path->getLayer());
   writeDataType(path->getDatatype());
 
   if (path->getPathType() != 0) {
-    record_t r2;
-    r2.type = RecordType::PATHTYPE;
-    r2.dataType = DataType::kInt2;
-    r2.data16 = {path->getPathType()};
-    writeRecord(r2);
+    writeInt16Record(RecordType::PATHTYPE, path->getPathType());
   }
 
   if (path->getWidth() != 0) {
-    record_t r3;
-    r3.type = RecordType::WIDTH;
-    r3.dataType = DataType::kInt4;
-    r3.data32 = {path->getWidth()};
-    writeRecord(r3);
+    writeInt32Record(RecordType::WIDTH, path->getWidth());
   }
 
   writeXY(path->getXY());
@@ -350,23 +420,16 @@ void GDSWriter::writePath(dbGDSPath* path)
 
 void GDSWriter::writeSRef(dbGDSSRef* sref)
 {
-  record_t r;
-  r.type = RecordType::SREF;
-  r.dataType = DataType::kNoData;
-  writeRecord(r);
+  writeNoDataRecord(RecordType::SREF);
 
-  record_t r2;
-  r2.type = RecordType::SNAME;
-  r2.dataType = DataType::kAsciiString;
-  r2.data8 = sref->getStructure()->getName();
-  writeRecord(r2);
+  writeStringRecord(RecordType::SNAME, sref->getStructure()->getName());
 
   if (!sref->getTransform().identity()) {
     writeSTrans(sref->getTransform());
   }
 
-  std::vector<Point> origin({sref->getOrigin()});
-  writeXY(origin);
+  const Point origin = sref->getOrigin();
+  writeXYData(&origin, 1);
 
   writePropAttr(sref);
   writeEndel();
@@ -374,16 +437,9 @@ void GDSWriter::writeSRef(dbGDSSRef* sref)
 
 void GDSWriter::writeARef(dbGDSARef* aref)
 {
-  record_t r;
-  r.type = RecordType::AREF;
-  r.dataType = DataType::kNoData;
-  writeRecord(r);
+  writeNoDataRecord(RecordType::AREF);
 
-  record_t r2;
-  r2.type = RecordType::SNAME;
-  r2.dataType = DataType::kAsciiString;
-  r2.data8 = aref->getStructure()->getName();
-  writeRecord(r2);
+  writeStringRecord(RecordType::SNAME, aref->getStructure()->getName());
 
   if (!aref->getTransform().identity()) {
     writeSTrans(aref->getTransform());
@@ -392,15 +448,21 @@ void GDSWriter::writeARef(dbGDSARef* aref)
   const int16_t cols = aref->getNumColumns();
   const int16_t rows = aref->getNumRows();
   if (cols != 1 || rows != 1) {
-    record_t r4;
-    r4.type = RecordType::COLROW;
-    r4.dataType = DataType::kInt2;
-    r4.data16 = {cols, rows};
-    writeRecord(r4);
+    char buf[8];
+    const uint16_t be_len = htobe16(8);
+    const uint16_t be_cols = htobe16(static_cast<uint16_t>(cols));
+    const uint16_t be_rows = htobe16(static_cast<uint16_t>(rows));
+    std::memcpy(buf, &be_len, 2);
+    buf[2] = static_cast<char>(fromRecordType(RecordType::COLROW));
+    buf[3] = static_cast<char>(fromDataType(DataType::kInt2));
+    std::memcpy(buf + 4, &be_cols, 2);
+    std::memcpy(buf + 6, &be_rows, 2);
+    writeBytes(buf, sizeof(buf));
   }
 
-  std::vector<Point> points({aref->getOrigin(), aref->getLr(), aref->getUl()});
-  writeXY(points);
+  const std::array<Point, 3> points
+      = {aref->getOrigin(), aref->getLr(), aref->getUl()};
+  writeXYData(points.data(), points.size());
 
   writePropAttr(aref);
   writeEndel();
@@ -408,18 +470,10 @@ void GDSWriter::writeARef(dbGDSARef* aref)
 
 void GDSWriter::writeText(dbGDSText* text)
 {
-  record_t r;
-  r.type = RecordType::TEXT;
-  r.dataType = DataType::kNoData;
-  writeRecord(r);
+  writeNoDataRecord(RecordType::TEXT);
 
   writeLayer(text->getLayer());
-
-  record_t r2;
-  r2.type = RecordType::TEXTTYPE;
-  r2.dataType = DataType::kInt2;
-  r2.data16 = {text->getDatatype()};
-  writeRecord(r2);
+  writeInt16Record(RecordType::TEXTTYPE, text->getDatatype());
 
   writeTextPres(text->getPresentation());
 
@@ -427,14 +481,10 @@ void GDSWriter::writeText(dbGDSText* text)
     writeSTrans(text->getTransform());
   }
 
-  std::vector<Point> origin({text->getOrigin()});
-  writeXY(origin);
+  const Point origin = text->getOrigin();
+  writeXYData(&origin, 1);
 
-  record_t r5;
-  r5.type = RecordType::STRING;
-  r5.dataType = DataType::kAsciiString;
-  r5.data8 = text->getText();
-  writeRecord(r5);
+  writeStringRecord(RecordType::STRING, text->getText());
 
   writePropAttr(text);
   writeEndel();
@@ -442,22 +492,14 @@ void GDSWriter::writeText(dbGDSText* text)
 
 void GDSWriter::writeBox(dbGDSBox* box)
 {
-  record_t r;
-  r.type = RecordType::BOX;
-  r.dataType = DataType::kNoData;
-  writeRecord(r);
+  writeNoDataRecord(RecordType::BOX);
 
   writeLayer(box->getLayer());
-
-  record_t r2;
-  r2.type = RecordType::BOXTYPE;
-  r2.dataType = DataType::kInt2;
-  r2.data16 = {box->getDatatype()};
-  writeRecord(r2);
+  writeInt16Record(RecordType::BOXTYPE, box->getDatatype());
 
   const Rect b = box->getBounds();
-  std::vector<Point> points({b.ll(), b.lr(), b.ur(), b.ul(), b.ll()});
-  writeXY(points);
+  const std::array<Point, 5> points = {b.ll(), b.lr(), b.ur(), b.ul(), b.ll()};
+  writeXYData(points.data(), points.size());
 
   writePropAttr(box);
   writeEndel();
@@ -465,40 +507,34 @@ void GDSWriter::writeBox(dbGDSBox* box)
 
 void GDSWriter::writeSTrans(const dbGDSSTrans& strans)
 {
-  record_t r;
-  r.type = RecordType::STRANS;
-  r.dataType = DataType::kBitArray;
-
-  char data0 = strans.flipX_ << 7;
-  r.data8 = {data0, 0};
-  writeRecord(r);
+  char buf[6];
+  const uint16_t be_len = htobe16(6);
+  std::memcpy(buf, &be_len, 2);
+  buf[2] = static_cast<char>(fromRecordType(RecordType::STRANS));
+  buf[3] = static_cast<char>(fromDataType(DataType::kBitArray));
+  buf[4] = static_cast<char>(strans.flipX_ << 7);
+  buf[5] = 0;
+  writeBytes(buf, sizeof(buf));
 
   if (strans.mag_ != 1.0) {
-    record_t r2;
-    r2.type = RecordType::MAG;
-    r2.dataType = DataType::kReal8;
-    r2.data64 = {strans.mag_};
-    writeRecord(r2);
+    writeReal8Record(RecordType::MAG, strans.mag_);
   }
 
   if (strans.angle_ != 0.0) {
-    record_t r3;
-    r3.type = RecordType::ANGLE;
-    r3.dataType = DataType::kReal8;
-    r3.data64 = {strans.angle_};
-    writeRecord(r3);
+    writeReal8Record(RecordType::ANGLE, strans.angle_);
   }
 }
 
 void GDSWriter::writeTextPres(const dbGDSTextPres& pres)
 {
-  record_t r;
-  r.type = RecordType::PRESENTATION;
-  r.dataType = DataType::kBitArray;
-  r.data8 = {0, 0};
-  r.data8[1] |= pres.v_pres_ << 2;
-  r.data8[1] |= pres.h_pres_;
-  writeRecord(r);
+  char buf[6];
+  const uint16_t be_len = htobe16(6);
+  std::memcpy(buf, &be_len, 2);
+  buf[2] = static_cast<char>(fromRecordType(RecordType::PRESENTATION));
+  buf[3] = static_cast<char>(fromDataType(DataType::kBitArray));
+  buf[4] = 0;
+  buf[5] = static_cast<char>((pres.v_pres_ << 2) | pres.h_pres_);
+  writeBytes(buf, sizeof(buf));
 }
 
 }  // namespace odb::gds
