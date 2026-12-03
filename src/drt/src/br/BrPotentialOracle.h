@@ -54,14 +54,19 @@ class PotentialOracle : public FutureCostOracle
     }
     for (int z = 0; z < num_layers; z++) {
       const TrackLayer& layer = graph.layers[z];
-      Cost preferred = graph.wire_unit;
+      const Cost layer_pen
+          = z < static_cast<int>(request.layer_wire_penalty.size())
+                ? request.layer_wire_penalty[z]
+                : 0;
+      Cost preferred = graph.wire_unit + layer_pen;
       if (model != Model::kGeneral && discounted_[z]) {
-        preferred = std::min(preferred, request.discount_rate);
+        preferred = std::min(preferred, request.discount_rate + layer_pen);
       }
       // The cheapest jog rate keeps the bound feasible with jog_low_tiles.
-      const Cost jog = layer.jogs
-                           ? std::min(layer.jog_factor, layer.jog_factor_low)
-                           : kInfCost;
+      const Cost jog
+          = layer.jogs
+                ? std::min(layer.jog_factor, layer.jog_factor_low) + layer_pen
+                : kInfCost;
       rates_.horizontal[z] = layer.horizontal ? preferred : jog;
       rates_.vertical[z] = layer.horizontal ? jog : preferred;
       if (z + 1 < num_layers) {

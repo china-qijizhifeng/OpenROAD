@@ -41,6 +41,7 @@
 #include "est/ParasiticsService.h"
 #include "geo.h"
 #include "grt/BonnRouteExtraSpace.h"
+#include "grt/BonnRouteTiming.h"
 #include "grt/GRoute.h"
 #include "odb/PtrSetMap.h"
 #include "odb/db.h"
@@ -867,9 +868,6 @@ void CUGR::bonnRoute(std::vector<int>& net_indices)
         "Stage 1: BonnRoute resource sharing (profile {}).",
         bonnroute_params_ ? bonnroute_params_->profileName() : "2013-improved");
   }
-  if (critical_nets_percentage_ != 0) {
-    setInitialNetSlacks(net_indices);
-  }
   if (!bonnroute_params_) {
     bonnroute_params_ = std::make_unique<BonnRouteParams>();
   }
@@ -877,6 +875,11 @@ void CUGR::bonnRoute(std::vector<int>& net_indices)
   params.verbose = params.verbose && verbose_;
   if (params.threads <= 1) {
     params.threads = std::max(1, num_threads_);
+  }
+  const bool need_timing
+      = (params.timing_extra_space || params.timing_export) && hasTiming();
+  if (critical_nets_percentage_ != 0 || need_timing) {
+    setInitialNetSlacks(net_indices);
   }
   std::vector<int> sorted = net_indices;
   std::ranges::sort(sorted);
@@ -889,6 +892,38 @@ void CUGR::bonnRoute(std::vector<int>& net_indices)
     nets.push_back(net);
   }
   BonnRouteGlobal router(grid_graph_.get(), nets, params, logger_);
+  bonnroute_timing_.clear();
+  bonnroute_timing_active_ = params.timing_extra_space || params.timing_export;
+  if (need_timing) {
+    std::vector<bonnroute::TimingNetInput> inputs;
+    inputs.reserve(nets.size());
+    for (size_t i = 0; i < nets.size(); i++) {
+      odb::dbNet* db_net = nets[i]->getDbNet();
+      const bool is_clock
+          = db_net != nullptr && db_net->getSigType() == odb::dbSigType::CLOCK;
+      inputs.push_back({static_cast<int>(i),
+                        static_cast<double>(nets[i]->getSlack()),
+                        is_clock});
+    }
+    bonnroute::TimingWeightConfig config;
+    config.critical_share = params.timing_critical_share;
+    config.slack_margin_ps = params.timing_slack_margin_ps;
+    config.weight_exponent = params.timing_weight_exponent;
+    config.clock_weight = params.timing_clock_weight;
+    const std::vector<bonnroute::NetTimingInfo> infos
+        = bonnroute::computeNetTimingWeights(inputs, config);
+    std::vector<double> weights(nets.size(), 0.0);
+    for (size_t i = 0; i < nets.size(); i++) {
+      weights[i] = infos[i].weight;
+      const bool is_clock = inputs[i].is_clock;
+      if (is_clock || infos[i].slack < bonnroute::kUnconstrainedSlack
+          || infos[i].criticality > 0.0) {
+        bonnroute_timing_.push_back(
+            {nets[i], bonnroute::encodeNetTiming(infos[i])});
+      }
+    }
+    router.setNetTimingWeights(std::move(weights));
+  }
   router.run();
   bonnroute_dual_state_
       = std::make_unique<BonnRouteDualState>(router.exportDualState());
@@ -2455,6 +2490,28 @@ void CUGR::exportBonnRouteExtraSpace(const bool incremental,
         rerouted);
   }
   bonnroute_space_.clear();
+
+  if (bonnroute_timing_active_) {
+    for (const auto& net : gr_nets_) {
+      if (net != nullptr) {
+        if (odb::dbStringProperty* prop = odb::dbStringProperty::find(
+                net->getDbNet(), bonnroute::kTimingProperty)) {
+          odb::dbProperty::destroy(prop);
+        }
+      }
+    }
+    for (const BonnRouteTiming& timing : bonnroute_timing_) {
+      odb::dbStringProperty::create(timing.net->getDbNet(),
+                                    bonnroute::kTimingProperty,
+                                    timing.encoded.c_str());
+    }
+    if (verbose_ && !bonnroute_timing_.empty()) {
+      logger_->report("BonnRoute timing properties exported for {} nets.",
+                      bonnroute_timing_.size());
+    }
+    bonnroute_timing_.clear();
+    bonnroute_timing_active_ = false;
+  }
 }
 
 void CUGR::reportBonnRouteCapacityOverflow() const

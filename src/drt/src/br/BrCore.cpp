@@ -158,12 +158,14 @@ Cost PathSearch::spreadCost(const int z, const int i, const int j) const
       == 0) {
     return 0;
   }
-  // A neighbouring track is occupied where its wire vertex is not legal
-  // (fast grid, not counted as a legality query of the path).
+  // A neighbouring track is occupied where its wire vertex has rip-up level
+  // at least spread_min_level (fast grid, not counted as a legality query of
+  // the path).
+  const RipupLevel min_level = std::max<RipupLevel>(1, req_->spread_min_level);
   for (const int di : {-1, 1}) {
     const int i2 = i + di;
     if (i2 >= 0 && i2 < layer.numTracks()
-        && reader_.level(z, i2, j, kWire, req_->wire_type) != kLegal) {
+        && reader_.level(z, i2, j, kWire, req_->wire_type) >= min_level) {
       return req_->spread_cost;
     }
   }
@@ -190,15 +192,16 @@ Cost PathSearch::wireCost(const int z,
   const TrackLayer& layer = graph_.layers[z];
   const Cost length = std::abs(layer.positions[j2] - layer.positions[j]);
   const Cost spread = spreadCost(z, i, j2);
+  const Cost pen = layerPenalty(z);
   if (req_->discounts.empty()) {
-    const Cost base = length * graph_.wire_unit;
+    const Cost base = length * (graph_.wire_unit + pen);
     return base + corridorCost(z, i, j2, base) + spread;
   }
   size_t li = 0;
   const bool discounted = local(z, i, std::min(j, j2), li)
                           && (labels_[li].marks & kMarkDiscount) != 0;
   const Cost base
-      = length * (discounted ? req_->discount_rate : graph_.wire_unit);
+      = length * ((discounted ? req_->discount_rate : graph_.wire_unit) + pen);
   return base + corridorCost(z, i, j2, base) + spread;
 }
 
@@ -332,8 +335,8 @@ void PathSearch::settle(const int z, const int i, const int j, const Cost g)
       if (!usable(le)) {
         continue;
       }
-      const Cost jog
-          = jogFactor(z, i, j) * std::abs(layer.tracks[i2] - layer.tracks[i]);
+      const Cost jog = (jogFactor(z, i, j) + layerPenalty(z))
+                       * std::abs(layer.tracks[i2] - layer.tracks[i]);
       const Cost c = jog + corridorCost(z, i2, j, jog) + penalty(aw, lw)
                      + penalty(edge, le) + own;
       relax(z, i2, j, g + c, di > 0 ? kFromTrackBelow : kFromTrackAbove, 0);
@@ -1055,9 +1058,17 @@ SearchResult PathSearch::runPlain(const SearchRequest& request)
   for (int z = 1; z < graph_.numLayers(); z++) {
     via_prefix_[z] = via_prefix_[z - 1] + graph_.via_cost[z - 1];
   }
-  min_wire_rate_ = request.discounts.empty()
-                       ? graph_.wire_unit
-                       : std::min(graph_.wire_unit, request.discount_rate);
+  const Cost base_wire_rate
+      = request.discounts.empty()
+            ? graph_.wire_unit
+            : std::min(graph_.wire_unit, request.discount_rate);
+  min_wire_rate_ = kInfCost;
+  for (int z = 0; z < graph_.numLayers(); z++) {
+    min_wire_rate_ = std::min(min_wire_rate_, base_wire_rate + layerPenalty(z));
+  }
+  if (min_wire_rate_ == kInfCost) {
+    min_wire_rate_ = base_wire_rate;
+  }
   queue_.clear();
   const int64_t held_before = queue_.heldPops();
   {
@@ -1112,7 +1123,8 @@ SearchResult PathSearch::runPlain(const SearchRequest& request)
   }
 
   if (request.ray_fast_forward && request.wire_type < grid_.numWireTypes()
-      && AccessFootprint::currentForRead() == nullptr) {
+      && AccessFootprint::currentForRead() == nullptr
+      && request.layer_wire_penalty.empty() && request.spread_min_level <= 1) {
     runFastLoop();
   } else {
     // The continuation pushed by the last popped run label (statistics only).

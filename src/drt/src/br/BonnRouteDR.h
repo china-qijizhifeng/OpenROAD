@@ -339,6 +339,32 @@ struct BonnRouteDRParams
   // space (net property of `global_route -bonnroute` with extra_space 1);
   // without any such property the GCell congestion tiles are used.
   bool spread_from_extra_space = true;
+  // Timing-driven targeted wire spreading (Issue #39, all opt-in / default
+  // off): when spread_critical_only is enabled, only clock nets (if
+  // spread_critical_clocks), nets with GR extra space, and timing-critical
+  // signal nets (from kTimingProperty) incur spreading; non-critical nets skip
+  // spreading to recover the chip-wide spreading runtime/via overhead.
+  bool spread_critical_only = false;
+  double spread_critical_share = 0.0;
+  double spread_slack_margin_ps = 0.0;
+  bool spread_critical_clocks = true;
+  // Optional: non-critical nets spread only away from critical-level wires
+  // (RipupLevel >= critical_ripup_level) instead of all occupied tracks.
+  bool spread_protect_critical = false;
+  // P24 Sec. 5.1 per-net layer-range additive penalty (0 = disabled):
+  // layers with 1-based routing level < min_layer incur an additive wire/jog
+  // penalty of penalty * (min_layer - level) * wire_unit per DBU.
+  int clock_min_layer = 0;
+  int clock_layer_penalty = 0;
+  double clock_layer_min_hpwl = 0.0;  // microns (0 = all clock nets)
+  int critical_min_layer = 0;
+  int critical_layer_penalty = 0;
+  double critical_layer_share = 0.0;
+  double critical_layer_min_hpwl = 0.0;  // microns (0 = all critical nets)
+  // Include the top-N (or top share) worst-slack timing-critical signal nets
+  // in the critical_nets priority routing step before regular nets.
+  int critical_signal_priority = 0;
+  double critical_signal_priority_share = 0.0;
   // Off-track pin access (Sec. 3.7, 3.8, 4.3, 4.4): per pin a catalogue of
   // shortest tau-feasible paths on the blockage grid to on-track points
   // within `offtrack_radius` pitches, primary paths per circuit class by
@@ -862,6 +888,17 @@ class BonnRouteDR
     std::vector<std::array<int, 3>> guide_tiles;
     // Tiles (z, tile x * tiles_y + tile y) with GR extra space for the net.
     std::vector<std::pair<int, int>> extra_space_tiles;
+    // Timing attributes loaded from kTimingProperty (grt/BonnRouteTiming.h).
+    bool has_timing = false;
+    double timing_slack = 0.0;
+    double timing_criticality = 0.0;
+    double timing_weight = 0.0;
+    int timing_min_layer = 0;  // 1-based routing level from property
+    bool spread_critical = false;
+    bool timing_priority = false;
+    // Lowest track layer z with zero layer-range penalty (-1: no penalty).
+    int preferred_min_z = -1;
+    std::vector<br::Cost> layer_wire_penalty;
     // Routing read from the design (incremental mode, Sec. 5.2): routed
     // shapes of the net in the routing space while input_present.
     std::vector<RShape> input_shapes;
@@ -1974,9 +2011,16 @@ class BonnRouteDR
   int64_t jog_low_tile_count_ = 0;
   // Global routing extra space (Sec. 2.1) per net, read from odb.
   void loadExtraSpace();
+  bool timingAware() const;
+  void loadTimingInfo();
+  void applyLayerPenalty(NetData& net, int min_level, int penalty_mult) const;
   int64_t extra_space_nets_ = 0;
   int64_t extra_space_tiles_ = 0;
   int64_t spread_tile_count_ = 0;
+  int64_t timing_annotated_nets_ = 0;
+  int64_t spread_critical_nets_ = 0;
+  int64_t layer_penalty_nets_ = 0;
+  int64_t timing_priority_nets_ = 0;
   int tiles_y_ = 1;
 
   std::vector<NetData> nets_;

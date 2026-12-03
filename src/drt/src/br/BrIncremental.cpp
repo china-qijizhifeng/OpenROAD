@@ -694,6 +694,9 @@ void BonnRouteDR::buildFromDesign()
   if (params_.spreading && params_.spread_from_extra_space) {
     loadExtraSpace();
   }
+  if (timingAware()) {
+    loadTimingInfo();
+  }
   for (const auto& up : design_->getTopBlock()->getInsts()) {
     recordInstanceState(up.get(), inst_records_[up.get()]);
   }

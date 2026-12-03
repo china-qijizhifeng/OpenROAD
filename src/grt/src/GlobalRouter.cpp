@@ -44,6 +44,7 @@
 #include "db_sta/dbNetwork.hh"
 #include "db_sta/dbSta.hh"
 #include "drt/PinAccessService.h"
+#include "grt/BonnRouteTiming.h"
 #include "grt/GRoute.h"
 #include "grt/PinGridLocation.h"
 #include "grt/RoutingCongestion.h"
@@ -145,6 +146,96 @@ bool GlobalRouter::isBonnRoute() const
 bool GlobalRouter::setBonnRouteParam(const char* name, const double value)
 {
   return cugr_->setBonnRouteParam(name, value);
+}
+
+int GlobalRouter::exportBonnRouteTiming(const double critical_share,
+                                        const double slack_margin_ps,
+                                        const double weight_exponent,
+                                        const double clock_weight,
+                                        const int critical_min_layer)
+{
+  if (db_ == nullptr || db_->getChip() == nullptr) {
+    return 0;
+  }
+  odb::dbBlock* block = db_->getChip()->getBlock();
+  if (block == nullptr) {
+    return 0;
+  }
+  // Clear any stale timing properties first.
+  for (odb::dbNet* db_net : block->getNets()) {
+    if (odb::dbStringProperty* prop
+        = odb::dbStringProperty::find(db_net, bonnroute::kTimingProperty)) {
+      odb::dbProperty::destroy(prop);
+    }
+  }
+  if (sta_ == nullptr
+      || sta_->getDbNetwork()->defaultLibertyLibrary() == nullptr) {
+    return 0;
+  }
+  sta_->ensureGraph();
+  sta_->findRequireds();
+
+  std::vector<odb::dbNet*> net_list;
+  std::vector<bonnroute::TimingNetInput> inputs;
+  int id = 0;
+  for (odb::dbNet* db_net : block->getNets()) {
+    if (db_net->isSpecial() || db_net->getSigType().isSupply()) {
+      continue;
+    }
+    const size_t terms
+        = db_net->getITerms().size() + db_net->getBTerms().size();
+    if (terms < 2) {
+      continue;
+    }
+    const bool is_clock = db_net->getSigType() == odb::dbSigType::CLOCK;
+    const double slack
+        = static_cast<double>(sta_->slack(db_net, sta::MinMax::max()));
+    net_list.push_back(db_net);
+    inputs.push_back({id++, slack, is_clock});
+  }
+  bonnroute::TimingWeightConfig config;
+  config.critical_share = critical_share;
+  config.slack_margin_ps = slack_margin_ps;
+  config.weight_exponent = weight_exponent;
+  config.clock_weight = clock_weight;
+  config.critical_min_layer = critical_min_layer;
+  const std::vector<bonnroute::NetTimingInfo> infos
+      = bonnroute::computeNetTimingWeights(inputs, config);
+
+  int exported = 0;
+  int critical_signals = 0;
+  int clocks = 0;
+  double worst_slack = std::numeric_limits<double>::infinity();
+  for (size_t i = 0; i < net_list.size(); i++) {
+    const bonnroute::NetTimingInfo& info = infos[i];
+    const bool is_clock = inputs[i].is_clock;
+    if (!is_clock && info.slack >= bonnroute::kUnconstrainedSlack
+        && info.criticality <= 0.0) {
+      continue;
+    }
+    odb::dbStringProperty::create(net_list[i],
+                                  bonnroute::kTimingProperty,
+                                  bonnroute::encodeNetTiming(info).c_str());
+    exported++;
+    if (is_clock) {
+      clocks++;
+    } else {
+      worst_slack = std::min(worst_slack, info.slack);
+      if (info.criticality > 0.0) {
+        critical_signals++;
+      }
+    }
+  }
+  if (verbose_) {
+    logger_->report(
+        "BonnRoute timing export: {} nets annotated ({} critical signal, {} "
+        "clock; worst slack {:.2f} ps).",
+        exported,
+        critical_signals,
+        clocks,
+        std::isfinite(worst_slack) ? worst_slack * 1e12 : 0.0);
+  }
+  return exported;
 }
 
 void GlobalRouter::setSnapshotBatchedWidth(int snapshot_batched_width)

@@ -15,6 +15,7 @@
 
 #include "BonnRouteResources.h"
 #include "grt/BonnRouteExtraSpace.h"
+#include "grt/BonnRouteTiming.h"
 #include "gtest/gtest.h"
 
 namespace grt::bonnroute {
@@ -161,6 +162,107 @@ TEST(BonnRouteExtraSpace, PropertyRoundTrip)
   EXPECT_FALSE(decodeExtraSpace("v1 1,2", back));
   EXPECT_FALSE(decodeExtraSpace("v1 1,2,3,1.0x", back));
   EXPECT_TRUE(back.empty());
+}
+
+TEST(BonnRouteTiming, PropertyRoundTrip)
+{
+  const NetTimingInfo info{-1.25e-10, 0.875, 0.765625, 4};
+  const std::string encoded = encodeNetTiming(info);
+  NetTimingInfo decoded;
+  ASSERT_TRUE(decodeNetTiming(encoded, decoded));
+  EXPECT_NEAR(decoded.slack, info.slack, 1e-18);
+  EXPECT_NEAR(decoded.criticality, info.criticality, 1e-6);
+  EXPECT_NEAR(decoded.weight, info.weight, 1e-6);
+  EXPECT_EQ(decoded.min_layer, 4);
+
+  EXPECT_FALSE(decodeNetTiming("v2 0 1 1 0", decoded));
+  EXPECT_FALSE(decodeNetTiming("v1 0 1 1", decoded));
+  EXPECT_FALSE(decodeNetTiming("v1 0 1 1 2x", decoded));
+}
+
+TEST(BonnRouteTiming, WeightsMonotonicNegativeAndPositiveSlack)
+{
+  // Negative-slack design: top 40% of 5 signal nets = 2 nets, plus 1 clock and
+  // 1 unconstrained net.
+  const std::vector<TimingNetInput> nets{
+      {0, -300e-12, false},
+      {1, -100e-12, false},
+      {2, 50e-12, false},
+      {3, 200e-12, false},
+      {4, 500e-12, false},
+      {5, 0.0, true},
+      {6, kUnconstrainedSlack, false},
+  };
+  TimingWeightConfig cfg;
+  cfg.critical_share = 0.40;
+  cfg.slack_margin_ps = 0.0;
+  cfg.weight_exponent = 2.0;
+  cfg.clock_weight = 1.5;
+  cfg.critical_min_layer = 4;
+
+  const auto out = computeNetTimingWeights(nets, cfg);
+  ASSERT_EQ(out.size(), nets.size());
+  EXPECT_DOUBLE_EQ(out[0].criticality, 1.0);
+  EXPECT_DOUBLE_EQ(out[0].weight, 1.0);
+  EXPECT_EQ(out[0].min_layer, 4);
+  EXPECT_GT(out[1].criticality, 0.0);
+  EXPECT_LT(out[1].criticality, out[0].criticality);
+  EXPECT_LT(out[1].weight, out[0].weight);
+  EXPECT_EQ(out[1].min_layer, 4);
+  // Non-critical signal nets keep their slack but get 0 criticality / weight.
+  EXPECT_DOUBLE_EQ(out[2].criticality, 0.0);
+  EXPECT_DOUBLE_EQ(out[2].weight, 0.0);
+  EXPECT_DOUBLE_EQ(out[2].slack, 50e-12);
+  EXPECT_DOUBLE_EQ(out[3].weight, 0.0);
+  EXPECT_DOUBLE_EQ(out[4].weight, 0.0);
+  // Clock net receives configured clock_weight.
+  EXPECT_DOUBLE_EQ(out[5].criticality, 1.0);
+  EXPECT_DOUBLE_EQ(out[5].weight, 1.5);
+  // Unconstrained net stays zero-weight.
+  EXPECT_DOUBLE_EQ(out[6].weight, 0.0);
+
+  // Positive-slack design with slack_margin_ps = 100ps (no share): selects
+  // nets within 100ps of worst slack (+50ps -> cutoff +150ps).
+  const std::vector<TimingNetInput> pos_nets{
+      {0, 50e-12, false},
+      {1, 120e-12, false},
+      {2, 300e-12, false},
+  };
+  TimingWeightConfig pos_cfg;
+  pos_cfg.critical_share = 0.0;
+  pos_cfg.slack_margin_ps = 100.0;
+  pos_cfg.weight_exponent = 2.0;
+  const auto pos_out = computeNetTimingWeights(pos_nets, pos_cfg);
+  EXPECT_DOUBLE_EQ(pos_out[0].criticality, 1.0);
+  EXPECT_GT(pos_out[1].criticality, 0.0);
+  EXPECT_LT(pos_out[1].criticality, 1.0);
+  EXPECT_DOUBLE_EQ(pos_out[2].criticality, 0.0);
+  EXPECT_DOUBLE_EQ(pos_out[2].weight, 0.0);
+}
+
+TEST(BonnRouteTiming, WeightedExtraSpacePrefersCriticalNets)
+{
+  const SpaceLayerModel m = nangateLikeModel();
+  const SpaceGrid grid{0.5, 2.0};
+  const double edge_price = 0.02;
+  const double timing_price = 0.5;
+  const double length = 1000.0;
+
+  // Non-critical net (weight = 0) gets zero extra space.
+  const SpaceChoice non_crit
+      = minimizeSpace(edge_price, 0.0, m.gap, m.growth, grid);
+  EXPECT_DOUBLE_EQ(non_crit.space, 0.0);
+
+  // Higher timing weight yields monotonically non-decreasing extra space.
+  double prev_space = 0.0;
+  for (const double w : {0.05, 0.25, 0.5, 1.0, 2.0}) {
+    const double shape = length * timing_price * w * m.powerShape();
+    const SpaceChoice c
+        = minimizeSpace(edge_price, shape, m.gap, m.growth, grid);
+    EXPECT_GE(c.space, prev_space);
+    prev_space = c.space;
+  }
+  EXPECT_GT(prev_space, 0.0);
 }
 
 }  // namespace

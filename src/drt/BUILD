@@ -270,6 +270,7 @@ cc_library(
         ":pin_access_service",
         "//src/ant",
         "//src/grt:bonnroute_extra_space",
+        "//src/grt:bonnroute_timing",
         "//src/dst",
         "//src/odb/src/db",
         "//src/stt",

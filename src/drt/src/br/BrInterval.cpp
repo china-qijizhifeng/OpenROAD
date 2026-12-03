@@ -41,12 +41,13 @@ Cost IntervalSearch::spreadCost(const int z, const int i, const int j) const
       == 0) {
     return 0;
   }
-  // A neighbouring track is occupied where its wire vertex is not legal
-  // (not counted as a legality query of the path).
+  // A neighbouring track is occupied where its wire vertex has rip-up level
+  // at least spread_min_level (not counted as a legality query of the path).
+  const RipupLevel min_level = std::max<RipupLevel>(1, req_->spread_min_level);
   for (const int di : {-1, 1}) {
     const int i2 = i + di;
     if (i2 >= 0 && i2 < layer.numTracks()
-        && reader_.level(z, i2, j, kWire, req_->wire_type) != kLegal) {
+        && reader_.level(z, i2, j, kWire, req_->wire_type) >= min_level) {
       return req_->spread_cost;
     }
   }
@@ -312,7 +313,7 @@ int IntervalSearch::buildInterval(const int z, const int i, const int j)
     }
     bits = info(z, i, jj, lab);
     sig = bits & property_mask;
-    return (bits & kInfoWireLegal) != 0
+    return layerPenalty(z) == 0 && (bits & kInfoWireLegal) != 0
            && !((lab.marks & kMarkSource) != 0 && layer.jogs
                 && !(bits & kInfoJogLegal))
            && (bits & (kTransPenalty | kInfoSpread)) == 0;
@@ -807,10 +808,10 @@ void IntervalSearch::process(const int id, const Cost delta, int g)
           || !enter(w, kJog) || !enter(edge, kJogEdge)) {
         continue;
       }
-      const Cost cost
-          = layer.jog_factor * std::abs(layer.tracks[i2] - layer.tracks[i])
-            + penalty(w, kJog) + penalty(edge, kJogEdge)
-            + (source ? 0 : penalty(v, kJog));
+      const Cost cost = (layer.jog_factor + layerPenalty(z))
+                            * std::abs(layer.tracks[i2] - layer.tracks[i])
+                        + penalty(w, kJog) + penalty(edge, kJogEdge)
+                        + (source ? 0 : penalty(v, kJog));
       relax_to(0, z, i2, j, cost);
     }
   }
@@ -829,7 +830,8 @@ void IntervalSearch::process(const int id, const Cost delta, int g)
                z,
                i,
                j2,
-               std::abs(layer.positions[j2] - layer.positions[j]),
+               std::abs(layer.positions[j2] - layer.positions[j])
+                   * (1 + layerPenalty(z)),
                p)) {
       continue;
     }

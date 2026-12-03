@@ -488,6 +488,14 @@ class CUGR
     std::string encoded;
   };
   std::vector<BonnRouteSpace> bonnroute_space_;
+  // Encoded timing properties (grt/BonnRouteTiming.h) until the end of route().
+  struct BonnRouteTiming
+  {
+    GRNet* net;
+    std::string encoded;
+  };
+  std::vector<BonnRouteTiming> bonnroute_timing_;
+  bool bonnroute_timing_active_ = false;
 
   // Suppresses the global parasitics re-estimate during incremental routing.
   bool incremental_routing_ = false;

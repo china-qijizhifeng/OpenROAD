@@ -301,6 +301,7 @@ cc_test(
     srcs = ["cpp/TestBonnRouteResources.cpp"],
     deps = [
         "//src/grt:bonnroute_extra_space",
+        "//src/grt:bonnroute_timing",
         "//src/grt:cugr",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
@@ -313,6 +314,7 @@ cc_test(
     srcs = ["cpp/TestBonnRouteModels.cpp"],
     deps = [
         "//src/grt:bonnroute_extra_space",
+        "//src/grt:bonnroute_timing",
         "//src/grt:cugr",
         "//src/odb/src/db",
         "//src/utl",

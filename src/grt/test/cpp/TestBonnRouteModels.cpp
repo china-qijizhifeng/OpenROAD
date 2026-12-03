@@ -559,5 +559,48 @@ TEST_F(BonnRouteModels, StackedViasReduceOnlyNearbyIntermediateEdges)
   EXPECT_GT(estimator.totals().stacked_vias[1], 0.0);
 }
 
+TEST_F(BonnRouteModels, TimingExtraSpaceAllocatesOnlyToWeightedCriticalNets)
+{
+  // Two identical nets along the same row: net 0 is timing-critical (weight 1),
+  // net 1 is non-critical (weight 0). With timing_extra_space enabled and
+  // extra_space (power/yield) disabled, only the critical net receives extra
+  // space, and oracle cost checks match committed usage exactly.
+  addNet("crit", {{1, 100, 1600, 140, 1640}, {1, 4600, 1600, 4640, 1640}});
+  addNet("noncrit", {{1, 100, 1700, 140, 1740}, {1, 4600, 1700, 4640, 1740}});
+  build();
+  BonnRouteParams params;
+  params.phases = 3;
+  params.repair_passes = 0;
+  params.verbose = false;
+  params.full_graph = true;
+  params.capacity_model = 0;
+  params.concurrent_prices = false;
+  params.extra_space = false;
+  params.timing_extra_space = true;
+  params.timing_target = 0.01;
+  params.extra_space_step = 0.5;
+  params.extra_space_max = 2.0;
+
+  std::vector<GRNet*> raw_nets;
+  for (const auto& n : nets_) {
+    raw_nets.push_back(n.get());
+  }
+  BonnRouteGlobal router(grid_.get(), raw_nets, params, &logger_);
+  router.setNetTimingWeights({1.0, 0.0});
+  router.run();
+
+  EXPECT_GT(BonnRouteTestPeer::costChecks(router), 0);
+  EXPECT_EQ(BonnRouteTestPeer::costMismatches(router), 0);
+  EXPECT_EQ(BonnRouteTestPeer::space(router, 0).size(), 3u);
+  EXPECT_TRUE(BonnRouteTestPeer::space(router, 1).empty());
+
+  const auto& exported = router.extraSpace();
+  ASSERT_EQ(exported.size(), 1u);
+  EXPECT_EQ(exported.front().net, nets_[0].get());
+  for (const bonnroute::ExtraSpaceEdge& e : exported.front().edges) {
+    EXPECT_GT(e.space, 0.0f);
+  }
+}
+
 }  // namespace
 }  // namespace grt
