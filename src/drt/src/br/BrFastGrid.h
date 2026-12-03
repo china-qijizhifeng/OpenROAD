@@ -402,6 +402,34 @@ class FastGridReader
     grid_->graph().decode(v, z, i, j);
     return level(z, i, j, kind, wire_type, counters);
   }
+  // Fast-path word reads when AccessFootprint::currentForRead() is known to
+  // be nullptr (checked once per search).
+  uint64_t wiringWordUnchecked(const int z, const int i, const int j)
+  {
+    Cursor& c = wiring_[slot(z, i)];
+    if (c.z == z && c.i == i) {
+      if (c.row != nullptr) {
+        return c.row[j];
+      }
+      if (j >= c.lo && j <= c.hi) {
+        return c.word;
+      }
+    }
+    return fillWiring(c, z, i, j);
+  }
+  uint64_t viaWordUnchecked(const int z, const int i, const int v)
+  {
+    Cursor& c = via_[slot(z, i)];
+    if (c.z == z && c.i == i) {
+      if (c.row != nullptr) {
+        return c.row[v];
+      }
+      if (v >= c.lo && v <= c.hi) {
+        return c.word;
+      }
+    }
+    return fillVia(c, z, i, v);
+  }
   uint64_t wiringWord(const int z, const int i, const int j)
   {
     // A cursor can outlive a footprint scope; dense rows also span tiles.

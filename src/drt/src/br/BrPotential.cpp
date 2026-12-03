@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -143,31 +144,116 @@ void SimplePotential::prepare(const LayerCostRates& rates,
                               const std::vector<TargetRectangle>& targets)
 {
   counters_.prepares++;
-  // The table depends on the rates only.
-  const bool same_rates = table_valid_ && num_layers_ == rates.numLayers()
-                          && rates_.horizontal == rates.horizontal
-                          && rates_.vertical == rates.vertical
-                          && std::equal(rates.via_up.begin(),
-                                        rates.via_up.end(),
-                                        rates_.via_up.begin(),
-                                        rates_.via_up.end());
-  num_layers_ = rates.numLayers();
-  assert(num_layers_ <= kMaxPotentialLayers);
-  rates_.horizontal.assign(rates.horizontal.begin(), rates.horizontal.end());
-  rates_.vertical.assign(rates.vertical.begin(), rates.vertical.end());
-  rates_.via_up.assign(rates.via_up.begin(), rates.via_up.end());
-  rates_.via_up.resize(std::max(num_layers_ - 1, 0), kInfCost);
-  buildViaPrefix(
-      rates_.via_up, num_layers_, via_prefix_, via_forbidden_prefix_);
-  min_horizontal_ = kInfCost;
-  min_vertical_ = kInfCost;
-  for (int z = 0; z < num_layers_; z++) {
-    min_horizontal_ = std::min(min_horizontal_, rates_.horizontal[z]);
-    min_vertical_ = std::min(min_vertical_, rates_.vertical[z]);
-  }
-  targets_.assign(targets.begin(), targets.end());
+  // The table depends on the rates only; skip rebuilding everything when the
+  // rates are unchanged (common case across bulk-routing searches).
+  const int new_layers = rates.numLayers();
+  const int expected_vias = std::max(new_layers - 1, 0);
+  const bool same_rates
+      = table_valid_ && num_layers_ == new_layers
+        && rates_.horizontal == rates.horizontal
+        && rates_.vertical == rates.vertical
+        && static_cast<int>(rates_.via_up.size()) == expected_vias && [&]() {
+             for (int z = 0; z < expected_vias; z++) {
+               const Cost v = z < static_cast<int>(rates.via_up.size())
+                                  ? rates.via_up[z]
+                                  : kInfCost;
+               if (rates_.via_up[z] != v) {
+                 return false;
+               }
+             }
+             return true;
+           }();
   if (!same_rates) {
+    num_layers_ = new_layers;
+    assert(num_layers_ <= kMaxPotentialLayers);
+    rates_.horizontal.assign(rates.horizontal.begin(), rates.horizontal.end());
+    rates_.vertical.assign(rates.vertical.begin(), rates.vertical.end());
+    rates_.via_up.assign(rates.via_up.begin(), rates.via_up.end());
+    rates_.via_up.resize(expected_vias, kInfCost);
+    buildViaPrefix(
+        rates_.via_up, num_layers_, via_prefix_, via_forbidden_prefix_);
+    min_horizontal_ = kInfCost;
+    min_vertical_ = kInfCost;
+    for (int z = 0; z < num_layers_; z++) {
+      min_horizontal_ = std::min(min_horizontal_, rates_.horizontal[z]);
+      min_vertical_ = std::min(min_vertical_, rates_.vertical[z]);
+    }
     buildTable();
+  }
+  // Exact dominance pruning: remove any target rectangle B that is everywhere
+  // >= another kept target A under SimplePotential (zero heuristic loosening).
+  const size_t raw_n = targets.size();
+  std::vector<size_t> kept;
+  kept.reserve(raw_n);
+  if (raw_n > 1 && raw_n <= 128) {
+    std::vector<size_t> order(raw_n);
+    for (size_t b = 0; b < raw_n; b++) {
+      order[b] = b;
+    }
+    std::ranges::sort(order, [&](const size_t a, const size_t b) {
+      return targets[a].terminal_cost < targets[b].terminal_cost;
+    });
+    for (const size_t bi : order) {
+      const TargetRectangle& b = targets[bi];
+      if (b.terminal_cost >= kInfCost) {
+        continue;
+      }
+      bool dominated = false;
+      for (const size_t ai : kept) {
+        const TargetRectangle& a = targets[ai];
+        const Cost dx = std::max<Cost>({0, a.xlo - b.xlo, b.xhi - a.xhi});
+        const Cost dy = std::max<Cost>({0, a.ylo - b.ylo, b.yhi - a.yhi});
+        const Cost d = pointDistance(a.z, b.z, dx, dy);
+        if (addCost(a.terminal_cost, d) <= b.terminal_cost) {
+          dominated = true;
+          break;
+        }
+      }
+      if (!dominated) {
+        kept.push_back(bi);
+      }
+    }
+  } else {
+    for (size_t b = 0; b < raw_n; b++) {
+      if (targets[b].terminal_cost < kInfCost) {
+        kept.push_back(b);
+      }
+    }
+  }
+  const size_t n = kept.size();
+  xlo_.resize(n);
+  xhi_.resize(n);
+  ylo_.resize(n);
+  yhi_.resize(n);
+  tz_.resize(n);
+  term_cost_.resize(n);
+  min_xlo_ = std::numeric_limits<Coord>::max();
+  max_xhi_ = std::numeric_limits<Coord>::min();
+  min_ylo_ = std::numeric_limits<Coord>::max();
+  max_yhi_ = std::numeric_limits<Coord>::min();
+  for (size_t idx = 0; idx < n; idx++) {
+    const TargetRectangle& t = targets[kept[idx]];
+    xlo_[idx] = t.xlo;
+    xhi_[idx] = t.xhi;
+    ylo_[idx] = t.ylo;
+    yhi_[idx] = t.yhi;
+    tz_[idx] = t.z;
+    term_cost_[idx] = t.terminal_cost;
+    min_xlo_ = std::min(min_xlo_, t.xlo);
+    max_xhi_ = std::max(max_xhi_, t.xhi);
+    min_ylo_ = std::min(min_ylo_, t.ylo);
+    max_yhi_ = std::max(max_yhi_, t.yhi);
+  }
+  if (n > 1) {
+    via_bound_.resize(static_cast<size_t>(num_layers_) * n);
+    for (int z = 0; z < num_layers_; z++) {
+      Cost* row = via_bound_.data() + static_cast<size_t>(z) * n;
+      for (size_t b = 0; b < n; b++) {
+        row[b] = addCost(viaCost(tz_[b], z), term_cost_[b]);
+      }
+    }
+  } else {
+    via_bound_.clear();
   }
 }
 
@@ -224,6 +310,94 @@ void SimplePotential::buildTable()
       first_[static_cast<size_t>(tz) * n + z + 1]
           = static_cast<int>(functions_.size());
     }
+  }
+  all_finite_ = min_horizontal_ < kInfCost && min_vertical_ < kInfCost;
+  for (const LinearCost& f : functions_) {
+    if (f.horizontal >= kInfCost || f.vertical >= kInfCost) {
+      all_finite_ = false;
+      break;
+    }
+  }
+  fast_two_func_ = all_finite_;
+  if (fast_two_func_) {
+    pair2_.resize(static_cast<size_t>(n) * n);
+    for (int z = 0; z < n && fast_two_func_; z++) {
+      for (int tz = 0; tz < n; tz++) {
+        const size_t k = static_cast<size_t>(tz) * n + z;
+        const int cnt = first_[k + 1] - first_[k];
+        if (cnt < 1 || cnt > 2) {
+          fast_two_func_ = false;
+          break;
+        }
+        const LinearCost& f0 = functions_[first_[k]];
+        const LinearCost& f1 = functions_[first_[k] + (cnt == 2 ? 1 : 0)];
+        pair2_[static_cast<size_t>(z) * n + tz] = Pair2{
+            f0.constant,
+            f0.horizontal,
+            f0.vertical,
+            f1.constant,
+            f1.horizontal,
+            f1.vertical,
+        };
+      }
+    }
+  }
+  fast_uni_
+      = !all_finite_ && min_horizontal_ < kInfCost && min_vertical_ < kInfCost;
+  if (fast_uni_) {
+    for (const LinearCost& f : functions_) {
+      if ((f.horizontal != min_horizontal_ && f.horizontal < kInfCost)
+          || (f.vertical != min_vertical_ && f.vertical < kInfCost)) {
+        fast_uni_ = false;
+        break;
+      }
+    }
+  }
+  if (fast_uni_) {
+    pair_uni_.resize(static_cast<size_t>(n) * n);
+    for (int z = 0; z < n; z++) {
+      for (int tz = 0; tz < n; tz++) {
+        const size_t k = static_cast<size_t>(tz) * n + z;
+        std::array<Cost, 4> c{kInfCost, kInfCost, kInfCost, kInfCost};
+        for (int f = first_[k], end = first_[k + 1]; f < end; f++) {
+          const LinearCost& fn = functions_[f];
+          c[0] = std::min(c[0], fn.constant);
+          if (fn.vertical < kInfCost) {
+            c[1] = std::min(c[1], fn.constant);
+          }
+          if (fn.horizontal < kInfCost) {
+            c[2] = std::min(c[2], fn.constant);
+          }
+          if (fn.horizontal < kInfCost && fn.vertical < kInfCost) {
+            c[3] = std::min(c[3], fn.constant);
+          }
+        }
+        pair_uni_[static_cast<size_t>(z) * n + tz] = c;
+      }
+    }
+  }
+  // Self-verify per query layer z whether every tabulated function across all
+  // target layers has horizontal == min_horizontal_ (or vertical ==
+  // min_vertical_), enabling O(1) exact rayDelta along preferred-direction
+  // tracks.
+  h_min_rate_layer_.assign(n, 0);
+  v_min_rate_layer_.assign(n, 0);
+  for (int z = 0; z < n; z++) {
+    bool h_ok = min_horizontal_ < kInfCost;
+    bool v_ok = min_vertical_ < kInfCost;
+    for (int tz = 0; tz < n && (h_ok || v_ok); tz++) {
+      const size_t k = static_cast<size_t>(tz) * n + z;
+      for (int f = first_[k]; f < first_[k + 1]; f++) {
+        if (functions_[f].horizontal != min_horizontal_) {
+          h_ok = false;
+        }
+        if (functions_[f].vertical != min_vertical_) {
+          v_ok = false;
+        }
+      }
+    }
+    h_min_rate_layer_[z] = h_ok ? 1 : 0;
+    v_min_rate_layer_[z] = v_ok ? 1 : 0;
   }
   table_valid_ = true;
 }
@@ -304,38 +478,151 @@ Cost SimplePotential::pointDistanceSweep(const int target_z,
 Cost SimplePotential::query(const int z, const Coord x, const Coord y) const
 {
   counters_.queries++;
-  // The L1 bound (minimum rates times the gaps plus the via stack, which
-  // every path between the two layers uses) orders the targets; the exact
-  // Theorem 3 evaluation stops once the bound reaches the best distance.
-  constexpr int kOrderedTargets = 16;
-  const int num_targets = static_cast<int>(targets_.size());
-  std::array<std::pair<Cost, int>, kOrderedTargets> order;
-  const int ordered = std::min(num_targets, kOrderedTargets);
-  auto bound = [&](const TargetRectangle& t) {
-    const Cost gaps
-        = addCost(scaleCost(min_horizontal_, axisGap(x, t.xlo, t.xhi)),
-                  scaleCost(min_vertical_, axisGap(y, t.ylo, t.yhi)));
-    return addCost(addCost(gaps, viaCost(t.z, z)), t.terminal_cost);
-  };
-  for (int k = 0; k < ordered; k++) {
-    order[k] = {bound(targets_[k]), k};
-    for (int m = k; m > 0 && order[m].first < order[m - 1].first; m--) {
-      std::swap(order[m], order[m - 1]);
-    }
+  const size_t n = xlo_.size();
+  if (n == 0) {
+    return kInfCost;
   }
+  const int layers = num_layers_;
+  if (n == 1) {
+    const Cost dx = axisGap(x, xlo_[0], xhi_[0]);
+    const Cost dy = axisGap(y, ylo_[0], yhi_[0]);
+    if (fast_two_func_) {
+      const Pair2& p = pair2_[static_cast<size_t>(z) * layers + tz_[0]];
+      const Cost d0 = p.c0 + p.h0 * dx + p.v0 * dy;
+      const Cost d1 = p.c1 + p.h1 * dx + p.v1 * dy;
+      return clampCost(std::min(d0, d1) + term_cost_[0]);
+    }
+    if (fast_uni_) {
+      const int mask = (dx != 0 ? 2 : 0) | (dy != 0 ? 1 : 0);
+      const Cost base
+          = pair_uni_[static_cast<size_t>(z) * layers + tz_[0]][mask];
+      if (base >= kInfCost) {
+        return kInfCost;
+      }
+      return clampCost(base + dx * min_horizontal_ + dy * min_vertical_
+                       + term_cost_[0]);
+    }
+    const size_t k = static_cast<size_t>(tz_[0]) * layers + z;
+    Cost best = kInfCost;
+    if (all_finite_) {
+      for (int f = first_[k], end = first_[k + 1]; f < end; f++) {
+        const LinearCost& c = functions_[f];
+        best = std::min(best, c.constant + c.horizontal * dx + c.vertical * dy);
+      }
+      return best >= kInfCost ? kInfCost : addCost(best, term_cost_[0]);
+    }
+    for (int f = first_[k], end = first_[k + 1]; f < end; f++) {
+      const LinearCost& c = functions_[f];
+      if ((dx != 0 && c.horizontal >= kInfCost)
+          || (dy != 0 && c.vertical >= kInfCost)) {
+        continue;
+      }
+      const Cost ch = dx != 0 ? c.horizontal * dx : 0;
+      const Cost cv = dy != 0 ? c.vertical * dy : 0;
+      best = std::min(best, c.constant + ch + cv);
+    }
+    return best >= kInfCost ? kInfCost : addCost(best, term_cost_[0]);
+  }
+  const Cost* vb = via_bound_.data() + static_cast<size_t>(z) * n;
   Cost best = kInfCost;
-  auto evaluate = [&](const TargetRectangle& t) {
-    const Cost d = pointDistance(
-        t.z, z, axisGap(x, t.xlo, t.xhi), axisGap(y, t.ylo, t.yhi));
-    best = std::min(best, addCost(d, t.terminal_cost));
-  };
-  for (int k = 0; k < ordered && order[k].first < best; k++) {
-    evaluate(targets_[order[k].second]);
-  }
-  for (int k = ordered; k < num_targets; k++) {
-    if (bound(targets_[k]) < best) {
-      evaluate(targets_[k]);
+  if (fast_two_func_) {
+    const Pair2* row = pair2_.data() + static_cast<size_t>(z) * layers;
+    for (size_t b = 0; b < n; b++) {
+      if (vb[b] >= best) {
+        continue;
+      }
+      const Cost dx = axisGap(x, xlo_[b], xhi_[b]);
+      const Cost dy = axisGap(y, ylo_[b], yhi_[b]);
+      const Cost lb = dx * min_horizontal_ + dy * min_vertical_ + vb[b];
+      if (lb >= best) {
+        continue;
+      }
+      const Pair2& p = row[tz_[b]];
+      const Cost tc = term_cost_[b];
+      const Cost d0 = p.c0 + p.h0 * dx + p.v0 * dy + tc;
+      const Cost d1 = p.c1 + p.h1 * dx + p.v1 * dy + tc;
+      best = std::min(best, std::min(d0, d1));
     }
+    return clampCost(best);
+  }
+  if (fast_uni_) {
+    const std::array<Cost, 4>* row
+        = pair_uni_.data() + static_cast<size_t>(z) * layers;
+    for (size_t b = 0; b < n; b++) {
+      if (vb[b] >= best) {
+        continue;
+      }
+      const Cost dx = axisGap(x, xlo_[b], xhi_[b]);
+      const Cost dy = axisGap(y, ylo_[b], yhi_[b]);
+      const Cost l1 = dx * min_horizontal_ + dy * min_vertical_;
+      if (l1 + vb[b] >= best) {
+        continue;
+      }
+      const int mask = (dx != 0 ? 2 : 0) | (dy != 0 ? 1 : 0);
+      const Cost base = row[tz_[b]][mask];
+      if (base < kInfCost) {
+        best = std::min(best, base + l1 + term_cost_[b]);
+      }
+    }
+    return clampCost(best);
+  }
+  if (all_finite_) {
+    for (size_t b = 0; b < n; b++) {
+      if (vb[b] >= best) {
+        continue;
+      }
+      const Cost dx = axisGap(x, xlo_[b], xhi_[b]);
+      const Cost dy = axisGap(y, ylo_[b], yhi_[b]);
+      const Cost lb = dx * min_horizontal_ + dy * min_vertical_ + vb[b];
+      if (lb >= best) {
+        continue;
+      }
+      const size_t k = static_cast<size_t>(tz_[b]) * layers + z;
+      const Cost tc = term_cost_[b];
+      for (int f = first_[k], end = first_[k + 1]; f < end; f++) {
+        const LinearCost& c = functions_[f];
+        best = std::min(best,
+                        c.constant + c.horizontal * dx + c.vertical * dy + tc);
+      }
+    }
+    return clampCost(best);
+  }
+  if (min_horizontal_ < kInfCost && min_vertical_ < kInfCost) {
+    for (size_t b = 0; b < n; b++) {
+      if (vb[b] >= best) {
+        continue;
+      }
+      const Cost dx = axisGap(x, xlo_[b], xhi_[b]);
+      const Cost dy = axisGap(y, ylo_[b], yhi_[b]);
+      const Cost lb = dx * min_horizontal_ + dy * min_vertical_ + vb[b];
+      if (lb >= best) {
+        continue;
+      }
+      const size_t k = static_cast<size_t>(tz_[b]) * layers + z;
+      const Cost tc = term_cost_[b];
+      for (int f = first_[k], end = first_[k + 1]; f < end; f++) {
+        const LinearCost& c = functions_[f];
+        if ((dx != 0 && c.horizontal >= kInfCost)
+            || (dy != 0 && c.vertical >= kInfCost)) {
+          continue;
+        }
+        const Cost ch = dx != 0 ? c.horizontal * dx : 0;
+        const Cost cv = dy != 0 ? c.vertical * dy : 0;
+        best = std::min(best, c.constant + ch + cv + tc);
+      }
+    }
+    return clampCost(best);
+  }
+  for (size_t b = 0; b < n; b++) {
+    const Cost dx = axisGap(x, xlo_[b], xhi_[b]);
+    const Cost dy = axisGap(y, ylo_[b], yhi_[b]);
+    const Cost gaps
+        = addCost(scaleCost(min_horizontal_, dx), scaleCost(min_vertical_, dy));
+    if (addCost(gaps, vb[b]) >= best) {
+      continue;
+    }
+    const Cost d = pointDistance(tz_[b], z, dx, dy);
+    best = std::min(best, addCost(d, term_cost_[b]));
   }
   return best;
 }

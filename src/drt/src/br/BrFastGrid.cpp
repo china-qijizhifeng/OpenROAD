@@ -749,6 +749,8 @@ uint64_t FastGridReader::fillWiring(Cursor& c,
     if (r + 1 < v.n && x >= v.starts[r + 1]
         && (r + 2 >= v.n || x < v.starts[r + 2])) {
       r++;
+    } else if (r > 0 && x < v.starts[r] && x >= v.starts[r - 1]) {
+      r--;
     } else {
       r = static_cast<int>(std::upper_bound(v.starts, v.starts + v.n, x)
                            - v.starts)

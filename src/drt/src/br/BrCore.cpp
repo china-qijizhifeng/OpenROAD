@@ -8,28 +8,94 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <vector>
+
+#include "br/BrAccessFootprint.h"
+#include "br/BrPotential.h"
 
 namespace drt::br {
 
 void TargetBoxBound::setup(const SearchRequest& request,
                            const std::vector<Cost>& via_prefix,
-                           const Cost min_via_cost)
+                           const Cost min_via_cost,
+                           const Cost prune_rate)
 {
-  const size_t n = request.target_boxes.size();
+  const size_t raw_n = request.target_boxes.size();
   const size_t layers = via_prefix.size();
+  auto via_gap = [&](const int z0, const int z1) -> Cost {
+    const int lo = std::min(z0, z1);
+    const int hi = std::max(z0, z1);
+    return request.exact_future_cost ? (via_prefix[hi] - via_prefix[lo])
+                                     : (hi - lo) * min_via_cost;
+  };
+  // Exact dominance pruning: drop any box B that is everywhere >= another
+  // kept box A under pi_H (zero heuristic loosening).
+  std::vector<size_t> kept;
+  kept.reserve(raw_n);
+  if (prune_rate > 0 && raw_n > 1 && raw_n <= 128) {
+    std::vector<size_t> order(raw_n);
+    for (size_t b = 0; b < raw_n; b++) {
+      order[b] = b;
+    }
+    std::ranges::sort(order, [&](const size_t a, const size_t b) {
+      const Cost ca
+          = request.exact_future_cost ? request.target_boxes[a].cost : 0;
+      const Cost cb
+          = request.exact_future_cost ? request.target_boxes[b].cost : 0;
+      return ca < cb;
+    });
+    for (const size_t bi : order) {
+      const TargetBox& b = request.target_boxes[bi];
+      const Cost cb = request.exact_future_cost ? b.cost : 0;
+      bool dominated = false;
+      for (const size_t ai : kept) {
+        const TargetBox& a = request.target_boxes[ai];
+        const Cost ca = request.exact_future_cost ? a.cost : 0;
+        const Cost dx = std::max<Cost>({0, a.xlo - b.xlo, b.xhi - a.xhi});
+        const Cost dy = std::max<Cost>({0, a.ylo - b.ylo, b.yhi - a.yhi});
+        Cost dz = 0;
+        if (a.zlo > b.zlo) {
+          dz = std::max(dz, via_gap(b.zlo, a.zlo));
+        }
+        if (b.zhi > a.zhi) {
+          dz = std::max(dz, via_gap(a.zhi, b.zhi));
+        }
+        if (ca + (dx + dy) * prune_rate + dz <= cb) {
+          dominated = true;
+          break;
+        }
+      }
+      if (!dominated) {
+        kept.push_back(bi);
+      }
+    }
+  } else {
+    for (size_t b = 0; b < raw_n; b++) {
+      kept.push_back(b);
+    }
+  }
+  const size_t n = kept.size();
   xlo_.resize(n);
   xhi_.resize(n);
   ylo_.resize(n);
   yhi_.resize(n);
   constant_.resize(n * layers);
-  for (size_t b = 0; b < n; b++) {
-    const TargetBox& box = request.target_boxes[b];
-    xlo_[b] = box.xlo;
-    xhi_[b] = box.xhi;
-    ylo_[b] = box.ylo;
-    yhi_[b] = box.yhi;
+  min_xlo_ = std::numeric_limits<Coord>::max();
+  max_xhi_ = std::numeric_limits<Coord>::min();
+  min_ylo_ = std::numeric_limits<Coord>::max();
+  max_yhi_ = std::numeric_limits<Coord>::min();
+  for (size_t idx = 0; idx < n; idx++) {
+    const TargetBox& box = request.target_boxes[kept[idx]];
+    xlo_[idx] = box.xlo;
+    xhi_[idx] = box.xhi;
+    ylo_[idx] = box.ylo;
+    yhi_[idx] = box.yhi;
+    min_xlo_ = std::min(min_xlo_, box.xlo);
+    max_xhi_ = std::max(max_xhi_, box.xhi);
+    min_ylo_ = std::min(min_ylo_, box.ylo);
+    max_yhi_ = std::max(max_yhi_, box.yhi);
     for (size_t z = 0; z < layers; z++) {
       // Via bound from z to the box's layer range (exact: the cheapest via
       // stack; otherwise layers * cheapest via).
@@ -42,13 +108,16 @@ void TargetBoxBound::setup(const SearchRequest& request,
         via = request.exact_future_cost ? via_prefix[iz] - via_prefix[box.zhi]
                                         : (iz - box.zhi) * min_via_cost;
       }
-      constant_[z * n + b] = via + (request.exact_future_cost ? box.cost : 0);
+      constant_[z * n + idx] = via + (request.exact_future_cost ? box.cost : 0);
     }
   }
 }
 
 Cost PathSearch::futureCost(const int z, const Coord x, const Coord y) const
 {
+  if (simple_oracle_ != nullptr) {
+    return simple_oracle_->query(z, x, y);
+  }
   if (req_->future_cost != nullptr) {
     return req_->future_cost->query(z, x, y);
   }
@@ -161,6 +230,27 @@ bool PathSearch::relax(const int z,
   label.parent = parent;
   const auto [x, y] = graph_.layers[z].point(i, j);
   push(makeItem(g + futureCost(z, x, y), g, z, i, j, 0, dir));
+  return true;
+}
+
+bool PathSearch::relaxLocal(const int z,
+                            const int i,
+                            const int j,
+                            const size_t li,
+                            const Cost g,
+                            const Parent parent,
+                            const int8_t dir,
+                            Cost& out_key)
+{
+  Label& label = labelAt(li);
+  if (g >= label.dist) {
+    return false;
+  }
+  label.dist = g;
+  label.parent = parent;
+  const auto [x, y] = graph_.layers[z].point(i, j);
+  out_key = g + futureCost(z, x, y);
+  push(makeItem(out_key, g, z, i, j, 0, dir));
   return true;
 }
 
@@ -369,12 +459,574 @@ void PathSearch::setupWindow(const SearchRequest& request)
     total += static_cast<size_t>(w.ni) * w.nj;
   }
   epoch_ = labels_.reset(total, request.label_limit);
+  label_page_ = std::numeric_limits<size_t>::max();
+  label_ptr_ = nullptr;
   for (const DiscountRun& run : request.discounts) {
     for (int j = run.jlo; j < run.jhi; j++) {
       size_t li = 0;
       if (local(run.z, run.i, j, li)) {
         labels_[li].marks |= kMarkDiscount;
       }
+    }
+  }
+}
+
+bool PathSearch::settleFast(const int z,
+                            const int i,
+                            const int j,
+                            const size_t li,
+                            const Cost g,
+                            const Cost key,
+                            const uint64_t own_word,
+                            const bool has_below,
+                            const uint64_t below_word,
+                            const bool has_above,
+                            const uint64_t above_word,
+                            bool& sink_pushed)
+{
+  const SearchRequest& request = *req_;
+  const Region& region = *request.region;
+  const TrackLayer& layer = graph_.layers[z];
+  const int tiles_y = region.tiles_y;
+  const bool horiz = layer.horizontal;
+  const int wire_type = request.wire_type;
+  const int s_jog = FastGrid::wiringShift(wire_type, 1);
+  const int s_via_up = FastGrid::wiringShift(wire_type, 2);
+  const int s_via_down = FastGrid::wiringShift(wire_type, 3);
+  const int s_cut0 = FastGrid::viaShift(wire_type, 0);
+  const int s_cut1 = FastGrid::viaShift(wire_type, 1);
+
+  bool tie_pushed = false;
+  sink_pushed = false;
+  res_->settled++;
+  const Label& lbl = labelAt(li);
+  const bool is_source = (lbl.marks & kMarkSource) != 0;
+  if ((lbl.marks & kMarkTarget) != 0) [[unlikely]] {
+    const auto& t = request.targets[lbl.target_index];
+    const Cost skey = g + t.cost;
+    push(makeItem(skey, g, z, i, j, lbl.target_index, 2));
+    if (skey <= key) {
+      tie_pushed = true;
+      sink_pushed = true;
+    }
+  }
+  const At av{z, i, j};
+
+  // Jogs (non-preferred direction, adjacent tracks).
+  if (layer.jogs) {
+    const RipupLevel own_jog = FastGrid::field(own_word, s_jog);
+    if (is_source || usable(own_jog)) {
+      const Cost own_pen = is_source ? 0 : penaltyFast(av, own_jog);
+      const int pt = layer.pos_tile[j];
+      const int tt = layer.track_tile[i];
+      const size_t own_tile = horiz ? static_cast<size_t>(pt) * tiles_y + tt
+                                    : static_cast<size_t>(tt) * tiles_y + pt;
+      const Cost jog_fac = (request.jog_low_tiles != nullptr
+                            && (*request.jog_low_tiles)[z][own_tile] != 0)
+                               ? layer.jog_factor_low
+                               : layer.jog_factor;
+      const uint8_t* const reg_z = region.allowed[z].data();
+      const Window& win = window_[z];
+      const bool has_corridor = request.corridor_cost_percent != 0;
+      if (i > 0 && i - 1 >= win.i0) {
+        const int tt2 = layer.track_tile[i - 1];
+        const uint8_t cell2
+            = reg_z[horiz ? static_cast<size_t>(pt) * tiles_y + tt2
+                          : static_cast<size_t>(tt2) * tiles_y + pt];
+        if (cell2 != 0) {
+          uint64_t w2;
+          if (has_below) {
+            w2 = below_word;
+          } else {
+            w2 = reader_.wiringWordUnchecked(z, i - 1, j);
+            counters_.fast_grid++;
+          }
+          const RipupLevel lw = FastGrid::field(w2, s_jog);
+          if (usable(lw)) {
+            const RipupLevel le = ((w2 >> FastGrid::kJogEdgeBit) & 1)
+                                      ? oracleEdgeLevel(z, i - 1, j, kJogEdge)
+                                      : std::max(own_jog, lw);
+            if (usable(le)) {
+              const Cost jog
+                  = jog_fac * std::abs(layer.tracks[i - 1] - layer.tracks[i]);
+              const Cost corr
+                  = (has_corridor && cell2 == 2)
+                        ? (jog * request.corridor_cost_percent / 100)
+                        : 0;
+              const At aw{z, i - 1, j};
+              const Cost c = jog + corr + own_pen + penaltyFast(aw, lw)
+                             + penaltyFast(aw, le);
+              Cost pkey = 0;
+              if (relaxLocal(
+                      z, i - 1, j, li - win.nj, g + c, kFromTrackAbove, 0, pkey)
+                  && pkey <= key) {
+                tie_pushed = true;
+              }
+            }
+          }
+        }
+      }
+      if (i + 1 < layer.numTracks() && i + 1 < win.i0 + win.ni) {
+        const int tt2 = layer.track_tile[i + 1];
+        const uint8_t cell2
+            = reg_z[horiz ? static_cast<size_t>(pt) * tiles_y + tt2
+                          : static_cast<size_t>(tt2) * tiles_y + pt];
+        if (cell2 != 0) {
+          uint64_t w2;
+          if (has_above) {
+            w2 = above_word;
+          } else {
+            w2 = reader_.wiringWordUnchecked(z, i + 1, j);
+            counters_.fast_grid++;
+          }
+          const RipupLevel lw = FastGrid::field(w2, s_jog);
+          if (usable(lw)) {
+            const RipupLevel le = ((own_word >> FastGrid::kJogEdgeBit) & 1)
+                                      ? oracleEdgeLevel(z, i, j, kJogEdge)
+                                      : std::max(own_jog, lw);
+            if (usable(le)) {
+              const Cost jog
+                  = jog_fac * std::abs(layer.tracks[i + 1] - layer.tracks[i]);
+              const Cost corr
+                  = (has_corridor && cell2 == 2)
+                        ? (jog * request.corridor_cost_percent / 100)
+                        : 0;
+              const At aw{z, i + 1, j};
+              const Cost c = jog + corr + own_pen + penaltyFast(aw, lw)
+                             + penaltyFast(av, le);
+              Cost pkey = 0;
+              if (relaxLocal(
+                      z, i + 1, j, li + win.nj, g + c, kFromTrackBelow, 0, pkey)
+                  && pkey <= key) {
+                tie_pushed = true;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Same-net via rules: looked up lazily only if a via is otherwise legal.
+  const SameNetVias* same_net = request.same_net_vias;
+  At entered{-1, 0, 0};
+  bool walked = false;
+  auto via_ok = [&](const int zv, const int vi, const int vj) {
+    if (same_net == nullptr || !same_net->active(zv)) {
+      return true;
+    }
+    if (!same_net->allowed(zv, vi, vj)) {
+      return false;
+    }
+    if (!walked) {
+      walked = true;
+      if (!is_source) {
+        enteringVia(z, i, j, same_net->reach, entered);
+      }
+    }
+    return entered.z != zv
+           || same_net->pairAllowed(zv, vi, vj, entered.i, entered.j, z);
+  };
+
+  // Via up: check own pad and fast-grid legality before touching layer z + 1
+  // labels or walking enteringVia.
+  if (z + 1 < graph_.numLayers()) {
+    const RipupLevel pad = FastGrid::field(own_word, s_via_up);
+    if (usable(pad)) {
+      const int i2 = layer.up_track[j];
+      if (i2 >= 0) {
+        const int j2 = layer.up_pos[i];
+        if (j2 >= 0 && region.contains(graph_.layers[z + 1], z + 1, i2, j2)) {
+          const int c_idx = grid_.viaIndex(z, j);
+          if (c_idx >= 0) {
+            const uint64_t vw = reader_.viaWordUnchecked(z, i, c_idx);
+            counters_.fast_grid++;
+            const RipupLevel cut = std::max(FastGrid::field(vw, s_cut0),
+                                            FastGrid::field(vw, s_cut1));
+            if (usable(cut)) {
+              const uint64_t tw = reader_.wiringWordUnchecked(z + 1, i2, j2);
+              counters_.fast_grid++;
+              const RipupLevel top = FastGrid::field(tw, s_via_down);
+              size_t li2 = 0;
+              if (usable(top) && via_ok(z, i, j) && local(z + 1, i2, j2, li2)) {
+                const At aw{z + 1, i2, j2};
+                const Cost c = graph_.via_cost[z] + penaltyFast(av, pad)
+                               + penaltyFast(av, cut) + penaltyFast(aw, top);
+                Cost pkey = 0;
+                if (relaxLocal(
+                        z + 1, i2, j2, li2, g + c, kFromLayerBelow, 0, pkey)
+                    && pkey <= key) {
+                  tie_pushed = true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Via down: check own pad and fast-grid legality before touching layer z - 1
+  // labels or walking enteringVia.
+  if (z > 0) {
+    const RipupLevel top = FastGrid::field(own_word, s_via_down);
+    if (usable(top)) {
+      const int i2 = layer.down_track[j];
+      if (i2 >= 0) {
+        const int j2 = layer.down_pos[i];
+        if (j2 >= 0 && region.contains(graph_.layers[z - 1], z - 1, i2, j2)) {
+          const int c_idx = grid_.viaIndex(z - 1, j2);
+          if (c_idx >= 0) {
+            const uint64_t pw = reader_.wiringWordUnchecked(z - 1, i2, j2);
+            counters_.fast_grid++;
+            const RipupLevel pad = FastGrid::field(pw, s_via_up);
+            if (usable(pad)) {
+              const uint64_t vw = reader_.viaWordUnchecked(z - 1, i2, c_idx);
+              counters_.fast_grid++;
+              const RipupLevel cut = std::max(FastGrid::field(vw, s_cut0),
+                                              FastGrid::field(vw, s_cut1));
+              size_t li2 = 0;
+              if (usable(cut) && via_ok(z - 1, i2, j2)
+                  && local(z - 1, i2, j2, li2)) {
+                const At aw{z - 1, i2, j2};
+                const Cost c = graph_.via_cost[z - 1] + penaltyFast(av, top)
+                               + penaltyFast(aw, pad) + penaltyFast(aw, cut);
+                Cost pkey = 0;
+                if (relaxLocal(
+                        z - 1, i2, j2, li2, g + c, kFromLayerAbove, 0, pkey)
+                    && pkey <= key) {
+                  tie_pushed = true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return tie_pushed;
+}
+
+void PathSearch::runFastLoop()
+{
+  const SearchRequest& request = *req_;
+  SearchResult& result = *res_;
+  const Region& region = *request.region;
+  const int tiles_y = region.tiles_y;
+  const int wire_type = request.wire_type;
+  const int s_wire = FastGrid::wiringShift(wire_type, 0);
+  const bool has_spread
+      = request.spread_cost != 0 && request.spread_tiles != nullptr;
+  const bool has_corridor = request.corridor_cost_percent != 0;
+  const bool has_discounts = !request.discounts.empty();
+  const bool use_oracle = request.future_cost != nullptr;
+  const bool has_boxes = !boxes_.empty();
+
+  struct RayStep
+  {
+    int j = 0;
+    size_t li = 0;
+    Cost g = 0;
+    Cost h = 0;
+    Cost key = 0;
+    uint64_t own_word = 0;
+    RipupLevel own_wire = kLegal;
+    bool has_below = false;
+    uint64_t below_word = 0;
+    bool has_above = false;
+    uint64_t above_word = 0;
+  };
+
+  while (!queue_.empty()) {
+    if (labels_.overflow()) [[unlikely]] {
+      result.aborted = true;
+      break;
+    }
+    const Item item = queue_.pop();
+    result.heap_pops++;
+    const int item_dir = VertexOrder::dir(item.order);
+    if (item_dir == 1 || item_dir == -1) {
+      result.run_label_pops++;
+    }
+    const int z = order_.z(item.order);
+    const int i = order_.i(item.order);
+    int cj = order_.j(item.order);
+    if (item_dir == 2) [[unlikely]] {
+      result.found = true;
+      result.cost = item.key;
+      result.target_id = request.targets[item.aux].id;
+      result.target_vertex = graph_.vertex(z, i, cj);
+      break;
+    }
+    size_t cli = 0;
+    local(z, i, cj, cli);
+    if (item.g > labelAt(cli).dist) {
+      continue;
+    }
+
+    const TrackLayer& layer = graph_.layers[z];
+    const Window& win = window_[z];
+    const int num_tracks = layer.numTracks();
+    const int num_pos = layer.numPositions();
+    const bool horiz = layer.horizontal;
+    const int track_tile = layer.track_tile[i];
+    const uint8_t* const reg_z = region.allowed[z].data();
+    const uint8_t* const spread_z
+        = has_spread ? (*request.spread_tiles)[z].data() : nullptr;
+
+    Cost cur_g = item.g;
+    Cost cur_key = item.key;
+    Cost cur_h
+        = (simple_oracle_ != nullptr || !use_oracle) ? (cur_key - cur_g) : 0;
+    int cur_dir = item_dir;
+    uint64_t own_word = reader_.wiringWordUnchecked(z, i, cj);
+    counters_.fast_grid++;
+    RipupLevel own_wire = FastGrid::field(own_word, s_wire);
+    bool has_below = false;
+    uint64_t below_word = 0;
+    bool has_above = false;
+    uint64_t above_word = 0;
+
+    auto eval_step = [&](const int d, RayStep& out) -> bool {
+      const int j2 = cj + d;
+      if (j2 < 0 || j2 >= num_pos) {
+        return false;
+      }
+      const int pt2 = layer.pos_tile[j2];
+      const size_t tidx = horiz
+                              ? static_cast<size_t>(pt2) * tiles_y + track_tile
+                              : static_cast<size_t>(track_tile) * tiles_y + pt2;
+      const uint8_t cell2 = reg_z[tidx];
+      if (cell2 == 0) {
+        return false;
+      }
+      const int dj2 = j2 - win.j0;
+      if (dj2 < 0 || dj2 >= win.nj) {
+        return false;
+      }
+      const size_t li2 = static_cast<size_t>(static_cast<ptrdiff_t>(cli) + d);
+      const Cost length = d > 0 ? (layer.positions[j2] - layer.positions[cj])
+                                : (layer.positions[cj] - layer.positions[j2]);
+      Cost rate = graph_.wire_unit;
+      if (has_discounts) [[unlikely]] {
+        const size_t disc_li = d > 0 ? cli : li2;
+        if ((labelAt(disc_li).marks & kMarkDiscount) != 0) {
+          rate = request.discount_rate;
+        }
+      }
+      const Cost base = length * rate;
+      const Cost corr = (has_corridor && cell2 == 2)
+                            ? (base * request.corridor_cost_percent / 100)
+                            : 0;
+      const Cost min_ng = cur_g + base + corr;
+      // Exact pre-check: all remaining terms (spread, rip-up penalties) are
+      // non-negative, so skip fast-grid and neighbor-track reads when the
+      // vertex already has a label <= min_ng.
+      if (min_ng >= peekDist(li2)) {
+        return false;
+      }
+      const uint64_t next_word = reader_.wiringWordUnchecked(z, i, j2);
+      counters_.fast_grid++;
+      const RipupLevel lw = FastGrid::field(next_word, s_wire);
+      if (!usable(lw)) {
+        return false;
+      }
+      const uint64_t lower_word = d > 0 ? own_word : next_word;
+      RipupLevel le;
+      if ((lower_word >> FastGrid::kWireEdgeBit) & 1) [[unlikely]] {
+        le = oracleEdgeLevel(z, i, d > 0 ? cj : j2, kWireEdge);
+        if (!usable(le)) {
+          return false;
+        }
+      } else {
+        le = std::max(own_wire, lw);
+        if (!usable(le)) {
+          return false;
+        }
+      }
+      Cost spread = 0;
+      bool hb = false;
+      uint64_t bw = 0;
+      bool ha = false;
+      uint64_t aw_word = 0;
+      if (has_spread && spread_z[tidx] != 0) {
+        if (i > 0) {
+          bw = reader_.wiringWordUnchecked(z, i - 1, j2);
+          hb = true;
+          if (FastGrid::field(bw, s_wire) != kLegal) {
+            spread = request.spread_cost;
+          }
+        }
+        if (spread == 0 && i + 1 < num_tracks) {
+          aw_word = reader_.wiringWordUnchecked(z, i + 1, j2);
+          ha = true;
+          if (FastGrid::field(aw_word, s_wire) != kLegal) {
+            spread = request.spread_cost;
+          }
+        }
+      }
+      const Cost ng = min_ng + spread + penaltyFast(At{z, i, j2}, lw)
+                      + penaltyFast(At{z, i, d > 0 ? cj : j2}, le);
+      Label& next_lbl = labelAt(li2);
+      if (ng >= next_lbl.dist) {
+        return false;
+      }
+      next_lbl.dist = ng;
+      next_lbl.parent = d > 0 ? kFromLower : kFromHigher;
+      Cost nh = 0;
+      if (simple_oracle_ != nullptr) {
+        Cost delta = 0;
+        if (cur_h < kInfCost
+            && simple_oracle_->rayDelta(
+                z, horiz, layer.positions[cj], layer.positions[j2], delta)) {
+          nh = cur_h + delta;
+        } else {
+          const auto [x2, y2] = layer.point(i, j2);
+          nh = simple_oracle_->query(z, x2, y2);
+        }
+      } else if (use_oracle) {
+        const auto [x2, y2] = layer.point(i, j2);
+        nh = request.future_cost->query(z, x2, y2);
+      } else if (has_boxes) {
+        Cost delta = 0;
+        if (boxes_.rayDelta(horiz,
+                            layer.positions[cj],
+                            layer.positions[j2],
+                            min_wire_rate_,
+                            delta)) {
+          nh = cur_h + delta;
+        } else {
+          const auto [x2, y2] = layer.point(i, j2);
+          nh = boxes_.at(z, x2, y2, min_wire_rate_);
+        }
+      }
+      out.j = j2;
+      out.li = li2;
+      out.g = ng;
+      out.h = nh;
+      out.key = ng + nh;
+      out.own_word = next_word;
+      out.own_wire = lw;
+      out.has_below = hb;
+      out.below_word = bw;
+      out.has_above = ha;
+      out.above_word = aw_word;
+      return true;
+    };
+
+    auto advance_to = [&](const RayStep& s, const int d) {
+      cj = s.j;
+      cli = s.li;
+      cur_g = s.g;
+      cur_h = s.h;
+      cur_key = s.key;
+      cur_dir = d;
+      own_word = s.own_word;
+      own_wire = s.own_wire;
+      has_below = s.has_below;
+      below_word = s.below_word;
+      has_above = s.has_above;
+      above_word = s.above_word;
+      result.ray_inline_steps++;
+    };
+
+    bool aborted = false;
+    while (true) {
+      bool sink_pushed = false;
+      const bool tie_pushed = settleFast(z,
+                                         i,
+                                         cj,
+                                         cli,
+                                         cur_g,
+                                         cur_key,
+                                         own_word,
+                                         has_below,
+                                         below_word,
+                                         has_above,
+                                         above_word,
+                                         sink_pushed);
+      if (cur_dir == 0) {
+        const bool is_source = (labelAt(cli).marks & kMarkSource) != 0;
+        if (!is_source && !usable(own_wire)) {
+          break;
+        }
+        RayStep s_lo;
+        RayStep s_hi;
+        const bool ok_lo = eval_step(-1, s_lo);
+        const bool ok_hi = eval_step(1, s_hi);
+        if (!ok_lo && !ok_hi) {
+          break;
+        }
+        if (ok_lo && ok_hi) {
+          const Item it_lo = makeItem(s_lo.key, s_lo.g, z, i, s_lo.j, 0, -1);
+          const Item it_hi = makeItem(s_hi.key, s_hi.g, z, i, s_hi.j, 0, 1);
+          if (it_lo > it_hi) {
+            push(it_lo);
+            if (!labels_.overflow()
+                && ((use_oracle && !sink_pushed && s_hi.key <= cur_key
+                     && s_hi.g > cur_g)
+                    || queue_.beatsTop(it_hi))) {
+              advance_to(s_hi, 1);
+              continue;
+            }
+            push(it_hi);
+          } else {
+            push(it_hi);
+            if (!labels_.overflow()
+                && ((use_oracle && !sink_pushed && s_lo.key <= cur_key
+                     && s_lo.g > cur_g)
+                    || queue_.beatsTop(it_lo))) {
+              advance_to(s_lo, -1);
+              continue;
+            }
+            push(it_lo);
+          }
+          break;
+        }
+        const int d = ok_hi ? 1 : -1;
+        const RayStep& s = ok_hi ? s_hi : s_lo;
+        if (labels_.overflow()) [[unlikely]] {
+          aborted = true;
+          break;
+        }
+        if (((!tie_pushed) || (use_oracle && !sink_pushed)) && s.key <= cur_key
+            && s.g > cur_g) {
+          advance_to(s, d);
+          continue;
+        }
+        const Item next_item = makeItem(s.key, s.g, z, i, s.j, 0, d);
+        if (queue_.beatsTop(next_item)) {
+          advance_to(s, d);
+          continue;
+        }
+        push(next_item);
+        break;
+      }
+
+      RayStep s;
+      if (!eval_step(cur_dir, s)) {
+        break;
+      }
+      if (labels_.overflow()) [[unlikely]] {
+        aborted = true;
+        break;
+      }
+      if (((!tie_pushed) || (use_oracle && !sink_pushed)) && s.key <= cur_key
+          && s.g > cur_g) {
+        advance_to(s, cur_dir);
+        continue;
+      }
+      const Item next_item = makeItem(s.key, s.g, z, i, s.j, 0, cur_dir);
+      if (queue_.beatsTop(next_item)) {
+        advance_to(s, cur_dir);
+        continue;
+      }
+      push(next_item);
+      break;
+    }
+    if (aborted) [[unlikely]] {
+      result.aborted = true;
+      break;
     }
   }
 }
@@ -393,6 +1045,9 @@ SearchResult PathSearch::runPlain(const SearchRequest& request)
   SearchResult result;
   req_ = &request;
   res_ = &result;
+  simple_oracle_ = request.future_cost != nullptr
+                       ? request.future_cost->asSimplePotential()
+                       : nullptr;
   counters_ = {};
   reader_.reset(&grid_, request.overlay);
   min_via_cost_ = graph_.minViaCost();
@@ -417,7 +1072,10 @@ SearchResult PathSearch::runPlain(const SearchRequest& request)
       throw std::length_error("PathSearch: track graph too large for Item");
     }
   }
-  boxes_.setup(request, via_prefix_, min_via_cost_);
+  boxes_.setup(request,
+               via_prefix_,
+               min_via_cost_,
+               request.ray_fast_forward ? min_wire_rate_ : 0);
   setupWindow(request);
 
   for (size_t t = 0; t < request.targets.size(); t++) {
@@ -453,110 +1111,114 @@ SearchResult PathSearch::runPlain(const SearchRequest& request)
     push(makeItem(c + futureCost(z, x, y), c, z, i, j, 0, 0));
   }
 
-  // The continuation pushed by the last popped run label (statistics only).
-  bool continuation_pushed = false;
-  Item continuation{};
-  while (!queue_.empty()) {
-    if (labels_.overflow()) {
-      result.aborted = true;
-      break;
-    }
-    const Item item = queue_.pop();
-    result.heap_pops++;
-    if (continuation_pushed && item.key == continuation.key
-        && item.g == continuation.g && item.order == continuation.order) {
-      result.run_continuations++;
-    }
-    continuation_pushed = false;
-    const int item_dir = VertexOrder::dir(item.order);
-    if (item_dir == 1 || item_dir == -1) {
-      result.run_label_pops++;
-    }
-    const int z = order_.z(item.order);
-    const int i = order_.i(item.order);
-    const int j = order_.j(item.order);
-    if (item_dir == 2) {
-      result.found = true;
-      result.cost = item.key;
-      result.target_id = request.targets[item.aux].id;
-      result.target_vertex = graph_.vertex(z, i, j);
-      break;
-    }
-    size_t li = 0;
-    local(z, i, j, li);
-    if (item.g > labels_[li].dist) {
-      continue;
-    }
-    const TrackLayer& layer = graph_.layers[z];
-    const Region& region = *request.region;
-    settle(z, i, j, item.g);
-    const bool is_source = (labels_[li].marks & kMarkSource) != 0;
-    if (item_dir == 0) {
-      // Vertex label: start runs in both preferred directions.
-      if (!is_source && !enter(At{z, i, j}, kWire)) {
+  if (request.ray_fast_forward && request.wire_type < grid_.numWireTypes()
+      && AccessFootprint::currentForRead() == nullptr) {
+    runFastLoop();
+  } else {
+    // The continuation pushed by the last popped run label (statistics only).
+    bool continuation_pushed = false;
+    Item continuation{};
+    while (!queue_.empty()) {
+      if (labels_.overflow()) {
+        result.aborted = true;
+        break;
+      }
+      const Item item = queue_.pop();
+      result.heap_pops++;
+      if (continuation_pushed && item.key == continuation.key
+          && item.g == continuation.g && item.order == continuation.order) {
+        result.run_continuations++;
+      }
+      continuation_pushed = false;
+      const int item_dir = VertexOrder::dir(item.order);
+      if (item_dir == 1 || item_dir == -1) {
+        result.run_label_pops++;
+      }
+      const int z = order_.z(item.order);
+      const int i = order_.i(item.order);
+      const int j = order_.j(item.order);
+      if (item_dir == 2) {
+        result.found = true;
+        result.cost = item.key;
+        result.target_id = request.targets[item.aux].id;
+        result.target_vertex = graph_.vertex(z, i, j);
+        break;
+      }
+      size_t li = 0;
+      local(z, i, j, li);
+      if (item.g > labels_[li].dist) {
         continue;
       }
-      for (const int d : {-1, 1}) {
-        const int j2 = j + d;
-        if (j2 < 0 || j2 >= layer.numPositions()
-            || !region.contains(layer, z, i, j2)) {
+      const TrackLayer& layer = graph_.layers[z];
+      const Region& region = *request.region;
+      settle(z, i, j, item.g);
+      const bool is_source = (labels_[li].marks & kMarkSource) != 0;
+      if (item_dir == 0) {
+        // Vertex label: start runs in both preferred directions.
+        if (!is_source && !enter(At{z, i, j}, kWire)) {
           continue;
         }
-        const At aw{z, i, j2};
-        const At edge{z, i, std::min(j, j2)};
-        const RipupLevel lw = level(aw, kWire);
-        if (!usable(lw)) {
-          continue;
+        for (const int d : {-1, 1}) {
+          const int j2 = j + d;
+          if (j2 < 0 || j2 >= layer.numPositions()
+              || !region.contains(layer, z, i, j2)) {
+            continue;
+          }
+          const At aw{z, i, j2};
+          const At edge{z, i, std::min(j, j2)};
+          const RipupLevel lw = level(aw, kWire);
+          if (!usable(lw)) {
+            continue;
+          }
+          const RipupLevel le = level(edge, kWireEdge);
+          if (!usable(le)) {
+            continue;
+          }
+          const Cost c
+              = wireCost(z, i, j, j2) + penalty(aw, lw) + penalty(edge, le);
+          relax(z,
+                i,
+                j2,
+                item.g + c,
+                d > 0 ? kFromLower : kFromHigher,
+                static_cast<int8_t>(d));
         }
-        const RipupLevel le = level(edge, kWireEdge);
-        if (!usable(le)) {
-          continue;
-        }
-        const Cost c
-            = wireCost(z, i, j, j2) + penalty(aw, lw) + penalty(edge, le);
-        relax(z,
-              i,
-              j2,
-              item.g + c,
-              d > 0 ? kFromLower : kFromHigher,
-              static_cast<int8_t>(d));
+        continue;
       }
-      continue;
+      // Run label: continue along the track.
+      const int d = item_dir;
+      const int j2 = j + d;
+      if (j2 < 0 || j2 >= layer.numPositions()
+          || !region.contains(layer, z, i, j2)) {
+        continue;
+      }
+      const At aw{z, i, j2};
+      const At edge{z, i, std::min(j, j2)};
+      const RipupLevel lw = level(aw, kWire);
+      if (!usable(lw)) {
+        continue;
+      }
+      const RipupLevel le = level(edge, kWireEdge);
+      if (!usable(le)) {
+        continue;
+      }
+      const Cost ng = item.g + wireCost(z, i, j, j2) + penalty(aw, lw)
+                      + penalty(edge, le);
+      size_t lw_index = 0;
+      if (!local(z, i, j2, lw_index)) {
+        continue;
+      }
+      Label& next = labels_[lw_index];
+      if (ng >= next.dist) {
+        continue;
+      }
+      next.dist = ng;
+      next.parent = d > 0 ? kFromLower : kFromHigher;
+      const auto [x, y] = layer.point(i, j2);
+      continuation = makeItem(ng + futureCost(z, x, y), ng, z, i, j2, 0, d);
+      continuation_pushed = true;
+      push(continuation);
     }
-    // Run label: continue along the track. While the reduced cost stays
-    // zero, the run is labelled without heap operations.
-    const int d = item_dir;
-    const int j2 = j + d;
-    if (j2 < 0 || j2 >= layer.numPositions()
-        || !region.contains(layer, z, i, j2)) {
-      continue;
-    }
-    const At aw{z, i, j2};
-    const At edge{z, i, std::min(j, j2)};
-    const RipupLevel lw = level(aw, kWire);
-    if (!usable(lw)) {
-      continue;
-    }
-    const RipupLevel le = level(edge, kWireEdge);
-    if (!usable(le)) {
-      continue;
-    }
-    const Cost ng
-        = item.g + wireCost(z, i, j, j2) + penalty(aw, lw) + penalty(edge, le);
-    size_t lw_index = 0;
-    if (!local(z, i, j2, lw_index)) {
-      continue;
-    }
-    Label& next = labels_[lw_index];
-    if (ng >= next.dist) {
-      continue;
-    }
-    next.dist = ng;
-    next.parent = d > 0 ? kFromLower : kFromHigher;
-    const auto [x, y] = layer.point(i, j2);
-    continuation = makeItem(ng + futureCost(z, x, y), ng, z, i, j2, 0, d);
-    continuation_pushed = true;
-    push(continuation);
   }
   result.fast_grid_queries = counters_.fast_grid;
   result.checker_queries = counters_.checker;

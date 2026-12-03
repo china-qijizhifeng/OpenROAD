@@ -132,6 +132,8 @@ struct TargetBox
   Cost cost = 0;
 };
 
+class SimplePotential;
+
 // Lower bound on the cost from a location to the targets of a search
 // (future cost of Sec. 4.1; potentials of arXiv:2111.06169). It must be
 // feasible for the search graph: pi(v) <= c(v, w) + pi(w) on every edge.
@@ -140,6 +142,10 @@ class FutureCostOracle
  public:
   virtual ~FutureCostOracle() = default;
   virtual Cost query(int z, Coord x, Coord y) const = 0;
+  // Non-null when this oracle is backed directly by a SimplePotential
+  // (allows PathSearch to call SimplePotential::query without virtual
+  // dispatch).
+  virtual const SimplePotential* asSimplePotential() const { return nullptr; }
 };
 
 // Same-net rules between the vias of the searching net (Lef58Rules.md).
@@ -266,6 +272,10 @@ struct SearchRequest
   // The label search stops at paths that cost this much more than the plain
   // path (0: no bound).
   Cost same_net_label_detour = 0;
+  // Vertex search: inline zero-reduced-cost / direct-continuation preferred-
+  // direction ray fast-forward with single-unpack 64-bit fast-grid words and
+  // neighbor-track spread/jog reuse. Bit-exact with the plain vertex search.
+  bool ray_fast_forward = true;
 };
 
 struct SearchResult
@@ -290,6 +300,8 @@ struct SearchResult
   // Pops answered by the last pushed item without a heap operation
   // (vertex search, SearchQueue).
   int64_t held_pops = 0;
+  // Preferred-direction ray steps taken inline without heap push/pop.
+  int64_t ray_inline_steps = 0;
   bool aborted = false;  // label budget exceeded
   // Same-net label search (SearchRequest::same_net_labels): what followed
   // the plain search.
@@ -362,10 +374,12 @@ class TargetBoxBound
 {
  public:
   // via_prefix[z] = cost of the vias 0 -> z; min_via_cost bounds a via
-  // when exact_future_cost is off.
+  // when exact_future_cost is off. When prune_rate > 0, boxes strictly
+  // dominated at every (z, x, y) by another box are pruned (exact).
   void setup(const SearchRequest& request,
              const std::vector<Cost>& via_prefix,
-             Cost min_via_cost);
+             Cost min_via_cost,
+             Cost prune_rate = 0);
   bool empty() const { return xlo_.empty(); }
   size_t size() const { return xlo_.size(); }
   // Via bound plus terminal cost of box b from layer z.
@@ -385,6 +399,37 @@ class TargetBoxBound
     }
     return best;
   }
+  // Exact future-cost change along an axis-parallel ray step from coordinate
+  // `prev` to `next` when both lie on the same side outside all target boxes.
+  bool rayDelta(const bool horizontal,
+                const Coord prev,
+                const Coord next,
+                const Cost rate,
+                Cost& delta) const
+  {
+    const Coord lo = horizontal ? min_xlo_ : min_ylo_;
+    const Coord hi = horizontal ? max_xhi_ : max_yhi_;
+    if (next > prev) {
+      if (next <= lo) {
+        delta = -(static_cast<Cost>(next) - prev) * rate;
+        return true;
+      }
+      if (prev >= hi) {
+        delta = (static_cast<Cost>(next) - prev) * rate;
+        return true;
+      }
+    } else {
+      if (next >= hi) {
+        delta = -(static_cast<Cost>(prev) - next) * rate;
+        return true;
+      }
+      if (prev <= lo) {
+        delta = (static_cast<Cost>(prev) - next) * rate;
+        return true;
+      }
+    }
+    return false;
+  }
 
  private:
   std::vector<Coord> xlo_;
@@ -392,6 +437,10 @@ class TargetBoxBound
   std::vector<Coord> ylo_;
   std::vector<Coord> yhi_;
   std::vector<Cost> constant_;
+  Coord min_xlo_ = 0;
+  Coord max_xhi_ = 0;
+  Coord min_ylo_ = 0;
+  Coord max_yhi_ = 0;
 };
 
 // Per-vertex labels of a search window, stored in pages that a search
@@ -442,6 +491,13 @@ class PagedLabels
       return slot.page[index & (kPageSize - 1)];
     }
     return touch(index);
+  }
+  // Read-only lookup: returns pointer to existing label in the current epoch,
+  // or nullptr without allocating a page or affecting overflow().
+  const Label* peek(const size_t index) const
+  {
+    const Slot& slot = slots_[index >> kPageBits];
+    return slot.epoch == epoch_ ? &slot.page[index & (kPageSize - 1)] : nullptr;
   }
   bool overflow() const { return overflow_; }
   size_t bytes() const
@@ -582,6 +638,22 @@ class PathSearch
   }
   // Rip-up penalty of entering a of level l.
   Cost penalty(At a, RipupLevel l) const;
+  Cost penaltyFast(const At a, const RipupLevel l) const
+  {
+    return l == kLegal ? 0 : penalty(a, l);
+  }
+  RipupLevel oracleEdgeLevel(const int z,
+                             const int i,
+                             const int j,
+                             const Kind kind) const
+  {
+    counters_.checker++;
+    const LegalityOracle* oracle = grid_.oracle();
+    return oracle != nullptr
+               ? oracle->edgeLevel(
+                     z, i, j, req_->wire_type, kind, reader_.ignoredOwner())
+               : kNotRemovable;
+  }
   bool enter(const At a, const Kind k) const { return usable(level(a, k)); }
   // SearchQueue on queue_. Item::operator> is a strict total order (no
   // two queued items share key, g and vertex), so the pop sequence is that
@@ -592,6 +664,14 @@ class PathSearch
     res_->heap_pushes++;
   }
   bool relax(int z, int i, int j, Cost g, Parent parent, int8_t dir);
+  bool relaxLocal(int z,
+                  int i,
+                  int j,
+                  size_t li,
+                  Cost g,
+                  Parent parent,
+                  int8_t dir,
+                  Cost& out_key);
   // Cost of the preferred-direction edge between positions j and j2,
   // including the wire spreading cost of entering j2.
   Cost wireCost(int z, int i, int j, int j2) const;
@@ -600,6 +680,28 @@ class PathSearch
   // Surcharge of a step of cost `base` that ends at (z, i, j).
   Cost corridorCost(int z, int i, int j, Cost base) const;
   void settle(int z, int i, int j, Cost g);
+  bool settleFast(int z,
+                  int i,
+                  int j,
+                  size_t li,
+                  Cost g,
+                  Cost key,
+                  uint64_t own_word,
+                  bool has_below,
+                  uint64_t below_word,
+                  bool has_above,
+                  uint64_t above_word,
+                  bool& sink_pushed);
+  Cost peekDist(const size_t li) const
+  {
+    const size_t page = li >> kLabelPageBits;
+    if (page == label_page_) {
+      return label_ptr_[li & (Labels::kPageSize - 1)].dist;
+    }
+    const Label* l = labels_.peek(li);
+    return l != nullptr ? l->dist : kInfCost;
+  }
+  void runFastLoop();
   // The via by which the path to the settled vertex (z, i, j) entered layer
   // z, as via layer and lower vertex; false if the path starts on the layer
   // or the via is farther than `reach` in x or y.
@@ -615,6 +717,7 @@ class PathSearch
   std::vector<Cost> via_prefix_;  // via_prefix_[z] = cost of vias 0 -> z
   Cost min_wire_rate_ = 1;
   TargetBoxBound boxes_;
+  const SimplePotential* simple_oracle_ = nullptr;
 
   // Search window: per layer track range [i0, i0 + ni) and position range
   // [j0, j0 + nj) covering the region; local index = wbase + di * nj + dj.
@@ -654,7 +757,23 @@ class PathSearch
     uint8_t marks = 0;
   };
   using Labels = PagedLabels<Label, /*kClear=*/true>;
+  static constexpr int kLabelPageBits = Labels::kPageBits;
   mutable Labels labels_;
+  mutable size_t label_page_ = std::numeric_limits<size_t>::max();
+  mutable Label* label_ptr_ = nullptr;
+  Label& labelAt(const size_t li) const
+  {
+    const size_t page = li >> kLabelPageBits;
+    if (page == label_page_) {
+      return label_ptr_[li & (Labels::kPageSize - 1)];
+    }
+    Label& l = labels_[li];
+    if (!labels_.overflow()) {
+      label_page_ = page;
+      label_ptr_ = &l - (li & (Labels::kPageSize - 1));
+    }
+    return l;
+  }
   uint32_t epoch_ = 0;
   SearchQueue<Item> queue_;
   VertexOrder order_;  // Item::order
