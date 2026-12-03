@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <cstddef>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -62,6 +64,12 @@ class Node
   bool isVisited() const { return visited_; }
   void setVisited(bool visited) { visited_ = visited; }
 
+  static constexpr std::size_t kInvalidIndex
+      = std::numeric_limits<std::size_t>::max();
+  std::size_t getIndex() const { return index_; }
+  void setIndex(std::size_t index) const { index_ = index; }
+  void clearIndex() const { index_ = kInvalidIndex; }
+
   void print(utl::Logger* logger, const std::string& prefix = "") const;
   virtual std::string describe(const std::string& prefix) const;
 
@@ -79,6 +87,7 @@ class Node
   odb::Point pt_;
   odb::dbTechLayer* layer_;
   bool visited_ = false;
+  mutable std::size_t index_ = kInvalidIndex;
 };
 
 class SourceNode : public Node

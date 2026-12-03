@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2024-2025, The OpenROAD Authors
 
+#include <omp.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -31,11 +33,13 @@ int extMeasureRC::FindCouplingNeighbors(uint32_t dir,
                                         uint32_t diag_met_limit)
 {
   uint32_t limitTrackNum = 10;
-  Array1D<Wire*> firstWireTable;
 
   uint32_t colCnt = _search->getColCnt();
-  for (uint32_t jj = 1; jj < colCnt; jj++) {
+#pragma omp parallel for schedule( \
+        dynamic, 1) if (colCnt > 2 && omp_get_max_threads() > 1)
+  for (int jj = 1; jj < static_cast<int>(colCnt); jj++) {
     Grid* netGrid = _search->getGrid(dir, jj);
+    Array1D<Wire*> firstWireTable;
     firstWireTable.resetCnt();
 
     for (uint32_t tr = 0; tr < netGrid->getTrackCnt(); tr++) {
@@ -131,10 +135,12 @@ int extMeasureRC::FindCouplingNeighbors_down(uint32_t dir,
                                              uint32_t diag_met_limit)
 {
   uint32_t limitTrackNum = 10;
-  Array1D<Wire*> firstWireTable;
   uint32_t colCnt = _search->getColCnt();
-  for (uint32_t jj = 1; jj < colCnt; jj++) {
+#pragma omp parallel for schedule( \
+        dynamic, 1) if (colCnt > 2 && omp_get_max_threads() > 1)
+  for (int jj = 1; jj < static_cast<int>(colCnt); jj++) {
     Grid* netGrid = _search->getGrid(dir, jj);
+    Array1D<Wire*> firstWireTable;
     firstWireTable.resetCnt();
 
     int tr = netGrid->getTrackCnt() - 1;
@@ -641,7 +647,9 @@ int extMeasureRC::ConnectWires(uint32_t dir)
   uint32_t cnt = 0;
 
   uint32_t colCnt = _search->getColCnt();
-  for (uint32_t jj = 1; jj < colCnt; jj++)  // For all Layers
+#pragma omp parallel for schedule( \
+        dynamic, 1) if (colCnt > 2 && omp_get_max_threads() > 1)
+  for (int jj = 1; jj < static_cast<int>(colCnt); jj++)  // For all Layers
   {
     Grid* netGrid = _search->getGrid(dir, jj);
     for (uint32_t tr = 0; tr < netGrid->getTrackCnt(); tr++)  // for all  tracks
@@ -652,15 +660,6 @@ int extMeasureRC::ConnectWires(uint32_t dir)
       }
 
       ConnectAllWires(track);
-      /* DEBUG
-    if (ConnectAllWires(track)) {
-      if (_extMain->_dbgOption > 1) {
-        for (Wire* w = track->getNextWire(nullptr); w != nullptr;
-             w = w->getNext())
-          PrintWire(stdout, w, jj);
-      }
-    }
-    */
     }
   }
   if (_extMain->_dbgOption > 1) {

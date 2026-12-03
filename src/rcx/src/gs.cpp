@@ -92,6 +92,7 @@ void gs::setPlanes(const int nplanes)
 {
   freeMem();
   nplanes_ = nplanes;
+  maxplane_ = nplanes - 1;
   init_ |= PLANES;
   allocMem();
 }
@@ -190,8 +191,6 @@ int gs::box(int px0, int py0, int px1, int py1, const int plane)
     return -1;
   }
 
-  maxplane_ = std::max(plane, maxplane_);
-
   const plconfig& plc = pldata_[plane];
 
   // normalize bbox
@@ -276,23 +275,26 @@ bool gs::checkPlane(const int plane)
   return 0 <= plane && plane < nplanes_;
 }
 
-SEQ* gs::salloc()
+SEQ* gs::salloc(AthPool<SEQ>* pool)
 {
-  SEQ* s = seqPool_->alloc();
-  return s;
+  AthPool<SEQ>* active_pool = pool ? pool : seqPool_;
+  return active_pool->alloc();
 }
 
-void gs::release(SEQ* s)
+void gs::release(SEQ* s, AthPool<SEQ>* pool)
 {
-  seqPool_->free(s);
+  AthPool<SEQ>* active_pool = pool ? pool : seqPool_;
+  active_pool->free(s);
 }
 
 uint32_t gs::getSeq(int* ll,
                     int* ur,
                     const uint32_t order,
                     const uint32_t plane,
-                    Array1D<SEQ*>* array)
+                    Array1D<SEQ*>* array,
+                    AthPool<SEQ>* pool)
 {
+  AthPool<SEQ>* active_pool = pool ? pool : seqPool_;
   if (!checkPlane(plane)) {
     return 0;
   }
@@ -323,7 +325,7 @@ uint32_t gs::getSeq(int* ll,
   ur[1] = std::min(ur[1], plc.y1);
   // End Sanity Checks
 
-  SEQ* s = salloc();
+  SEQ* s = salloc(active_pool);
 
   // convert into internal coordinates
   const int cx0 = int((ll[0] - plc.x0) / plc.x_resolution);
@@ -369,10 +371,10 @@ uint32_t gs::getSeq(int* ll,
 
         if (array != nullptr) {
           array->add(s);
-          s = salloc();
+          s = salloc(active_pool);
         }
         if (flag) {
-          seqPool_->free(s);
+          active_pool->free(s);
           return blacksum;
         }
         start = end + 1;
@@ -416,10 +418,10 @@ uint32_t gs::getSeq(int* ll,
 
         if (array != nullptr) {
           array->add(s);
-          s = salloc();
+          s = salloc(active_pool);
         }
         if (flag) {
-          seqPool_->free(s);
+          active_pool->free(s);
           return blacksum;
         }
         start = end + 1;
@@ -431,7 +433,7 @@ uint32_t gs::getSeq(int* ll,
       ce += plc.x_resolution;
     }
   }
-  seqPool_->free(s);
+  active_pool->free(s);
   return blacksum;
 }
 

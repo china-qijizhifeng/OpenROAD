@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -154,7 +155,7 @@ class IRSolver
   struct AssemblyData;
 
   template <typename T>
-  using ValueNodeMap = std::map<const Node*, T>;
+  using ValueNodeMap = std::unordered_map<const Node*, T>;
   using LayerPolygons
       = odb::PtrMap<odb::dbTechLayer, std::vector<odb::Polygon>>;
 

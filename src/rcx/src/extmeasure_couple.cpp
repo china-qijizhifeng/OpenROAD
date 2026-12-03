@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2024-2025, The OpenROAD Authors
 
+#include <omp.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
+#include <vector>
 
 #include "gseq.h"
 #include "odb/db.h"
@@ -505,6 +509,208 @@ int extMeasureRC::CouplingFlow(uint32_t dir,
     config.debug_fp = OpenPrintFile(dir, "Segments");
     _segFP = config.debug_fp;
   }
+
+  const int max_threads = omp_get_max_threads();
+  const bool use_parallel = max_threads > 1 && !config.debug_enabled
+                            && _extMain->_debug_net_id == 0
+                            && config.metal_flag == 0 && config.new_calc_flow
+                            && !config.length_flag;
+
+  if (use_parallel) {
+    struct TrackChunk
+    {
+      int level;
+      uint32_t max_dist;
+      std::vector<uint32_t> tracks;
+    };
+
+    constexpr std::size_t kTracksPerChunk = 16;
+    std::vector<TrackChunk> chunks;
+    for (int level = 1; level < static_cast<int>(metalLevelCnt); level++) {
+      Grid* netGrid = _search->getGrid(dir, level);
+      if (netGrid == nullptr) {
+        continue;
+      }
+      const uint32_t maxDist = 10 * netGrid->getPitch();
+      TrackChunk current{level, maxDist, {}};
+      current.tracks.reserve(kTracksPerChunk);
+      for (uint32_t tr = 0; tr < netGrid->getTrackCnt(); tr++) {
+        Track* track = netGrid->getTrackPtr(tr);
+        if (track == nullptr) {
+          continue;
+        }
+        current.tracks.push_back(tr);
+        if (current.tracks.size() >= kTracksPerChunk) {
+          chunks.push_back(std::move(current));
+          current = TrackChunk{level, maxDist, {}};
+          current.tracks.reserve(kTracksPerChunk);
+        }
+      }
+      if (!current.tracks.empty()) {
+        chunks.push_back(std::move(current));
+      }
+    }
+
+    const int num_chunks = static_cast<int>(chunks.size());
+    if (num_chunks > 1) {
+      const int nthreads = std::min(max_threads, num_chunks);
+      std::vector<OdbUpdateBuffer> chunk_buffers(num_chunks);
+      std::vector<uint32_t> chunk_wires(num_chunks, 0);
+
+      std::vector<std::unique_ptr<extMeasureRC>> workers;
+      workers.reserve(nthreads);
+      for (int t = 0; t < nthreads; ++t) {
+        auto worker = std::make_unique<extMeasureRC>(_extMain->getLogger());
+        _extMain->initRunEnv(*worker);
+        worker->_rotatedGs = _rotatedGs;
+        worker->_pixelTable = _pixelTable;
+        worker->_search = _search;
+        worker->_dir = dir;
+        worker->_segFP = nullptr;
+        worker->_seqmentPool = new AthPool<extSegment>(1024);
+        worker->allocateTables(metalLevelCnt);
+        workers.push_back(std::move(worker));
+      }
+
+#pragma omp parallel num_threads(nthreads)
+      {
+        const int tid = omp_get_thread_num();
+        extMeasureRC& worker = *workers[tid];
+        CouplingConfig local_config(_extMain, metalLevelCnt);
+        SegmentTables segments;
+        Array1D<Wire*>** firstWireTable = worker.allocMarkTable(metalLevelCnt);
+        worker.ResetFirstWires(1, metalLevelCnt, dir, firstWireTable);
+
+#pragma omp for schedule(dynamic, 1)
+        for (int ci = 0; ci < num_chunks; ++ci) {
+          const TrackChunk& chunk = chunks[ci];
+          const int level = chunk.level;
+          Grid* netGrid = _search->getGrid(dir, level);
+          worker._updateBuf = &chunk_buffers[ci];
+          worker._met = level;
+          segments.resetAll();
+          local_config.reset_calc_flow_flag(level);
+
+          const uint32_t reset_lo
+              = static_cast<uint32_t>(std::max(1, level - 2));
+          const uint32_t reset_hi = std::min<uint32_t>(
+              metalLevelCnt, static_cast<uint32_t>(level + 3));
+          uint32_t local_wire_cnt = 0;
+          for (const uint32_t tr : chunk.tracks) {
+            Track* track = netGrid->getTrackPtr(tr);
+            if (track == nullptr) {
+              continue;
+            }
+            worker.ResetFirstWires(reset_lo, reset_hi, dir, firstWireTable);
+            for (Wire* w = track->getNextWire(nullptr); w != nullptr;
+                 w = w->getNext()) {
+              if (w->isPower() || w->getRsegId() == 0) {
+                continue;
+              }
+              local_wire_cnt++;
+              CouplingDimensionParams coupleOptions(
+                  dir,
+                  level,
+                  chunk.max_dist,
+                  couplingDist,
+                  local_config.limit_track_num,
+                  nullptr);
+              worker.GetCouplingSegments(
+                  tr, w, local_config, coupleOptions, segments, firstWireTable);
+
+              for (uint32_t ii = 0; ii < segments.wireSegmentTable.getCnt();
+                   ii++) {
+                extSegment* s = segments.wireSegmentTable.get(ii);
+                worker.CalcRes(s);
+              }
+
+              worker._met = w->getLevel();
+              worker._len = w->getLen();
+              for (uint32_t ii = 0; ii < segments.wireSegmentTable.getCnt();
+                   ii++) {
+                extSegment* s = segments.wireSegmentTable.get(ii);
+                worker.Release(worker._whiteSegTable[worker._met]);
+
+                extSegment* white = worker._seqmentPool->alloc();
+                white->set(dir, w, s->_xy, s->_len, nullptr, nullptr);
+                worker._whiteSegTable[worker._met]->add(white);
+
+                uint32_t overMet = worker._met + 1;
+                for (; overMet < metalLevelCnt; overMet++) {
+                  worker.Release(worker._ovSegTable[overMet]);
+                  worker.Release(worker._whiteSegTable[overMet]);
+
+                  worker.VerticalDiagonalCouplingAndCrossOverlap(
+                      w, s, overMet, segments, local_config);
+
+                  if (worker.CreateCouplingCaps_overUnder(s, overMet)) {
+                    continue;
+                  }
+
+                  if (worker._whiteSegTable[overMet]->getCnt() == 0) {
+                    break;
+                  }
+                }
+                if (overMet >= metalLevelCnt - 1) {
+                  worker.CreateCouplingCaps_over(s, metalLevelCnt);
+                }
+              }
+
+              worker.ReleaseSegTables(metalLevelCnt);
+              worker.releaseAll(segments);
+            }
+          }
+          chunk_wires[ci] = local_wire_cnt;
+        }
+
+        worker.DeleteTable_wire(firstWireTable, metalLevelCnt);
+      }
+
+      for (auto& worker : workers) {
+        worker->de_allocateTables(metalLevelCnt);
+        delete worker->_seqmentPool;
+        worker->_seqmentPool = nullptr;
+      }
+
+      // Deterministic replay of all ODB mutations in exact (level, track) order
+      // guarantees bit-exact parity with single-threaded extraction.
+      for (int ci = 0; ci < num_chunks; ++ci) {
+        totalWiresExtracted += chunk_wires[ci];
+        const OdbUpdateBuffer& buf = chunk_buffers[ci];
+        _totCCcnt += buf.tot_cc_cnt;
+        _totBigCCcnt += buf.tot_big_cc_cnt;
+        _totSmallCCcnt += buf.tot_small_cc_cnt;
+
+        for (const auto& op : buf.res_ops) {
+          dbRSeg* rseg = dbRSeg::getRSeg(_block, op.rseg_id);
+          _extMain->updateRes(rseg, op.value, op.model_idx);
+        }
+        for (const auto& ev : buf.cap_events) {
+          dbRSeg* rseg1 = ev.rseg1_id > 0 ? dbRSeg::getRSeg(_block, ev.rseg1_id)
+                                          : nullptr;
+          if (ev.kind == OdbUpdateBuffer::CapKind::kTotalCap) {
+            _extMain->updateTotalCap(rseg1, ev.value, ev.model_idx);
+          } else {
+            dbRSeg* rseg2 = ev.rseg2_id > 0
+                                ? dbRSeg::getRSeg(_block, ev.rseg2_id)
+                                : nullptr;
+            if (ev.kind == OdbUpdateBuffer::CapKind::kCcCap) {
+              dbCCSeg* ccap = dbCCSeg::create(
+                  rseg1->getTargetCapNode(), rseg2->getTargetCapNode(), true);
+              addCCcap(ccap, ev.value, ev.model_idx);
+            } else {
+              dbRSeg* f1 = ev.fringe_both ? rseg1 : nullptr;
+              addFringe(f1, rseg2, ev.value, ev.model_idx);
+            }
+          }
+        }
+      }
+      printProgress(
+          totalWiresExtracted, totWireCnt, previous_percent_extracted);
+      return 0;
+    }
+  }
+
   CouplingState counts;
 
   SegmentTables segments;
@@ -721,7 +927,11 @@ bool extMeasureRC::CalcRes(extSegment* s)
     if (totR1 > 0) {
       totR1 -= deltaRes[jj];
       if (totR1 != 0.0) {
-        _extMain->updateRes(rseg1, totR1, jj);
+        if (_updateBuf != nullptr) {
+          _updateBuf->res_ops.push_back({rseg1->getId(), jj, totR1});
+        } else {
+          _extMain->updateRes(rseg1, totR1, jj);
+        }
       }
     }
   }
@@ -1202,7 +1412,7 @@ bool extMeasureRC::GetCrossOvelaps(Wire* w,
       segTable->add(s);
       totLen += len1;
     }
-    _pixelTable->release(p);
+    _pixelTable->release(p, _seqPool);
   }
   if (dbg) {
     PrintCrossOvelaps(w, tgt_met, x1, len, segTable, totLen, "\n\tOU");
@@ -1474,7 +1684,16 @@ void extMeasureRC::OpenEnded2(extSegment* cc,
                                 segFP);
 
     double inf_cc = 2 * len * (rc->getCoupling() + rc->getFringe());
-    _extMain->updateTotalCap(rseg1, inf_cc, ii);
+    if (_updateBuf != nullptr) {
+      _updateBuf->cap_events.push_back({OdbUpdateBuffer::CapKind::kTotalCap,
+                                        static_cast<uint8_t>(ii),
+                                        false,
+                                        rseg1->getId(),
+                                        0,
+                                        inf_cc});
+    } else {
+      _extMain->updateTotalCap(rseg1, inf_cc, ii);
+    }
   }
 }
 void extMeasureRC::OpenEnded1(extSegment* cc,
@@ -1494,6 +1713,59 @@ void extMeasureRC::OpenEnded1(extSegment* cc,
 
   dbRSeg* rseg2 = cc->_down != nullptr ? GetRSeg(cc->_down->getRsegId())
                                        : GetRSeg(cc->_up->getRsegId());
+
+  if (_updateBuf != nullptr) {
+    const uint32_t model_cnt = _metRCTable.getCnt();
+    const uint32_t id1 = rseg ? rseg->getId() : 0;
+    const uint32_t id2 = rseg2 ? rseg2->getId() : 0;
+    bool is_cc = false;
+    for (uint32_t ii = 0; ii < model_cnt; ii++) {
+      extMetRCTable* rcModel = _metRCTable.get(ii);
+      extDistRC* rc = OverUnderRC(rcModel,
+                                  open,
+                                  cc->_wire->getWidth(),
+                                  dist,
+                                  len,
+                                  met,
+                                  metUnder,
+                                  metOver,
+                                  segFP);
+      if (rc == nullptr) {
+        continue;
+      }
+      const double fr2 = 2 * len * rc->getFringe();
+      const double cc_val = 2 * len * rc->getCoupling();
+      if (rseg != nullptr) {
+        _updateBuf->cap_events.push_back({OdbUpdateBuffer::CapKind::kTotalCap,
+                                          static_cast<uint8_t>(ii),
+                                          false,
+                                          id1,
+                                          0,
+                                          fr2});
+      }
+      if (ii == 0) {
+        if (rseg != nullptr && rseg2 != nullptr
+            && rseg->getNet() != rseg2->getNet()) {
+          _updateBuf->tot_cc_cnt++;
+          if (cc_val >= _extMain->getCoupleThreshold()) {
+            _updateBuf->tot_big_cc_cnt++;
+            is_cc = true;
+          } else {
+            _updateBuf->tot_small_cc_cnt++;
+          }
+        }
+      }
+      _updateBuf->cap_events.push_back({is_cc
+                                            ? OdbUpdateBuffer::CapKind::kCcCap
+                                            : OdbUpdateBuffer::CapKind::kFringe,
+                                        static_cast<uint8_t>(ii),
+                                        true,
+                                        id1,
+                                        id2,
+                                        cc_val / 2});
+    }
+    return;
+  }
 
   dbCCSeg* ccCap = nullptr;
   for (uint32_t ii = 0; ii < _metRCTable.getCnt(); ii++) {
@@ -1545,6 +1817,89 @@ void extMeasureRC::OverUnder(extSegment* cc,
   dbRSeg* rseg = GetRSeg(cc);
   dbRSeg* rseg_down = GetRSeg(cc->_down->getRsegId());
   dbRSeg* rseg_up = GetRSeg(cc->_up->getRsegId());
+
+  if (_updateBuf != nullptr) {
+    const uint32_t model_cnt = _metRCTable.getCnt();
+    const uint32_t id1 = rseg ? rseg->getId() : 0;
+    const uint32_t id_up = rseg_up ? rseg_up->getId() : 0;
+    const uint32_t id_down = rseg_down ? rseg_down->getId() : 0;
+    bool is_cc_up = false;
+    bool is_cc_down = false;
+
+    for (uint32_t ii = 0; ii < model_cnt; ii++) {
+      extMetRCTable* rcModel = _metRCTable.get(ii);
+      extDistRC* rc_up = OverUnderRC(rcModel,
+                                     open,
+                                     cc->_wire->getWidth(),
+                                     cc->_dist,
+                                     len,
+                                     met,
+                                     metUnder,
+                                     metOver,
+                                     segFP);
+      extDistRC* rc_down = OverUnderRC(rcModel,
+                                       open,
+                                       cc->_wire->getWidth(),
+                                       cc->_dist_down,
+                                       len,
+                                       met,
+                                       metUnder,
+                                       metOver,
+                                       segFP);
+
+      const double fr2 = len * (rc_up->getFringe() + rc_down->getFringe());
+      const double cc_up = len * rc_up->getCoupling();
+      const double cc_down = len * rc_down->getCoupling();
+
+      if (rseg != nullptr) {
+        _updateBuf->cap_events.push_back({OdbUpdateBuffer::CapKind::kTotalCap,
+                                          static_cast<uint8_t>(ii),
+                                          false,
+                                          id1,
+                                          0,
+                                          fr2});
+      }
+      if (ii == 0) {
+        if (rseg != nullptr && rseg_up != nullptr
+            && rseg->getNet() != rseg_up->getNet()) {
+          _updateBuf->tot_cc_cnt++;
+          if (cc_up >= _extMain->getCoupleThreshold()) {
+            _updateBuf->tot_big_cc_cnt++;
+            is_cc_up = true;
+          } else {
+            _updateBuf->tot_small_cc_cnt++;
+          }
+        }
+        if (rseg != nullptr && rseg_down != nullptr
+            && rseg->getNet() != rseg_down->getNet()) {
+          _updateBuf->tot_cc_cnt++;
+          if (cc_down >= _extMain->getCoupleThreshold()) {
+            _updateBuf->tot_big_cc_cnt++;
+            is_cc_down = true;
+          } else {
+            _updateBuf->tot_small_cc_cnt++;
+          }
+        }
+      }
+      _updateBuf->cap_events.push_back({is_cc_up
+                                            ? OdbUpdateBuffer::CapKind::kCcCap
+                                            : OdbUpdateBuffer::CapKind::kFringe,
+                                        static_cast<uint8_t>(ii),
+                                        true,
+                                        id1,
+                                        id_up,
+                                        cc_up / 2});
+      _updateBuf->cap_events.push_back({is_cc_down
+                                            ? OdbUpdateBuffer::CapKind::kCcCap
+                                            : OdbUpdateBuffer::CapKind::kFringe,
+                                        static_cast<uint8_t>(ii),
+                                        true,
+                                        id1,
+                                        id_down,
+                                        cc_down / 2});
+    }
+    return;
+  }
 
   dbCCSeg* ccCap_up = nullptr;
   dbCCSeg* ccCap_down = nullptr;
@@ -1614,6 +1969,98 @@ void extMeasureRC::Model1(extSegment* cc,
 
   int dist = cc->_dist;
   dist = std::max(dist, cc->_dist_down);
+
+  if (_updateBuf != nullptr) {
+    const uint32_t model_cnt = _metRCTable.getCnt();
+    const uint32_t id1 = rseg1 ? rseg1->getId() : 0;
+    const uint32_t id_up = rseg_up ? rseg_up->getId() : 0;
+    const uint32_t id_down = rseg_down ? rseg_down->getId() : 0;
+    bool is_cc_up = false;
+    bool is_cc_down = false;
+
+    for (uint32_t ii = 0; ii < model_cnt; ii++) {
+      extMetRCTable* rcModel = _metRCTable.get(ii);
+      extDistRC* rc_up = OverUnderRC(rcModel,
+                                     -1,
+                                     cc->_wire->getWidth(),
+                                     cc->_dist,
+                                     len,
+                                     met,
+                                     metUnder,
+                                     metOver,
+                                     segFP);
+      const double cc_up = len * rc_up->getCoupling();
+
+      extDistRC* rc_down = OverUnderRC(rcModel,
+                                       -1,
+                                       cc->_wire->getWidth(),
+                                       cc->_dist_down,
+                                       len,
+                                       met,
+                                       metUnder,
+                                       metOver,
+                                       segFP);
+      const double cc_down = len * rc_down->getCoupling();
+
+      extDistRC* rc_fr = OverUnderRC(rcModel,
+                                     open,
+                                     cc->_wire->getWidth(),
+                                     dist,
+                                     len,
+                                     met,
+                                     metUnder,
+                                     metOver,
+                                     segFP);
+      const double fr2 = 2 * len * rc_fr->getFringe();
+      if (rseg1 != nullptr) {
+        _updateBuf->cap_events.push_back({OdbUpdateBuffer::CapKind::kTotalCap,
+                                          static_cast<uint8_t>(ii),
+                                          false,
+                                          id1,
+                                          0,
+                                          fr2});
+      }
+      if (ii == 0) {
+        if (rseg1 != nullptr && rseg_up != nullptr
+            && rseg1->getNet() != rseg_up->getNet()) {
+          _updateBuf->tot_cc_cnt++;
+          if (cc_up >= _extMain->getCoupleThreshold()) {
+            _updateBuf->tot_big_cc_cnt++;
+            is_cc_up = true;
+          } else {
+            _updateBuf->tot_small_cc_cnt++;
+          }
+        }
+        if (rseg1 != nullptr && rseg_down != nullptr
+            && rseg1->getNet() != rseg_down->getNet()) {
+          _updateBuf->tot_cc_cnt++;
+          if (cc_down >= _extMain->getCoupleThreshold()) {
+            _updateBuf->tot_big_cc_cnt++;
+            is_cc_down = true;
+          } else {
+            _updateBuf->tot_small_cc_cnt++;
+          }
+        }
+      }
+      _updateBuf->cap_events.push_back({is_cc_up
+                                            ? OdbUpdateBuffer::CapKind::kCcCap
+                                            : OdbUpdateBuffer::CapKind::kFringe,
+                                        static_cast<uint8_t>(ii),
+                                        true,
+                                        id1,
+                                        id_up,
+                                        cc_up / 2});
+      _updateBuf->cap_events.push_back({is_cc_down
+                                            ? OdbUpdateBuffer::CapKind::kCcCap
+                                            : OdbUpdateBuffer::CapKind::kFringe,
+                                        static_cast<uint8_t>(ii),
+                                        true,
+                                        id1,
+                                        id_down,
+                                        cc_down / 2});
+    }
+    return;
+  }
 
   dbCCSeg* ccCap_up = nullptr;
   dbCCSeg* ccCap_down = nullptr;

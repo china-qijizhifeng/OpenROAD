@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2019-2025, The OpenROAD Authors
 
+#include <omp.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -937,7 +939,9 @@ void extMain::initPlanes(const uint32_t dir,
 
   _geomSeq->setPlanes(layerCnt);
 
-  for (uint32_t ii = 1; ii < layerCnt; ii++) {
+#pragma omp parallel for schedule( \
+        dynamic, 1) if (layerCnt > 2 && omp_get_max_threads() > 1)
+  for (int ii = 1; ii < static_cast<int>(layerCnt); ii++) {
     uint32_t layerDir = dirTable[ii];
 
     uint32_t res[2] = {pitchTable[ii], widthTable[ii]};  // vertical
@@ -1003,39 +1007,173 @@ void extMain::fill_gs4(const int dir,
   initPlanes(dir, lo_gs, hi_gs, layerCnt, pitchTable, widthTable, dirTable, ll);
 
   const int gs_dir = dir;
+  const bool swap_coords = !dir;
+  const int max_threads = omp_get_max_threads();
 
-  for (dbNet* net : _block->getNets()) {
-    if (!net->getSigType().isSupply()) {
-      continue;
-    }
-    addNetSboxesGs(net, rotatedGs, !dir, gs_dir);
-  }
-
-  for (dbNet* net : _block->getNets()) {
-    if (net->getSigType().isSupply()) {
-      continue;
-    }
-    addNetShapesGs(net, rotatedGs, !dir, gs_dir);
-  }
-  if (_v2 && _overCell) {
-    const int num_insts = _block->getInsts().size();
-    Array1D<uint32_t> instGsTable(num_insts);
-
-    for (dbInst* inst : _block->getInsts()) {
-      odb::dbBox* R = inst->getBBox();
-
-      int R_ll[2] = {R->xMin(), R->yMin()};
-      int R_ur[2] = {R->xMax(), R->yMax()};
-
-      if ((R_ur[dir] < lo_gs[dir]) || (R_ll[dir] > hi_gs[dir])) {
+  if (max_threads <= 1 || layerCnt <= 2) {
+    for (dbNet* net : _block->getNets()) {
+      if (!net->getSigType().isSupply()) {
         continue;
       }
-
-      instGsTable.add(inst->getId());
+      addNetSboxesGs(net, rotatedGs, swap_coords, gs_dir);
     }
-    if (instGsTable.getCnt() > 0) {
-      Array1D<uint32_t> tmpInstIdTable(num_insts);
-      addInstsGeometries(&instGsTable, &tmpInstIdTable, dir);
+
+    for (dbNet* net : _block->getNets()) {
+      if (net->getSigType().isSupply()) {
+        continue;
+      }
+      addNetShapesGs(net, rotatedGs, swap_coords, gs_dir);
+    }
+    if (_v2 && _overCell) {
+      const int num_insts = _block->getInsts().size();
+      Array1D<uint32_t> instGsTable(num_insts);
+
+      for (dbInst* inst : _block->getInsts()) {
+        odb::dbBox* R = inst->getBBox();
+
+        int R_ll[2] = {R->xMin(), R->yMin()};
+        int R_ur[2] = {R->xMax(), R->yMax()};
+
+        if ((R_ur[dir] < lo_gs[dir]) || (R_ll[dir] > hi_gs[dir])) {
+          continue;
+        }
+
+        instGsTable.add(inst->getId());
+      }
+      if (instGsTable.getCnt() > 0) {
+        Array1D<uint32_t> tmpInstIdTable(num_insts);
+        addInstsGeometries(&instGsTable, &tmpInstIdTable, dir);
+      }
+    }
+    return;
+  }
+
+  // Parallel two-phase rasterization:
+  // Phase 1 collects oriented boxes per metal layer across nets and instances
+  // into thread-local buckets (purely read-only ODB traversal).
+  // Phase 2 rasterizes each metal layer's pixel bitmap on its own thread,
+  // producing bit-identical planes to the serial path.
+  struct GsBox
+  {
+    int x0;
+    int y0;
+    int x1;
+    int y1;
+  };
+
+  auto block_nets = _block->getNets();
+  std::vector<dbNet*> nets;
+  nets.reserve(block_nets.size());
+  for (dbNet* net : block_nets) {
+    nets.push_back(net);
+  }
+
+  std::vector<dbInst*> insts;
+  if (_v2 && _overCell) {
+    auto block_insts = _block->getInsts();
+    insts.reserve(block_insts.size());
+    for (dbInst* inst : block_insts) {
+      odb::dbBox* bbox = inst->getBBox();
+      const int r_ll[2] = {bbox->xMin(), bbox->yMin()};
+      const int r_ur[2] = {bbox->xMax(), bbox->yMax()};
+      if (r_ur[dir] < lo_gs[dir] || r_ll[dir] > hi_gs[dir]) {
+        continue;
+      }
+      insts.push_back(inst);
+    }
+  }
+
+  std::vector<std::vector<std::vector<GsBox>>> thread_boxes(
+      max_threads, std::vector<std::vector<GsBox>>(layerCnt));
+
+  auto push_box = [&](std::vector<std::vector<GsBox>>& buckets,
+                      const Rect& r,
+                      const uint32_t level) {
+    if (level >= layerCnt) {
+      return;
+    }
+    if (!rotatedGs || !swap_coords) {
+      buckets[level].push_back({r.xMin(), r.yMin(), r.xMax(), r.yMax()});
+    } else {
+      buckets[level].push_back({r.yMin(), r.xMin(), r.yMax(), r.xMax()});
+    }
+  };
+
+#pragma omp parallel num_threads(max_threads)
+  {
+    auto& local_buckets = thread_boxes[omp_get_thread_num()];
+
+#pragma omp for schedule(dynamic, 64)
+    for (int i = 0; i < static_cast<int>(nets.size()); ++i) {
+      dbNet* net = nets[i];
+      if (net->getSigType().isSupply()) {
+        for (dbSWire* swire : net->getSWires()) {
+          for (dbSBox* s : swire->getWires()) {
+            if (s->isVia()) {
+              continue;
+            }
+            const Rect r = s->getBox();
+            const uint32_t level = s->getTechLayer()->getRoutingLevel();
+            push_box(local_buckets, r, level);
+          }
+        }
+      } else {
+        dbWire* wire = net->getWire();
+        if (wire == nullptr) {
+          continue;
+        }
+        const bool plane = net->getSigType() == dbSigType::ANALOG;
+        dbWireShapeItr shapes;
+        dbShape s;
+        for (shapes.begin(wire); shapes.next(s);) {
+          if (s.isVia()) {
+            continue;
+          }
+          const Rect r = s.getBox();
+          if (gs_dir >= 0 && !plane && matchDir(gs_dir, r)) {
+            continue;
+          }
+          const uint32_t level = s.getTechLayer()->getRoutingLevel();
+          push_box(local_buckets, r, level);
+        }
+      }
+    }
+
+    if (!insts.empty()) {
+#pragma omp for schedule(dynamic, 64)
+      for (int i = 0; i < static_cast<int>(insts.size()); ++i) {
+        dbInst* inst = insts[i];
+        for (odb::dbITerm* iterm : inst->getITerms()) {
+          odb::dbShape s;
+          odb::dbITermShapeItr term_shapes;
+          for (term_shapes.begin(iterm); term_shapes.next(s);) {
+            if (s.isVia()) {
+              continue;
+            }
+            const uint32_t level = s.getTechLayer()->getRoutingLevel();
+            push_box(local_buckets, s.getBox(), level);
+          }
+        }
+        odb::dbInstShapeItr obs_shapes;
+        odb::dbShape s;
+        for (obs_shapes.begin(inst, odb::dbInstShapeItr::OBSTRUCTIONS);
+             obs_shapes.next(s);) {
+          if (s.isVia()) {
+            continue;
+          }
+          const uint32_t level = s.getTechLayer()->getRoutingLevel();
+          push_box(local_buckets, s.getBox(), level);
+        }
+      }
+    }
+  }
+
+#pragma omp parallel for schedule(dynamic, 1) num_threads(max_threads)
+  for (int level = 1; level < static_cast<int>(layerCnt); ++level) {
+    for (int t = 0; t < max_threads; ++t) {
+      for (const GsBox& b : thread_boxes[t][level]) {
+        _geomSeq->box(b.x0, b.y0, b.x1, b.y1, level);
+      }
     }
   }
 }

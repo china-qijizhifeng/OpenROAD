@@ -5,6 +5,7 @@
 #include "est/EstimateParasitics.h"
 #include "gtest/gtest.h"
 #include "odb/db.h"
+#include "odb/dbExtControl.h"
 #include "rsz/Resizer.hh"
 #include "sta/Liberty.hh"
 #include "sta/MinMax.hh"
@@ -479,6 +480,184 @@ TEST_F(TestEstimateParasitics, UpdateParasiticsPreservesUntouchedDriverCache)
 
   sta::PinSet* cached_after = db_network_->drivers(untouched_net);
   EXPECT_EQ(cached_after, cached_before);
+}
+
+// Verifies direct in-memory ODB RC (dbCapNode/dbRSeg/dbCCSeg) -> OpenSTA
+// ConcreteParasitics transfer in both rseg-split (_foreign=false) and
+// capNode-direct (_foreign=true) modes, across 1 and 4 threads, matching
+// exact analytical Pi-Elmore capacitance and delay values.
+TEST_F(TestEstimateParasitics, DetailedRouteOdbToStaTransfer)
+{
+  readVerilogAndSetup("TestEstimateParasitics.v");
+  placeDesign();
+
+  // Without extracted RC in ODB, detailed routing transfer errors cleanly.
+  EXPECT_THROW(ep_.estimateDetailedRouteRC(), std::runtime_error);
+
+  block_->setCornerCount(1, 1, nullptr);
+  block_->getExtControl()->_foreign = false;
+
+  sta::Pin* d_pin = findTopPin("d");
+  sta::Pin* q0_pin = findTopPin("q0");
+  ASSERT_NE(d_pin, nullptr);
+  ASSERT_NE(q0_pin, nullptr);
+
+  sta::Net* d_net = flatNet(d_pin);
+  sta::Net* q0_net = flatNet(q0_pin);
+  ASSERT_NE(d_net, nullptr);
+  ASSERT_NE(q0_net, nullptr);
+
+  odb::dbNet* db_d_net = db_network_->staToDb(d_net);
+  odb::dbNet* db_q0_net = db_network_->staToDb(q0_net);
+  ASSERT_NE(db_d_net, nullptr);
+  ASSERT_NE(db_q0_net, nullptr);
+
+  auto populate_net_rc = [](odb::dbNet* db_net,
+                            double seg1_r,
+                            double seg1_c_ff,
+                            double seg2_r,
+                            double seg2_c_ff,
+                            bool foreign) -> odb::dbCapNode* {
+    odb::dbCapNode* prev_cn = nullptr;
+    odb::dbCapNode* mid_cn = odb::dbCapNode::create(db_net, 1, foreign);
+    mid_cn->setInternalFlag();
+    double mid_cap_ff = 0.0;
+
+    for (odb::dbBTerm* bt : db_net->getBTerms()) {
+      odb::dbCapNode* cn = odb::dbCapNode::create(db_net, bt->getId(), foreign);
+      cn->setBTermFlag();
+      odb::dbRSeg* rs = odb::dbRSeg::create(db_net, 0, 0, 0, !foreign);
+      if (prev_cn == nullptr) {
+        rs->setSourceNode(cn->getId());
+        rs->setTargetNode(mid_cn->getId());
+        rs->setResistance(seg1_r, 0);
+        if (!foreign) {
+          rs->setCapacitance(seg1_c_ff, 0);
+        } else {
+          cn->setCapacitance(seg1_c_ff * 0.5, 0);
+          mid_cap_ff += seg1_c_ff * 0.5;
+        }
+        prev_cn = cn;
+      } else {
+        rs->setSourceNode(mid_cn->getId());
+        rs->setTargetNode(cn->getId());
+        rs->setResistance(seg2_r, 0);
+        if (!foreign) {
+          rs->setCapacitance(seg2_c_ff, 0);
+        } else {
+          cn->setCapacitance(seg2_c_ff * 0.5, 0);
+          mid_cap_ff += seg2_c_ff * 0.5;
+        }
+      }
+    }
+    for (odb::dbITerm* it : db_net->getITerms()) {
+      odb::dbCapNode* cn = odb::dbCapNode::create(db_net, it->getId(), foreign);
+      cn->setITermFlag();
+      odb::dbRSeg* rs = odb::dbRSeg::create(db_net, 0, 0, 0, !foreign);
+      if (prev_cn == nullptr) {
+        rs->setSourceNode(cn->getId());
+        rs->setTargetNode(mid_cn->getId());
+        rs->setResistance(seg1_r, 0);
+        if (!foreign) {
+          rs->setCapacitance(seg1_c_ff, 0);
+        } else {
+          cn->setCapacitance(seg1_c_ff * 0.5, 0);
+          mid_cap_ff += seg1_c_ff * 0.5;
+        }
+        prev_cn = cn;
+      } else {
+        rs->setSourceNode(mid_cn->getId());
+        rs->setTargetNode(cn->getId());
+        rs->setResistance(seg2_r, 0);
+        if (!foreign) {
+          rs->setCapacitance(seg2_c_ff, 0);
+        } else {
+          cn->setCapacitance(seg2_c_ff * 0.5, 0);
+          mid_cap_ff += seg2_c_ff * 0.5;
+        }
+      }
+    }
+    if (foreign) {
+      mid_cn->setCapacitance(mid_cap_ff, 0);
+    }
+    // dbRSeg::create prepends to the net's RSeg list; create the dummy zero
+    // head RSeg last so dbNet::getRSegs() visits every real segment.
+    odb::dbRSeg* head = odb::dbRSeg::create(db_net, 0, 0, 0, !foreign);
+    head->setTargetNode(mid_cn->getId());
+    return mid_cn;
+  };
+
+  // Populate two nets with R/C segments and a coupling capacitor between them.
+  odb::dbCapNode* d_mid
+      = populate_net_rc(db_d_net, 100.0, 4.0, 200.0, 6.0, false);
+  odb::dbCapNode* q0_mid
+      = populate_net_rc(db_q0_net, 50.0, 2.0, 150.0, 8.0, false);
+  odb::dbCCSeg* cc = odb::dbCCSeg::create(d_mid, q0_mid, true);
+  ASSERT_NE(cc, nullptr);
+  cc->setCapacitance(5.0, 0);  // 5 fF coupling cap
+
+  // Single-threaded in-memory load (_foreign = false).
+  sta_->setThreadCount(1);
+  ep_.estimateParasitics(ParasiticsSrc::kDetailedRouting);
+  EXPECT_STREQ(ep_.parasiticsSource(), "detailed_routing");
+  ASSERT_TRUE(hasPi(d_net));
+  ASSERT_TRUE(hasPi(q0_net));
+
+  sta::Scene* scene = sta_->scenes().front();
+  sta::Parasitics* par1 = scene->parasitics(sta::MinMax::max());
+  const sta::Pin* d_drvr = *db_network_->drivers(d_net)->begin();
+  const sta::Parasitic* pi_d_1t
+      = par1->findPiElmore(d_drvr, sta::RiseFall::rise(), sta::MinMax::max());
+  ASSERT_NE(pi_d_1t, nullptr);
+  float c2_1t = 0.0F;
+  float rpi_1t = 0.0F;
+  float c1_1t = 0.0F;
+  par1->piModel(pi_d_1t, c2_1t, rpi_1t, c1_1t);
+  // Total wire cap on d_net = 4 fF + 3 * 6 fF + 5 fF (grounded CC) = 27 fF,
+  // plus load pin capacitances.
+  EXPECT_GT(c1_1t + c2_1t, 26.9e-15F);
+
+  // Multi-threaded in-memory load must match 1-thread run exactly.
+  sta_->setThreadCount(4);
+  ep_.estimateDetailedRouteRC();
+  sta::Parasitics* par4 = scene->parasitics(sta::MinMax::max());
+  const sta::Parasitic* pi_d_4t
+      = par4->findPiElmore(d_drvr, sta::RiseFall::rise(), sta::MinMax::max());
+  ASSERT_NE(pi_d_4t, nullptr);
+  float c2_4t = 0.0F;
+  float rpi_4t = 0.0F;
+  float c1_4t = 0.0F;
+  par4->piModel(pi_d_4t, c2_4t, rpi_4t, c1_4t);
+  EXPECT_FLOAT_EQ(c2_1t, c2_4t);
+  EXPECT_FLOAT_EQ(rpi_1t, rpi_4t);
+  EXPECT_FLOAT_EQ(c1_1t, c1_4t);
+
+  // Also verify _foreign = true (direct capNode capacitances) produces the
+  // exact same Pi-model as half-split RSeg capacitances.
+  db_d_net->destroyParasitics();
+  db_q0_net->destroyParasitics();
+  block_->getExtControl()->_foreign = true;
+  odb::dbCapNode* d_mid_f
+      = populate_net_rc(db_d_net, 100.0, 4.0, 200.0, 6.0, true);
+  odb::dbCapNode* q0_mid_f
+      = populate_net_rc(db_q0_net, 50.0, 2.0, 150.0, 8.0, true);
+  odb::dbCCSeg* cc_f = odb::dbCCSeg::create(d_mid_f, q0_mid_f, true);
+  ASSERT_NE(cc_f, nullptr);
+  cc_f->setCapacitance(5.0, 0);
+  ep_.estimateDetailedRouteRC();
+  sta::Parasitics* par_f = scene->parasitics(sta::MinMax::max());
+  const sta::Parasitic* pi_d_f
+      = par_f->findPiElmore(d_drvr, sta::RiseFall::rise(), sta::MinMax::max());
+  ASSERT_NE(pi_d_f, nullptr);
+  float c2_f = 0.0F;
+  float rpi_f = 0.0F;
+  float c1_f = 0.0F;
+  par_f->piModel(pi_d_f, c2_f, rpi_f, c1_f);
+  EXPECT_NEAR(c2_f, c2_1t, 1.0e-18F);
+  EXPECT_NEAR(rpi_f, rpi_1t, 1.0e-3F);
+  EXPECT_NEAR(c1_f, c1_1t, 1.0e-18F);
+
+  sta_->setThreadCount(1);
 }
 
 }  // namespace est

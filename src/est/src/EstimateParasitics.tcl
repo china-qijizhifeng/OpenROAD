@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Copyright (c) 2019-2025, The OpenROAD Authors
 
-sta::define_cmd_args "estimate_parasitics" { [-placement|-global_routing] \
+sta::define_cmd_args "estimate_parasitics" { [-placement|-global_routing|-detailed_routing|-spef] \
                                             [-spef_file filename]}
 
 proc estimate_parasitics { args } {
   sta::parse_key_args "estimate_parasitics" args \
-    keys {-spef_file} flags {-placement -global_routing}
+    keys {-spef_file} flags {-placement -global_routing -detailed_routing -spef}
 
   set filename ""
   if { [info exists keys(-spef_file)] } {
@@ -27,6 +27,8 @@ proc estimate_parasitics { args } {
     } else {
       utl::error EST 5 "Run global_route before estimating parasitics for global routing."
     }
+  } elseif { [info exists flags(-detailed_routing)] || [info exists flags(-spef)] } {
+    est::estimate_parasitics_cmd "detailed_routing" $filename
   } else {
     est::ensure_parasitics_cmd $filename
   }

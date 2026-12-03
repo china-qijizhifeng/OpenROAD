@@ -979,6 +979,38 @@ class extLenOU  // assume cross-section on the z-direction
   bool _under;
 };
 
+struct OdbUpdateBuffer
+{
+  enum class CapKind : uint8_t
+  {
+    kTotalCap,
+    kCcCap,
+    kFringe,
+  };
+
+  struct ResOp
+  {
+    uint32_t rseg_id;
+    uint32_t model_idx;
+    double value;
+  };
+  struct CapEvent
+  {
+    CapKind kind;
+    uint8_t model_idx;
+    bool fringe_both;
+    uint32_t rseg1_id;
+    uint32_t rseg2_id;
+    double value;
+  };
+
+  std::vector<ResOp> res_ops;
+  std::vector<CapEvent> cap_events;
+  uint64_t tot_cc_cnt = 0;
+  uint64_t tot_big_cc_cnt = 0;
+  uint64_t tot_small_cc_cnt = 0;
+};
+
 class extMeasure
 {
  public:
@@ -988,6 +1020,7 @@ class extMeasure
   double _teffR;
   double _peffR;
   bool _skipResCalc = false;
+  OdbUpdateBuffer* _updateBuf = nullptr;
 
   GridTable* _search = nullptr;
   bool IsDebugNet1();
@@ -2665,6 +2698,7 @@ class extMain
   void setMaxRC(uint32_t ii, uint32_t jj, extDistRC* rc);
 
   utl::Logger* getLogger() { return logger_; }
+  double getCoupleThreshold() const { return _coupleThreshold; }
 
   const Array1D<extCorner*>* getProcessCornerTable() const
   {

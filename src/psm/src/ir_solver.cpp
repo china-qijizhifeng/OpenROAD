@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -15,6 +16,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -55,11 +57,32 @@ using Voltage = IRSolver::Voltage;
 using VoltageVector = Eigen::VectorXd;
 
 template <typename Value>
-using ValueNodeMap = std::map<const Node*, Value>;
+using ValueNodeMap = std::unordered_map<const Node*, Value>;
 
-using NodeConductances
-    = std::map<Node*,
-               std::vector<std::pair<Connection*, Connection::Conductance>>>;
+struct FlatEdge
+{
+  std::size_t u;
+  std::size_t v;
+  Connection::Conductance g;
+};
+
+struct SourceShunt
+{
+  std::size_t node_index;
+  Connection::Conductance conductance;
+  Voltage voltage;
+};
+
+struct NodeIndexGuard
+{
+  const std::vector<Node*>& nodes;
+  ~NodeIndexGuard()
+  {
+    for (Node* node : nodes) {
+      node->clearIndex();
+    }
+  }
+};
 
 std::ifstream openSourceFile(const std::string& source_file,
                              utl::Logger* logger)
@@ -121,13 +144,6 @@ std::vector<AssemblySourceLocation> readAssemblySourceLocations(
   return locations;
 }
 
-struct MatrixSource
-{
-  std::size_t source_index;
-  std::size_t node_index;
-  IRSolver::Voltage voltage;
-};
-
 struct FixedVoltageSource
 {
   std::size_t node_index;
@@ -144,12 +160,10 @@ struct IRSolver::AssemblyData
     Voltage voltage;
   };
 
-  std::map<Node*, std::size_t> node_index;
-  ConductanceMatrix g_matrix;
-  std::map<Node*, Current> sta_currents;
+  std::vector<Node*> nodes;
+  std::unordered_map<Node*, Current> sta_currents;
   double total_power = 0.0;
   odb::PtrMap<odb::dbNet, Voltage> nominal_voltages;
-  CurrentVector j_vector;
   std::vector<VoltageSource> voltage_sources;
   VoltageVector voltage_vector;
 };
@@ -303,27 +317,61 @@ bool IRSolver::checkOpen()
 
   network_->clearVisitedNodes();
   const std::size_t total_nodes = network_->getNodeCount(true);
-  const auto connections_map = network_->getConnectionMap();
 
-  std::queue<Node*> queue;
+  std::vector<Node*> all_nodes;
+  all_nodes.reserve(total_nodes);
+  auto assign_idx = [&](Node* node) -> std::size_t {
+    std::size_t idx = node->getIndex();
+    if (idx == Node::kInvalidIndex) {
+      idx = all_nodes.size();
+      node->setIndex(idx);
+      all_nodes.push_back(node);
+    }
+    return idx;
+  };
+  NodeIndexGuard index_guard{all_nodes};
+
+  const auto& connections = network_->getConnections();
+  for (const auto& conn : connections) {
+    assign_idx(conn->getNode0());
+    assign_idx(conn->getNode1());
+  }
 
   // grab any node to start, choose one on the highest metal layer
   Node* start = network_->getTopLayerNodes().begin()->get();
+  const std::size_t start_idx = assign_idx(start);
+  const std::size_t num_nodes = all_nodes.size();
+
+  // Build flat CSR adjacency list in two linear passes over connections.
+  std::vector<std::size_t> offsets(num_nodes + 1, 0);
+  for (const auto& conn : connections) {
+    offsets[conn->getNode0()->getIndex() + 1]++;
+    offsets[conn->getNode1()->getIndex() + 1]++;
+  }
+  for (std::size_t i = 0; i < num_nodes; ++i) {
+    offsets[i + 1] += offsets[i];
+  }
+  std::vector<std::size_t> neighbors(offsets.back());
+  std::vector<std::size_t> cursor = offsets;
+  for (const auto& conn : connections) {
+    const std::size_t u = conn->getNode0()->getIndex();
+    const std::size_t v = conn->getNode1()->getIndex();
+    neighbors[cursor[u]++] = v;
+    neighbors[cursor[v]++] = u;
+  }
+
+  std::vector<std::size_t> queue;
+  queue.reserve(num_nodes);
   debugPrint(
       logger_, utl::PSM, "check", 1, "Starting at: {}", start->describe(""));
-  queue.push(start);
+  start->setVisited(true);
+  queue.push_back(start_idx);
 
   std::size_t visited = 0;
   const bool print_progress = logger_->debugCheck(utl::PSM, "check", 2);
   // walk nodes
-  while (!queue.empty()) {
-    Node* node = queue.front();
-    queue.pop();
-    if (node->isVisited()) {
-      // already been here, so we can continue to next node
-      continue;
-    }
-
+  for (std::size_t head = 0; head < queue.size(); ++head) {
+    const std::size_t u = queue[head];
     visited++;
 
     if (print_progress && visited % 1000 == 0) {
@@ -336,15 +384,13 @@ bool IRSolver::checkOpen()
                  total_nodes);
     }
 
-    node->setVisited(true);
-
-    for (const auto* conn : connections_map.at(node)) {
-      Node* next = conn->getOtherNode(node);
-      if (next->isVisited()) {
-        // already been here, so we do not need to add it to the queue
-        continue;
+    for (std::size_t ei = offsets[u]; ei < offsets[u + 1]; ++ei) {
+      const std::size_t v = neighbors[ei];
+      Node* next = all_nodes[v];
+      if (!next->isVisited()) {
+        next->setVisited(true);
+        queue.push_back(v);
       }
-      queue.push(next);
     }
   }
 
@@ -1620,7 +1666,11 @@ bool IRSolver::buildSourceMap(std::map<std::size_t, Voltage>& sources) const
     if (source.node == nullptr) {
       return false;
     }
-    sources.emplace(assembly_->node_index.at(source.node), source.voltage);
+    const std::size_t idx = source.node->getIndex();
+    if (idx == Node::kInvalidIndex) {
+      return false;
+    }
+    sources.emplace(idx, source.voltage);
   }
   return !sources.empty();
 }
@@ -1859,97 +1909,6 @@ void IRSolver::addAssemblyLoads(odb::dbNet* net,
 
 namespace {
 
-void buildCondMatrixAndVoltages(
-    bool negate_currents,
-    const NodeConductances& node_connections,
-    const ValueNodeMap<Current>& currents,
-    const std::map<Node*, std::size_t>& node_index,
-    Eigen::SparseMatrix<Connection::Conductance>& g_matrix,
-    Eigen::VectorXd& j_vector,
-    utl::Logger* logger)
-{
-  const utl::DebugScopedTimer timer(
-      logger, utl::PSM, "timer", 1, "Build G and J: {}");
-
-  const bool print_progress = logger->debugCheck(utl::PSM, "progress", 1);
-  std::size_t count = 0;
-  std::vector<Eigen::Triplet<Connection::Conductance>> cond_values;
-  for (const auto& [node, connections] : node_connections) {
-    const std::size_t node_idx = node_index.at(node);
-
-    auto find_node = currents.find(node);
-    if (find_node == currents.end()) {
-      j_vector[node_idx] = 0;
-    } else {
-      j_vector[node_idx] = find_node->second;
-    }
-
-    Connection::Conductance node_cond = 0.0;
-    for (const auto& [conn, cond] : connections) {
-      Node* other = conn->getOtherNode(node);
-      const std::size_t other_idx = node_index.at(other);
-
-      node_cond += cond;
-
-      cond_values.emplace_back(node_idx, other_idx, -cond);
-    }
-    cond_values.emplace_back(node_idx, node_idx, node_cond);
-    if (print_progress && count % 1000 == 0) {
-      logger->report(
-          "Processed nodes: {} of {}", count, node_connections.size());
-    }
-    count++;
-  }
-  g_matrix.setFromTriplets(cond_values.begin(), cond_values.end());
-  if (negate_currents) {
-    for (auto& j : j_vector) {
-      j = -j;
-    }
-  }
-  cond_values.clear();
-}
-
-void buildLinearSystem(const std::vector<Node*>& nodes,
-                       const std::vector<Connection*>& connections,
-                       const Connection::ResistanceMap& resistance,
-                       const ValueNodeMap<IRSolver::Current>& currents,
-                       bool negate_currents,
-                       std::map<Node*, std::size_t>& node_index,
-                       ConductanceMatrix& g_matrix,
-                       CurrentVector& j_vector,
-                       utl::Logger* logger)
-{
-  node_index.clear();
-  std::size_t index = 0;
-  for (Node* node : nodes) {
-    node_index[node] = index++;
-  }
-
-  NodeConductances node_connections;
-  for (Connection* connection : connections) {
-    const Connection::Conductance conductance
-        = 1.0 / connection->getResistance(resistance);
-    node_connections[connection->getNode0()].emplace_back(connection,
-                                                          conductance);
-    node_connections[connection->getNode1()].emplace_back(connection,
-                                                          conductance);
-  }
-
-  g_matrix.resize(node_index.size(), node_index.size());
-  j_vector = CurrentVector::Zero(node_index.size());
-  buildCondMatrixAndVoltages(negate_currents,
-                             node_connections,
-                             currents,
-                             node_index,
-                             g_matrix,
-                             j_vector,
-                             logger);
-}
-
-}  // namespace
-
-namespace {
-
 void dumpVector(const Eigen::VectorXd& vector,
                 const std::string& name,
                 utl::Logger* logger)
@@ -1987,49 +1946,190 @@ void dumpMatrix(const ConductanceMatrix& matrix,
   }
 }
 
-}  // namespace
-
-namespace {
-
-VoltageVector solve(Eigen::SparseMatrix<Connection::Conductance>& g_matrix,
-                    const Eigen::VectorXd& j_vector,
-                    utl::Logger* logger,
-                    const std::map<Node*, std::size_t>& node_index,
-                    IRNetwork* debug_network)
+std::map<Node*, std::size_t> buildDebugNodeIndexMap(
+    const std::vector<Node*>& nodes)
 {
-  Eigen::SparseLU<Eigen::SparseMatrix<Connection::Conductance>> eigen_solver;
+  std::map<Node*, std::size_t> node_index;
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    node_index[nodes[i]] = i;
+  }
+  return node_index;
+}
 
-  debugPrint(logger, utl::PSM, "solve", 1, "Factorizing the G matrix");
-  eigen_solver.compute(g_matrix);
-  if (eigen_solver.info() != Eigen::ComputationInfo::Success) {
-    // decomposition failed
+// Eliminates Dirichlet fixed-voltage nodes and absorbs resistive source shunts
+// into the conductance diagonal, yielding a strictly Symmetric Positive
+// Definite (SPD) reduced conductance matrix G_ff. Uses the graph-Laplacian
+// voltage shift V = v_ref + delta to eliminate floating-point cancellation on
+// the right-hand side, then solves G_ff * delta_f = rhs_f via lower-triangular
+// SimplicialLDLT with AMD fill-reducing ordering.
+VoltageVector solveSpdConductanceSystem(
+    const std::vector<Node*>& nodes,
+    const std::vector<FlatEdge>& edges,
+    const CurrentVector& j_vector,
+    const std::vector<FixedVoltageSource>& dirichlet_sources,
+    const std::vector<SourceShunt>& source_shunts,
+    bool is_assembly,
+    utl::Logger* logger,
+    IRNetwork* debug_network)
+{
+  const std::size_t num_nodes = nodes.size();
+  std::vector<std::uint8_t> is_dirichlet(num_nodes, 0);
+  std::vector<Voltage> dirichlet_voltage(num_nodes, 0.0);
+
+  Voltage v_ref = 0.0;
+  bool has_ref = false;
+  for (const FixedVoltageSource& src : dirichlet_sources) {
+    if (src.node_index < num_nodes) {
+      is_dirichlet[src.node_index] = 1;
+      dirichlet_voltage[src.node_index] = src.voltage;
+      if (!has_ref) {
+        v_ref = src.voltage;
+        has_ref = true;
+      }
+    }
+  }
+  if (!has_ref && !source_shunts.empty()) {
+    v_ref = source_shunts.front().voltage;
+    has_ref = true;
+  }
+
+  std::vector<int> free_index(num_nodes, -1);
+  int num_free = 0;
+  for (std::size_t i = 0; i < num_nodes; ++i) {
+    if (!is_dirichlet[i]) {
+      free_index[i] = num_free++;
+    }
+  }
+
+  VoltageVector v_full(num_nodes);
+  if (num_free == 0) {
+    for (std::size_t i = 0; i < num_nodes; ++i) {
+      v_full[i] = dirichlet_voltage[i];
+    }
+    return v_full;
+  }
+
+  ConductanceMatrix g_free(num_free, num_free);
+  CurrentVector rhs_free(num_free);
+  {
+    const utl::DebugScopedTimer timer(
+        logger, utl::PSM, "timer", 1, "Build SPD G and J: {}");
+
+    for (std::size_t i = 0; i < num_nodes; ++i) {
+      const int fi = free_index[i];
+      if (fi >= 0) {
+        rhs_free[fi] = j_vector[i];
+      }
+    }
+
+    std::vector<Connection::Conductance> diag(num_free, 0.0);
+    std::vector<Eigen::Triplet<Connection::Conductance>> triplets;
+    triplets.reserve(edges.size() + static_cast<std::size_t>(num_free));
+
+    for (const FlatEdge& edge : edges) {
+      const int fu = free_index[edge.u];
+      const int fv = free_index[edge.v];
+      if (fu >= 0 && fv >= 0) {
+        diag[fu] += edge.g;
+        diag[fv] += edge.g;
+        // Lower-triangular storage only (row >= col).
+        if (fu > fv) {
+          triplets.emplace_back(fu, fv, -edge.g);
+        } else if (fv > fu) {
+          triplets.emplace_back(fv, fu, -edge.g);
+        }
+      } else if (fu >= 0) {
+        diag[fu] += edge.g;
+        const Voltage dv = dirichlet_voltage[edge.v] - v_ref;
+        if (dv != 0.0) {
+          rhs_free[fu] += edge.g * dv;
+        }
+      } else if (fv >= 0) {
+        diag[fv] += edge.g;
+        const Voltage dv = dirichlet_voltage[edge.u] - v_ref;
+        if (dv != 0.0) {
+          rhs_free[fv] += edge.g * dv;
+        }
+      }
+    }
+
+    for (const SourceShunt& shunt : source_shunts) {
+      if (shunt.node_index < num_nodes) {
+        const int fi = free_index[shunt.node_index];
+        if (fi >= 0) {
+          diag[fi] += shunt.conductance;
+          const Voltage dv = shunt.voltage - v_ref;
+          if (dv != 0.0) {
+            rhs_free[fi] += shunt.conductance * dv;
+          }
+        }
+      }
+    }
+
+    for (int i = 0; i < num_free; ++i) {
+      triplets.emplace_back(i, i, diag[i]);
+    }
+
+    g_free.setFromTriplets(triplets.begin(), triplets.end());
+  }
+
+  Eigen::
+      SimplicialLDLT<ConductanceMatrix, Eigen::Lower, Eigen::AMDOrdering<int>>
+          ldlt_solver;
+
+  debugPrint(logger, utl::PSM, "solve", 1, "Factorizing the SPD G matrix");
+  {
+    const utl::DebugScopedTimer timer(
+        logger, utl::PSM, "timer", 1, "Factorize SPD G: {}");
+    ldlt_solver.compute(g_free);
+  }
+
+  bool factor_ok = (ldlt_solver.info() == Eigen::ComputationInfo::Success);
+  if (factor_ok && num_free > 0) {
+    const auto& vec_d = ldlt_solver.vectorD();
+    if (vec_d.minCoeff() <= 0.0 || !vec_d.allFinite()) {
+      factor_ok = false;
+    }
+  }
+
+  if (!factor_ok) {
     if (logger->debugCheck(utl::PSM, "dump", 1)) {
       if (debug_network != nullptr) {
-        debug_network->dumpNodes(node_index);
+        debug_network->dumpNodes(buildDebugNodeIndexMap(nodes));
       }
-      dumpMatrix(g_matrix, "G", logger);
-      dumpVector(j_vector, "J", logger);
+      dumpMatrix(g_free, "G", logger);
+      dumpVector(rhs_free, "J", logger);
     }
-    logger->error(
-        utl::PSM,
-        168,
-        "LU factorization of the G matrix failed. SparseLU solver message: "
-        "{}.",
-        eigen_solver.lastErrorMessage());
+    if (is_assembly) {
+      logger->error(
+          utl::PSM, 168, "SPD LDLT factorization of the G matrix failed.");
+    } else {
+      logger->error(
+          utl::PSM, 10, "SPD LDLT factorization of the G Matrix failed.");
+    }
   }
 
   debugPrint(logger, utl::PSM, "solve", 1, "Solving system of equations GV=J");
-  const Eigen::VectorXd v_vector = eigen_solver.solve(j_vector);
-  if (eigen_solver.info() != Eigen::ComputationInfo::Success) {
-    // solving failed
+  Eigen::VectorXd delta_free;
+  {
+    const utl::DebugScopedTimer timer(
+        logger, utl::PSM, "timer", 1, "Solve SPD GV=J: {}");
+    delta_free = ldlt_solver.solve(rhs_free);
+  }
+  if (ldlt_solver.info() != Eigen::ComputationInfo::Success
+      || !delta_free.allFinite()) {
     if (logger->debugCheck(utl::PSM, "dump", 1)) {
       if (debug_network != nullptr) {
-        debug_network->dumpNodes(node_index);
+        debug_network->dumpNodes(buildDebugNodeIndexMap(nodes));
       }
-      dumpMatrix(g_matrix, "G", logger);
-      dumpVector(j_vector, "J", logger);
+      dumpMatrix(g_free, "G", logger);
+      dumpVector(rhs_free, "J", logger);
     }
-    logger->error(utl::PSM, 169, "Solving V = inv(G)*J failed.");
+    if (is_assembly) {
+      logger->error(utl::PSM, 169, "Solving V = inv(G)*J failed.");
+    } else {
+      logger->error(utl::PSM, 12, "Solving V = inv(G)*J failed.");
+    }
   }
   debugPrint(logger,
              utl::PSM,
@@ -2037,77 +2137,25 @@ VoltageVector solve(Eigen::SparseMatrix<Connection::Conductance>& g_matrix,
              1,
              "Solving system of equations GV=J complete");
 
+  for (std::size_t i = 0; i < num_nodes; ++i) {
+    const int fi = free_index[i];
+    if (fi >= 0) {
+      v_full[i] = v_ref + delta_free[fi];
+    } else {
+      v_full[i] = dirichlet_voltage[i];
+    }
+  }
+
   if (logger->debugCheck(utl::PSM, "dump", 2)) {
     if (debug_network != nullptr) {
-      debug_network->dumpNodes(node_index);
+      debug_network->dumpNodes(buildDebugNodeIndexMap(nodes));
     }
-    dumpMatrix(g_matrix, "G", logger);
-    dumpVector(j_vector, "J", logger);
-    dumpVector(v_vector, "V", logger);
+    dumpMatrix(g_free, "G", logger);
+    dumpVector(rhs_free, "J", logger);
+    dumpVector(v_full, "V", logger);
   }
-  return v_vector;
-}
 
-}  // namespace
-
-namespace {
-
-void addSourcesToMatrixAndVoltages(
-    const std::vector<MatrixSource>& sources,
-    Eigen::SparseMatrix<Connection::Conductance>& g_matrix,
-    Eigen::VectorXd& j_vector,
-    utl::Logger* logger)
-{
-  // Add an auxiliary current unknown and a fixed-voltage equation per source.
-  const Connection::Resistance src_res = 1.0;
-  const Connection::Conductance src_cond = 1.0 / src_res;
-
-  for (const auto& source : sources) {
-    const std::size_t idx = source.source_index;
-
-    j_vector[idx] = source.voltage / src_res;
-
-    const std::size_t real_node_idx = source.node_index;
-
-    debugPrint(logger,
-               utl::PSM,
-               "solve",
-               2,
-               "Adding source node {} to {}",
-               idx,
-               real_node_idx);
-
-    g_matrix.insert(idx, real_node_idx) = src_cond;
-    g_matrix.insert(real_node_idx, idx) = src_cond;
-  }
-}
-
-VoltageVector solveLinearSystem(const ConductanceMatrix& g_matrix,
-                                const CurrentVector& j_vector,
-                                const std::map<Node*, std::size_t>& node_index,
-                                const std::vector<FixedVoltageSource>& sources,
-                                utl::Logger* logger,
-                                IRNetwork* debug_network)
-{
-  const std::size_t node_count = node_index.size();
-  const std::size_t matrix_size = node_count + sources.size();
-
-  ConductanceMatrix matrix = g_matrix;
-  matrix.conservativeResize(matrix_size, matrix_size);
-  CurrentVector currents = CurrentVector::Zero(matrix_size);
-  currents.head(node_count) = j_vector;
-
-  std::vector<MatrixSource> matrix_sources;
-  matrix_sources.reserve(sources.size());
-  for (const FixedVoltageSource& source : sources) {
-    matrix_sources.push_back({node_count + matrix_sources.size(),
-                              source.node_index,
-                              source.voltage});
-  }
-  addSourcesToMatrixAndVoltages(matrix_sources, matrix, currents, logger);
-
-  return solve(matrix, currents, logger, node_index, debug_network)
-      .head(node_count);
+  return v_full;
 }
 
 }  // namespace
@@ -2147,139 +2195,97 @@ void IRSolver::solve(sta::Scene* corner,
   Voltage src_voltage
       = generateSourceNodes(source_type, source_file, corner, real_src_nodes);
 
-  SourceNodes src_nodes;
-  Connections src_conns;
-  // If resistance is set, add connection from source nodes to new source and
-  // connect
-  if (generated_source_settings_.resistance > 0) {
-    src_nodes.reserve(real_src_nodes.size());
-    src_conns.reserve(real_src_nodes.size());
-    for (const auto& real_src_node : real_src_nodes) {
-      src_conns.push_back(std::make_unique<FixedResistanceConnection>(
-          real_src_node->getSource(),
-          real_src_node.get(),
-          generated_source_settings_.resistance));
-      src_nodes.push_back(std::make_unique<SourceNode>(real_src_node.get()));
+  // Build flat node indices and flat conductance edge list directly from
+  // network connections without red-black tree maps.
+  const Connection::ResistanceMap resistance = getResistanceMap(corner);
+  const auto& network_conns = network_->getConnections();
+
+  std::vector<Node*> nodes;
+  nodes.reserve(network_->getNodeCount(true));
+  NodeIndexGuard index_guard{nodes};
+  auto get_or_assign = [&](Node* node) -> std::size_t {
+    std::size_t idx = node->getIndex();
+    if (idx == Node::kInvalidIndex) {
+      idx = nodes.size();
+      node->setIndex(idx);
+      nodes.push_back(node);
     }
-  } else {
-    src_nodes = std::move(real_src_nodes);
-    real_src_nodes.clear();
+    return idx;
+  };
+
+  std::vector<FlatEdge> edges;
+  edges.reserve(network_conns.size());
+  for (const auto& conn : network_conns) {
+    const std::size_t u = get_or_assign(conn->getNode0());
+    const std::size_t v = get_or_assign(conn->getNode1());
+    const Connection::Conductance g = 1.0 / conn->getResistance(resistance);
+    edges.push_back({u, v, g});
   }
 
-  // Build conductance map
-  Connection::ConnectionMap<Connection::Conductance> conductance
-      = generateConductanceMap(corner, network_->getConnections());
   debugPrint(logger_,
              utl::PSM,
              "stats",
              1,
-             "Connections in conductance map: {}",
-             conductance.size());
+             "Connections in conductance list: {}",
+             edges.size());
 
   if (logger_->debugCheck(utl::PSM, "dump", 2)) {
+    const auto conductance = generateConductanceMap(corner, network_conns);
     dumpConductance(conductance, "cond");
   }
 
-  std::map<Node*, Connection::ConnectionSet> node_connections
-      = getNodeConnectionMap(conductance);
-  Node::NodeSet all_nodes;
-  for (const auto& [node, conns] : node_connections) {
-    all_nodes.insert(node);
-  }
-
-  // Add source conductance
-  if (!src_conns.empty()) {
-    const auto src_conductance = generateConductanceMap(corner, src_conns);
-    for (const auto& [conn, cond] : src_conductance) {
-      conductance[conn] = cond;
-    }
-    for (const auto& [node, conns] : getNodeConnectionMap(src_conductance)) {
-      node_connections[node].insert(conns.begin(), conns.end());
-    }
-  }
-
   const Power total_power = buildNodeCurrentMap(corner, currents);
+  const std::size_t num_nodes = nodes.size();
 
-  // Solve
-  // create vector of nodes
-  std::map<Node*, std::size_t> node_index = assignNodeIDs(all_nodes);
-  const std::map<Node*, std::size_t> real_node_index = node_index;
-  for (const auto& [node, id] :
-       assignNodeIDs(real_src_nodes, node_index.size())) {
-    node_index[node] = id;
-  }
-  for (const auto& [node, id] : assignNodeIDs(src_nodes, node_index.size())) {
-    node_index[node] = id;
-  }
+  debugPrint(
+      logger_, utl::PSM, "stats", 1, "Nodes in all nodes: {}", num_nodes);
 
-  const std::size_t num_nodes = node_index.size();
-
-  debugPrint(logger_,
-             utl::PSM,
-             "stats",
-             1,
-             "Nodes in all nodes: {}",
-             all_nodes.size());
-  debugPrint(logger_, utl::PSM, "stats", 1, "Nodes in matrix: {}", num_nodes);
-
-  // create sparse matrix and vector
-  Eigen::SparseMatrix<Connection::Conductance> g_matrix(num_nodes, num_nodes);
-  Eigen::VectorXd j_vector(num_nodes);
-
-  // Build G and J
-  buildCondMatrixAndVoltages(src_voltage == 0.0,
-                             node_connections,
-                             currents,
-                             conductance,
-                             node_index,
-                             g_matrix,
-                             j_vector);
-  addSourcesToMatrixAndVoltages(
-      src_voltage, src_nodes, node_index, g_matrix, j_vector);
-
-  Eigen::SparseLU<Eigen::SparseMatrix<Connection::Conductance>> eigen_solver;
-
-  debugPrint(logger_, utl::PSM, "solve", 1, "Factorizing the G matrix");
-  eigen_solver.compute(g_matrix);
-  if (eigen_solver.info() != Eigen::ComputationInfo::Success) {
-    // decomposition failed
-    if (logger_->debugCheck(utl::PSM, "dump", 1)) {
-      network_->dumpNodes(node_index);
-      dumpMatrix(g_matrix, "G");
-      dumpVector(j_vector, "J");
+  CurrentVector j_vector = CurrentVector::Zero(num_nodes);
+  const double current_sign = (src_voltage == 0.0) ? 1.0 : -1.0;
+  for (const auto& [node, current] : currents) {
+    const std::size_t idx = node->getIndex();
+    if (idx < num_nodes) {
+      j_vector[idx] = current_sign * current;
     }
-    logger_->error(
-        utl::PSM,
-        10,
-        "LU factorization of the G Matrix failed. SparseLU solver message: {}.",
-        eigen_solver.lastErrorMessage());
   }
 
-  debugPrint(logger_, utl::PSM, "solve", 1, "Solving system of equations GV=J");
-  const Eigen::VectorXd v_vector = eigen_solver.solve(j_vector);
-  if (eigen_solver.info() != Eigen::ComputationInfo::Success) {
-    // solving failed
-    if (logger_->debugCheck(utl::PSM, "dump", 1)) {
-      network_->dumpNodes(node_index);
-      dumpMatrix(g_matrix, "G");
-      dumpVector(j_vector, "J");
+  std::vector<FixedVoltageSource> dirichlet_sources;
+  std::vector<SourceShunt> source_shunts;
+  if (generated_source_settings_.resistance > 0) {
+    const Connection::Conductance g_src
+        = 1.0 / generated_source_settings_.resistance;
+    source_shunts.reserve(real_src_nodes.size());
+    for (const auto& real_src_node : real_src_nodes) {
+      Node* real_node = real_src_node->getSource();
+      const std::size_t idx = real_node->getIndex();
+      if (idx < num_nodes) {
+        source_shunts.push_back({idx, g_src, src_voltage});
+      }
     }
-    logger_->error(utl::PSM, 12, "Solving V = inv(G)*J failed.");
+  } else {
+    dirichlet_sources.reserve(real_src_nodes.size());
+    for (const auto& real_src_node : real_src_nodes) {
+      Node* real_node = real_src_node->getSource();
+      const std::size_t idx = real_node->getIndex();
+      if (idx < num_nodes) {
+        dirichlet_sources.push_back({idx, src_voltage});
+      }
+    }
   }
-  debugPrint(logger_,
-             utl::PSM,
-             "solve",
-             1,
-             "Solving system of equations GV=J complete");
 
-  if (logger_->debugCheck(utl::PSM, "dump", 2)) {
-    network_->dumpNodes(node_index);
-    dumpMatrix(g_matrix, "G");
-    dumpVector(j_vector, "J");
-    dumpVector(v_vector, "V");
-  }
-  for (const auto& [node, node_idx] : real_node_index) {
-    voltages[node] = v_vector[node_idx];
+  const VoltageVector v_vector
+      = solveSpdConductanceSystem(nodes,
+                                  edges,
+                                  j_vector,
+                                  dirichlet_sources,
+                                  source_shunts,
+                                  /*is_assembly=*/false,
+                                  logger_,
+                                  network_.get());
+
+  voltages.reserve(num_nodes);
+  for (std::size_t i = 0; i < num_nodes; ++i) {
+    voltages[nodes[i]] = v_vector[i];
   }
   solution_voltages_[corner] = src_voltage;
   solution_power_[corner] = total_power;
@@ -2499,9 +2505,7 @@ IRSolver::Voltage IRSolver::getNominalVoltage(sta::Scene* corner,
 
 void IRSolver::solveAssembly(sta::Scene* corner, const std::string& source_file)
 {
-  assembly_->node_index.clear();
-  assembly_->g_matrix.resize(0, 0);
-  assembly_->j_vector.resize(0);
+  assembly_->nodes.clear();
   assembly_->voltage_vector.resize(0);
   assembly_->sta_currents.clear();
   assembly_->nominal_voltages.clear();
@@ -2534,23 +2538,30 @@ void IRSolver::solveAssembly(sta::Scene* corner, const std::string& source_file)
   ValueNodeMap<Current> currents(assembly_->sta_currents.begin(),
                                  assembly_->sta_currents.end());
   const IRNetwork::Nodes network_nodes = network_->getAllNodes();
-  std::vector<Node*> nodes(network_nodes.begin(), network_nodes.end());
-  const auto node_chiplets = network_->getNodeChiplets();
-  std::ranges::sort(nodes, [&node_chiplets](Node* lhs, Node* rhs) {
-    const auto lhs_chip_id = node_chiplets.at(lhs)->getId();
-    const auto rhs_chip_id = node_chiplets.at(rhs)->getId();
-    return lhs_chip_id == rhs_chip_id ? lhs->compare(rhs) < 0
-                                      : lhs_chip_id < rhs_chip_id;
-  });
-  buildLinearSystem(nodes,
-                    connections,
-                    resistance_map,
-                    currents,
-                    false,
-                    assembly_->node_index,
-                    assembly_->g_matrix,
-                    assembly_->j_vector,
-                    logger_);
+  assembly_->nodes.assign(network_nodes.begin(), network_nodes.end());
+  const std::size_t num_nodes = assembly_->nodes.size();
+  NodeIndexGuard index_guard{assembly_->nodes};
+  for (std::size_t i = 0; i < num_nodes; ++i) {
+    assembly_->nodes[i]->setIndex(i);
+  }
+
+  std::vector<FlatEdge> edges;
+  edges.reserve(connections.size());
+  for (Connection* connection : connections) {
+    const std::size_t u = connection->getNode0()->getIndex();
+    const std::size_t v = connection->getNode1()->getIndex();
+    const Connection::Conductance g
+        = 1.0 / connection->getResistance(resistance_map);
+    edges.push_back({u, v, g});
+  }
+
+  CurrentVector j_vector = CurrentVector::Zero(num_nodes);
+  for (const auto& [node, current] : currents) {
+    const std::size_t idx = node->getIndex();
+    if (idx < num_nodes) {
+      j_vector[idx] = current;
+    }
+  }
   currents_[corner] = std::move(currents);
 
   if (assembly_->voltage_sources.empty()) {
@@ -2573,19 +2584,20 @@ void IRSolver::solveAssembly(sta::Scene* corner, const std::string& source_file)
   for (const auto& [node_index, voltage] : sources) {
     fixed_sources.push_back({node_index, voltage});
   }
-  assembly_->voltage_vector = solveLinearSystem(assembly_->g_matrix,
-                                                assembly_->j_vector,
-                                                assembly_->node_index,
-                                                fixed_sources,
-                                                logger_,
-                                                network_.get());
-  for (const auto& [node_index, voltage] : sources) {
-    assembly_->voltage_vector[node_index] = voltage;
-  }
+  const std::vector<SourceShunt> no_shunts;
+  assembly_->voltage_vector = solveSpdConductanceSystem(assembly_->nodes,
+                                                        edges,
+                                                        j_vector,
+                                                        fixed_sources,
+                                                        no_shunts,
+                                                        /*is_assembly=*/true,
+                                                        logger_,
+                                                        network_.get());
 
   auto& voltages = voltages_[corner];
-  for (const auto& [node, index] : assembly_->node_index) {
-    voltages[node] = assembly_->voltage_vector[index];
+  voltages.reserve(num_nodes);
+  for (std::size_t i = 0; i < num_nodes; ++i) {
+    voltages[assembly_->nodes[i]] = assembly_->voltage_vector[i];
   }
   solution_voltages_[corner] = sources.begin()->second;
   solution_power_[corner] = assembly_->total_power;

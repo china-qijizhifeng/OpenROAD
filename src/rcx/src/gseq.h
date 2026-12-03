@@ -50,13 +50,14 @@ class gs
                   int* ur,
                   uint32_t order,
                   uint32_t plane,
-                  Array1D<SEQ*>* array);
+                  Array1D<SEQ*>* array,
+                  AthPool<SEQ>* pool = nullptr);
 
   // Allocate a SEQ
-  SEQ* salloc();
+  SEQ* salloc(AthPool<SEQ>* pool = nullptr);
 
   // Deallocate a SEQ
-  void release(SEQ* s);
+  void release(SEQ* s, AthPool<SEQ>* pool = nullptr);
 
  private:
   using pixint = std::uint64_t;

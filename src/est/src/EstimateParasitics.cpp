@@ -29,6 +29,7 @@
 #include "grt/GRoute.h"
 #include "grt/GlobalRouter.h"
 #include "odb/db.h"
+#include "odb/dbExtControl.h"
 #include "odb/dbSet.h"
 #include "odb/dbShape.h"
 #include "odb/dbTypes.h"
@@ -385,7 +386,7 @@ void EstimateParasitics::setVWireSignalRC(odb::dbTech* tech,
 // Defined outside the header; all instantiations live in this file.
 template <typename T>
 const std::vector<T>& EstimateParasitics::resolveWireRC(
-    std::vector<T> WireRC::* category) const
+    std::vector<T> WireRC::*category) const
 {
   static const std::vector<T> empty;
   odb::dbTech* tech = currentTech();
@@ -611,6 +612,20 @@ ParasiticsSrc EstimateParasitics::designParasiticsSrc()
                "parasitics were read from SPEF, not estimated");
     return ParasiticsSrc::kNone;
   }
+  odb::dbBlock* block = block_;
+  if (block == nullptr && db_->getChip() != nullptr) {
+    block = db_->getChip()->getBlock();
+  }
+  if (block != nullptr) {
+    int cnt_net = 0;
+    int cnt_rseg = 0;
+    int cnt_capn = 0;
+    int cnt_cc = 0;
+    block->getExtCount(cnt_net, cnt_rseg, cnt_capn, cnt_cc);
+    if (cnt_rseg > 0 && cnt_capn > 0) {
+      return ParasiticsSrc::kDetailedRouting;
+    }
+  }
   if (!global_router_->designIsPlaced()) {
     logger_->error(
         EST, 9, "The design is not placed: no parasitics to estimate.");
@@ -683,7 +698,7 @@ void EstimateParasitics::estimateParasitics(
       parasitics_src_ = ParasiticsSrc::kGlobalRouting;
       break;
     case ParasiticsSrc::kDetailedRouting:
-      // TODO: call rcx to extract parasitics and load them to STA
+      estimateDetailedRouteRC(spef_writer.get());
       parasitics_src_ = ParasiticsSrc::kDetailedRouting;
       break;
     case ParasiticsSrc::kNone:
@@ -1000,6 +1015,346 @@ void EstimateParasitics::clearParasitics()
   MakeWireParasitics builder(
       logger_, this, sta_, block_->getTech(), block_, global_router_);
   builder.clearParasitics();
+}
+
+void EstimateParasitics::loadOdbNetParasitics(odb::dbNet* db_net,
+                                              const sta::Net* sta_net,
+                                              sta::Scene* scene,
+                                              const int ext_corner,
+                                              sta::Parasitics* parasitics,
+                                              sta::Parasitic* parasitic,
+                                              sta::ArcDelayCalc* arc_delay_calc,
+                                              sta::SpefWriter* spef_writer,
+                                              const bool preserve_cap_values,
+                                              const bool keep_coupling_caps,
+                                              const float coupling_cap_factor,
+                                              const bool reduce) const
+{
+  constexpr double kFfToFarad = 1.0e-15;
+
+  struct CapNodeEntry
+  {
+    odb::dbCapNode* cap_node = nullptr;
+    sta::ParasiticNode* sta_node = nullptr;
+    double ground_cap_ff = 0.0;
+  };
+
+  auto cap_nodes = db_net->getCapNodes();
+  std::vector<CapNodeEntry> entries;
+  entries.reserve(cap_nodes.size());
+
+  uint32_t min_id = std::numeric_limits<uint32_t>::max();
+  uint32_t max_id = 0;
+
+  for (odb::dbCapNode* cn : cap_nodes) {
+    sta::ParasiticNode* pnode = nullptr;
+    if (cn->isBTerm()) {
+      odb::dbBTerm* bterm = cn->getBTerm(block_);
+      if (bterm != nullptr) {
+        const sta::Pin* pin = db_network_->dbToSta(bterm);
+        if (pin != nullptr) {
+          pnode = parasitics->ensureParasiticNode(parasitic, pin, network_);
+        }
+      }
+    } else if (cn->isITerm()) {
+      odb::dbITerm* iterm = cn->getITerm(block_);
+      if (iterm == nullptr || iterm->getInst()->getMaster()->isMarked()) {
+        continue;
+      }
+      const sta::Pin* pin = db_network_->dbToSta(iterm);
+      if (pin != nullptr) {
+        pnode = parasitics->ensureParasiticNode(parasitic, pin, network_);
+      }
+    } else if (cn->isInternal()) {
+      pnode = parasitics->ensureParasiticNode(
+          parasitic, sta_net, cn->getNode(), network_);
+    } else {
+      continue;
+    }
+
+    if (pnode == nullptr) {
+      continue;
+    }
+
+    const uint32_t cn_id = cn->getId();
+    min_id = std::min(min_id, cn_id);
+    max_id = std::max(max_id, cn_id);
+    const double init_cap_ff
+        = preserve_cap_values ? cn->getCapacitance(ext_corner) : 0.0;
+    entries.push_back({cn, pnode, init_cap_ff});
+  }
+
+  if (entries.empty()) {
+    return;
+  }
+
+  // Fast direct-indexed lookup when capNode IDs are tightly clustered; fall
+  // back to hash map for sparse ID spans.
+  constexpr uint32_t kDirectMapLimit = 2048;
+  const bool use_direct_map = (max_id - min_id) < kDirectMapLimit;
+  std::vector<int> direct_map;
+  std::unordered_map<uint32_t, int> sparse_map;
+  if (use_direct_map) {
+    direct_map.assign(max_id - min_id + 1, -1);
+    for (int idx = 0; idx < static_cast<int>(entries.size()); ++idx) {
+      direct_map[entries[idx].cap_node->getId() - min_id] = idx;
+    }
+  } else {
+    sparse_map.reserve(entries.size() * 2);
+    for (int idx = 0; idx < static_cast<int>(entries.size()); ++idx) {
+      sparse_map[entries[idx].cap_node->getId()] = idx;
+    }
+  }
+
+  auto lookup_entry = [&](const uint32_t cn_id) -> int {
+    if (use_direct_map) {
+      if (cn_id < min_id || cn_id > max_id) {
+        return -1;
+      }
+      return direct_map[cn_id - min_id];
+    }
+    auto it = sparse_map.find(cn_id);
+    return it == sparse_map.end() ? -1 : it->second;
+  };
+
+  uint32_t res_id = 1;
+  for (odb::dbRSeg* rc : db_net->getRSegs()) {
+    const int src_idx = lookup_entry(rc->getSourceNode());
+    const int tgt_idx = lookup_entry(rc->getTargetNode());
+
+    if (!preserve_cap_values) {
+      const double seg_cap_ff = rc->getGroundCapacitance(ext_corner);
+      if (src_idx >= 0) {
+        entries[src_idx].ground_cap_ff += seg_cap_ff * 0.5;
+      }
+      if (tgt_idx >= 0) {
+        entries[tgt_idx].ground_cap_ff += seg_cap_ff * 0.5;
+      }
+    }
+
+    if (src_idx >= 0 && tgt_idx >= 0) {
+      const float res = static_cast<float>(rc->getResistance(ext_corner));
+      parasitics->makeResistor(parasitic,
+                               res_id++,
+                               res,
+                               entries[src_idx].sta_node,
+                               entries[tgt_idx].sta_node);
+    }
+  }
+
+  for (const CapNodeEntry& entry : entries) {
+    if (entry.ground_cap_ff != 0.0) {
+      parasitics->incrCap(entry.sta_node,
+                          static_cast<float>(entry.ground_cap_ff * kFfToFarad));
+    }
+  }
+
+  uint32_t cc_id = 1;
+  for (const CapNodeEntry& entry : entries) {
+    for (odb::dbCCSeg* cc : entry.cap_node->getCCSegs()) {
+      odb::dbCapNode* src_cn = cc->getSourceCapNode();
+      odb::dbCapNode* tgt_cn = cc->getTargetCapNode();
+      if (src_cn == nullptr || tgt_cn == nullptr
+          || src_cn->getNet() == tgt_cn->getNet()) {
+        continue;
+      }
+      const double cc_ff = cc->getCapacitance(ext_corner);
+      if (cc_ff <= 0.0) {
+        continue;
+      }
+      const float cc_farad = static_cast<float>(cc_ff * kFfToFarad);
+      if (!keep_coupling_caps) {
+        parasitics->incrCap(entry.sta_node, cc_farad * coupling_cap_factor);
+      } else {
+        odb::dbCapNode* other_cn = (src_cn == entry.cap_node) ? tgt_cn : src_cn;
+        sta::ParasiticNode* other_node = nullptr;
+        if (other_cn->isBTerm()) {
+          odb::dbBTerm* bterm = other_cn->getBTerm(block_);
+          if (bterm != nullptr) {
+            const sta::Pin* pin = db_network_->dbToSta(bterm);
+            if (pin != nullptr) {
+              other_node
+                  = parasitics->ensureParasiticNode(parasitic, pin, network_);
+            }
+          }
+        } else if (other_cn->isITerm()) {
+          odb::dbITerm* iterm = other_cn->getITerm(block_);
+          if (iterm != nullptr && !iterm->getInst()->getMaster()->isMarked()) {
+            const sta::Pin* pin = db_network_->dbToSta(iterm);
+            if (pin != nullptr) {
+              other_node
+                  = parasitics->ensureParasiticNode(parasitic, pin, network_);
+            }
+          }
+        } else if (other_cn->isInternal()) {
+          const sta::Net* other_sta_net
+              = db_network_->dbToSta(other_cn->getNet());
+          if (other_sta_net != nullptr) {
+            other_node = parasitics->ensureParasiticNode(
+                parasitic, other_sta_net, other_cn->getNode(), network_);
+          }
+        }
+        if (other_node != nullptr) {
+          parasitics->makeCapacitor(
+              parasitic, cc_id++, cc_farad, entry.sta_node, other_node);
+        }
+      }
+    }
+  }
+
+  if (spef_writer != nullptr) {
+    spef_writer->writeNet(scene, sta_net, parasitic, parasitics);
+  }
+
+  if (reduce && arc_delay_calc->reduceSupported()) {
+    arc_delay_calc->reduceParasitic(
+        parasitic, sta_net, scene, sta::MinMaxAll::all());
+    parasitics->deleteParasiticNetwork(sta_net);
+  }
+}
+
+void EstimateParasitics::estimateDetailedRouteRC(
+    sta::SpefWriter* spef_writer,
+    const bool keep_coupling_caps,
+    const float coupling_cap_factor,
+    const bool reduce)
+{
+  initBlock();
+  int cnt_net = 0;
+  int cnt_rseg = 0;
+  int cnt_capn = 0;
+  int cnt_cc = 0;
+  block_->getExtCount(cnt_net, cnt_rseg, cnt_capn, cnt_cc);
+  if (cnt_rseg == 0 || cnt_capn == 0) {
+    logger_->error(EST,
+                   168,
+                   "No extracted parasitics found in database. Run "
+                   "extract_parasitics first.");
+  }
+
+  const bool preserve_cap_values = block_->getExtControl()->_foreign;
+  const int odb_corner_cnt = std::max(1, block_->getCornerCount());
+
+  sta_->deleteParasitics();
+  std::vector<int> scene_ext_corners;
+  scene_ext_corners.reserve(scenes_.size());
+  for (Scene* scene : scenes_) {
+    Parasitics* parasitics = sta_->makeConcreteParasitics(scene->name(), "");
+    parasitics->setCouplingCapFactor(coupling_cap_factor);
+    scene->setParasitics(parasitics, sta::MinMaxAll::minMax());
+
+    int ext_corner = 0;
+    if (odb_corner_cnt > 1) {
+      const int named_corner = block_->getExtCornerIndex(scene->name().c_str());
+      if (named_corner >= 0 && named_corner < odb_corner_cnt) {
+        ext_corner = named_corner;
+      } else {
+        ext_corner
+            = std::min(static_cast<int>(scene->index()), odb_corner_cnt - 1);
+      }
+    }
+    scene_ext_corners.push_back(ext_corner);
+  }
+
+  std::vector<std::pair<odb::dbNet*, const sta::Net*>> work;
+  auto db_nets = block_->getNets();
+  work.reserve(db_nets.size());
+  for (odb::dbNet* db_net : db_nets) {
+    if (db_net->getSigType().isSupply()) {
+      continue;
+    }
+    if (db_net->getCapNodes().empty()) {
+      continue;
+    }
+    const sta::Net* sta_net = db_network_->dbToSta(db_net);
+    if (sta_net == nullptr) {
+      continue;
+    }
+    // Populate driver pin cache serially before OpenMP threads run.
+    (void) network_->drivers(sta_net);
+    work.emplace_back(db_net, sta_net);
+  }
+
+  const int num_scenes = static_cast<int>(scenes_.size());
+  const int num_nets = static_cast<int>(work.size());
+  if (num_nets == 0) {
+    sta_->delaysInvalid();
+    parasitics_src_ = ParasiticsSrc::kDetailedRouting;
+    parasitics_invalid_.clear();
+    observer_estimated_nets_.clear();
+    return;
+  }
+
+  // Pre-create all parasitic network and driver slots serially so worker
+  // threads only mutate disjoint per-net / per-driver ConcreteParasitics
+  // entries without lock contention.
+  ensureParasiticsForThreads();
+  std::vector<std::vector<sta::Parasitic*>> scene_parasitics(
+      num_scenes, std::vector<sta::Parasitic*>(num_nets, nullptr));
+  for (int s = 0; s < num_scenes; ++s) {
+    Parasitics* parasitics = scenes_[s]->parasitics(max_);
+    for (int i = 0; i < num_nets; ++i) {
+      scene_parasitics[s][i] = parasitics->makeParasiticNetwork(
+          work[i].second, /*includes_pin_caps=*/false);
+    }
+  }
+
+  const int threads
+      = (spef_writer != nullptr)
+            ? 1
+            : std::min(static_cast<int>(sta_->threadCount()), num_nets);
+  if (threads <= 1) {
+    for (int s = 0; s < num_scenes; ++s) {
+      Scene* scene = scenes_[s];
+      Parasitics* parasitics = scene->parasitics(max_);
+      const int ext_corner = scene_ext_corners[s];
+      for (int i = 0; i < num_nets; ++i) {
+        loadOdbNetParasitics(work[i].first,
+                             work[i].second,
+                             scene,
+                             ext_corner,
+                             parasitics,
+                             scene_parasitics[s][i],
+                             arc_delay_calc_,
+                             spef_writer,
+                             preserve_cap_values,
+                             keep_coupling_caps,
+                             coupling_cap_factor,
+                             reduce);
+      }
+    }
+  } else {
+    std::vector<std::unique_ptr<sta::ArcDelayCalc>> calcs;
+    calcs.reserve(threads);
+    for (int t = 0; t < threads; ++t) {
+      calcs.emplace_back(sta_->arcDelayCalc()->copy());
+    }
+    for (int s = 0; s < num_scenes; ++s) {
+      Scene* scene = scenes_[s];
+      Parasitics* parasitics = scene->parasitics(max_);
+      const int ext_corner = scene_ext_corners[s];
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 64)
+      for (int i = 0; i < num_nets; ++i) {
+        loadOdbNetParasitics(work[i].first,
+                             work[i].second,
+                             scene,
+                             ext_corner,
+                             parasitics,
+                             scene_parasitics[s][i],
+                             calcs[omp_get_thread_num()].get(),
+                             nullptr,
+                             preserve_cap_values,
+                             keep_coupling_caps,
+                             coupling_cap_factor,
+                             reduce);
+      }
+    }
+  }
+
+  sta_->delaysInvalid();
+  parasitics_src_ = ParasiticsSrc::kDetailedRouting;
+  parasitics_invalid_.clear();
+  observer_estimated_nets_.clear();
 }
 
 ////////////////////////////////////////////////////////////////
