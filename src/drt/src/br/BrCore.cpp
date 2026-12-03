@@ -381,6 +381,15 @@ void PathSearch::setupWindow(const SearchRequest& request)
 
 SearchResult PathSearch::run(const SearchRequest& request)
 {
+  SearchResult result = runPlain(request);
+  if (request.same_net_labels != nullptr && result.found) {
+    applySameNetLabels(request, result);
+  }
+  return result;
+}
+
+SearchResult PathSearch::runPlain(const SearchRequest& request)
+{
   SearchResult result;
   req_ = &request;
   res_ = &result;

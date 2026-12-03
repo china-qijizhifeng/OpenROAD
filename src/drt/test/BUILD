@@ -16,6 +16,16 @@ cc_test(
 )
 
 cc_test(
+    name = "bonnroute_same_net_labels_test",
+    size = "medium",
+    srcs = [
+        "BonnRouteRoutingSpaceTestUtil.h",
+        "BonnRouteSameNetLabelsTest.cpp",
+    ],
+    deps = ["//src/drt:bonnroute_core"],
+)
+
+cc_test(
     name = "bonnroute_wire_junctions_test",
     size = "small",
     srcs = ["BonnRouteWireJunctionsTest.cpp"],

@@ -168,6 +168,11 @@ class SameNetVias
   Coord reach = 0;
 };
 
+// Same-net rules as a label system (BrSameNetLabels.h, SameNetLabels.md).
+class SameNetLabels;
+struct LabelRun;
+struct LabelVia;
+
 // Preferred-direction edges (j, j + 1) for jlo <= j < jhi on track i of
 // layer z that the searching net may use at a discount (reservations of
 // its input wiring, arXiv:2111.06169 Sec. 5.2).
@@ -246,6 +251,21 @@ struct SearchRequest
   // jog_factor_low instead of jog_factor (a wrong-way wire blocks the
   // crossing tracks it uses, which matters where they are in demand).
   const std::vector<std::vector<uint8_t>>* jog_low_tiles = nullptr;
+  // Same-net rules as a label system (vertex search only; nullptr: none;
+  // SameNetLabels.md). The plain search runs first and its path is checked
+  // against the rules; the label search follows when the path violates one
+  // (mode 1) or always (mode 2, a measurement), and its path replaces the
+  // plain one when it is a simple path with fewer violations. Mode 3
+  // observes: it checks the plain path and keeps it (no label search).
+  SameNetLabels* same_net_labels = nullptr;
+  int same_net_label_mode = 1;
+  // The label search settles at most this multiple of the vertices the plain
+  // search settled, plus same_net_label_effort_base labels (0: no bound).
+  int same_net_label_effort = 32;
+  int64_t same_net_label_effort_base = 4096;
+  // The label search stops at paths that cost this much more than the plain
+  // path (0: no bound).
+  Cost same_net_label_detour = 0;
 };
 
 struct SearchResult
@@ -271,6 +291,68 @@ struct SearchResult
   // (vertex search, SearchQueue).
   int64_t held_pops = 0;
   bool aborted = false;  // label budget exceeded
+  // Same-net label search (SearchRequest::same_net_labels): what followed
+  // the plain search.
+  enum LabelOutcome : uint8_t
+  {
+    kLabelsOff = 0,         // no rules, or no path
+    kLabelsClean,           // the plain path satisfies the rules
+    kLabelsResolved,        // replaced by a path without violations
+    kLabelsImproved,        // replaced by a path with fewer violations
+    kLabelsNoProgression,   // the label search found none (plain path kept)
+    kLabelsRepeatedVertex,  // its progression is no path (plain path kept)
+    kLabelsNotBetter,       // its path has no fewer violations (kept)
+    kLabelsEffort,  // stopped at the effort, detour or label bound (kept)
+    kLabelsObserved,  // mode 3: the plain path violates a rule (kept)
+  };
+  uint8_t label_outcome = kLabelsOff;
+  // Rule violations of the plain path and of the label search's path, the
+  // costs of both (kInfCost: none) and the labels the label search settled.
+  int plain_violations = 0;
+  int label_violations = 0;
+  Cost plain_cost = kInfCost;
+  Cost label_cost = kInfCost;
+  int64_t label_settled = 0;
+};
+
+// Counters of the same-net label search of one PathSearch (SameNetLabels.md).
+struct LabelStatistics
+{
+  int64_t checked_paths = 0;    // paths of the plain search checked
+  int64_t violating_paths = 0;  // of them with a rule violation
+  // Violations of the plain paths by rule: a via against the net's shapes
+  // outside the search, two vias of the path, a via against the access path
+  // of the path's source, of its target.
+  int64_t static_violations = 0;
+  int64_t pair_violations = 0;
+  int64_t source_violations = 0;
+  int64_t target_violations = 0;
+  int64_t label_searches = 0;
+  int64_t resolved = 0;
+  int64_t improved = 0;
+  int64_t no_progression = 0;
+  int64_t repeated_vertex = 0;
+  int64_t not_better = 0;
+  int64_t effort_stops = 0;
+  int64_t label_settled = 0;   // labels settled by the label searches
+  int64_t plain_settled = 0;   // vertices settled by their plain searches
+  int64_t label_nodes = 0;     // labels created
+  int64_t anchored_nodes = 0;  // of them with an anchor
+  // Violations left in the paths handed back (kept plain paths and
+  // improved paths) and the cost added by the replaced paths.
+  int64_t violations_left = 0;
+  Cost added_cost = 0;
+  double seconds = 0;  // thread time of the label searches
+  // Diagnostics (SameNetLabelRules::setDiagnostics): the conflicting shape
+  // pairs of the violating plain paths, by rule (via against the net's
+  // shapes outside the search, two vias, via against the source's access
+  // path, against the target's), by rule family (cut; metal: spacing only,
+  // with a line-end rule, other side or corner rules) and by what fills the
+  // gap between the two shapes (nothing; the net's shapes outside the
+  // search, the access paths and the straight run; the path's own wires and
+  // vias in addition; no facing gap, the shapes lie diagonally).
+  int64_t conflicts[4][4][4] = {};
+  void add(const LabelStatistics& o);
 };
 
 // pi_H of Sec. 4.1 over the target boxes of a search, in flat arrays: per
@@ -419,14 +501,19 @@ class PathSearch
       : graph_(graph), grid_(grid)
   {
   }
+  // The plain search, followed by the same-net label search when the
+  // request has rules (SearchRequest::same_net_labels).
   SearchResult run(const SearchRequest& request);
   size_t scratchBytes() const { return labels_.bytes(); }
   size_t peakScratchBytes() const
   {
     return labels_.peakPages() * Labels::kPageSize * sizeof(Label);
   }
+  const LabelStatistics& labelStatistics() const { return label_stats_; }
 
  private:
+  // One label per vertex (Sec. 4.1).
+  SearchResult runPlain(const SearchRequest& request);
   enum Parent : uint8_t
   {
     kSource = 0,
@@ -571,6 +658,110 @@ class PathSearch
   uint32_t epoch_ = 0;
   SearchQueue<Item> queue_;
   VertexOrder order_;  // Item::order
+
+  // --- Same-net label search (BrLabelSearch.cpp, SameNetLabels.md) ---
+  // It runs after the plain search of the same request and reads that
+  // search's window, marks (sources, targets, discounts) and reader.
+  // A label is a vertex with a type: free (0), a via of the path (1 + the
+  // via's lower vertex) or the access path of a source entry
+  // (kSourceAnchor | entry). kJoinedRun marks a typed label whose path ran
+  // along one track since the via or the source, without a jog
+  // (br::LabelRun).
+  static constexpr uint64_t kSourceAnchor = uint64_t{1} << 63;
+  static constexpr uint64_t kJoinedRun = uint64_t{1} << 62;
+  static constexpr uint32_t kNoLabel = 0xffffffffu;
+  struct LabelNode
+  {
+    size_t local = 0;     // window index of the vertex
+    uint64_t anchor = 0;  // label type
+    size_t vertex = 0;    // track-graph vertex
+    Cost dist = kInfCost;
+    uint32_t parent = kNoLabel;
+  };
+  struct LabelItem
+  {
+    Cost key;
+    Cost g;
+    uint64_t order;
+    uint32_t node;
+    int32_t target;  // target entry of a sink item, -1 otherwise
+    bool operator>(const LabelItem& o) const
+    {
+      if (key != o.key) {
+        return key > o.key;
+      }
+      if (g != o.g) {
+        return g < o.g;  // deeper first on ties
+      }
+      if (order != o.order) {
+        return order > o.order;
+      }
+      if (node != o.node) {
+        return node > o.node;
+      }
+      return target > o.target;
+    }
+  };
+  struct LabelViolations
+  {
+    int fixed = 0;   // via against the net's shapes outside the search
+    int pair = 0;    // two vias of the path
+    int source = 0;  // via against the source's access path
+    int target = 0;  // via against the target's access path
+    int total() const { return fixed + pair + source + target; }
+  };
+  // The path check and the label search that follow the plain search.
+  void applySameNetLabels(const SearchRequest& request, SearchResult& result);
+  // Rule violations of a path (target first, as SearchResult::path) that
+  // starts at source entry `source` and ends at target entry `target`.
+  LabelViolations labelViolations(const std::vector<size_t>& path,
+                                  int source,
+                                  int target) const;
+  // The vias of a path (target first) from its source, each with the
+  // straight run that leads to it from the previous via (from the source for
+  // the first one; none across a jog), and the straight run after the last
+  // via; `wires`: every step of the path along one layer.
+  void pathVias(const std::vector<size_t>& path,
+                std::vector<LabelVia>& vias,
+                std::vector<LabelRun>& runs_before,
+                LabelRun& end_run,
+                std::vector<LabelRun>* wires) const;
+  // The entry the plain search uses at a vertex: the first cheapest one.
+  int sourceEntryAt(size_t vertex) const;
+  int targetEntryAt(size_t vertex) const;
+  // Dijkstra on (vertex, label type); true when it reached a target.
+  bool runLabelled(Cost plain_cost,
+                   int64_t plain_settled,
+                   std::vector<size_t>& path,
+                   Cost& cost,
+                   int& target,
+                   int64_t& settled,
+                   bool& stopped);
+  uint32_t findLabel(size_t local, uint64_t anchor) const;
+  uint32_t makeLabel(size_t local, uint64_t anchor, size_t vertex);
+  void growLabelTable();
+  // A label of type `anchor` at window index `local` with cost g is
+  // dominated by the free label or by the joined label of its type.
+  bool dominated(size_t local, uint64_t anchor, Cost g) const;
+  void relaxLabel(int z,
+                  int i,
+                  int j,
+                  Cost g,
+                  uint64_t anchor,
+                  uint32_t parent);
+  // The label type after a wire step (jog false) or a jog to (z, i, j): the
+  // anchor while (z, i, j) is in its window, kJoinedRun only after a wire.
+  uint64_t keptAnchor(uint64_t anchor, int z, int i, int j, bool jog) const;
+  // The straight run of a label at (z, i, j) with type `anchor` (none
+  // without kJoinedRun).
+  LabelRun labelRun(uint64_t anchor, int z, int i, int j) const;
+  void expandLabel(uint32_t node, int z, int i, int j, Cost g);
+  std::vector<LabelNode> label_nodes_;
+  std::vector<uint32_t> label_table_;  // open addressing: node index + 1
+  SearchQueue<LabelItem> label_queue_;
+  // (window index, target entry) of every target entry, sorted.
+  std::vector<std::pair<size_t, int>> label_targets_;
+  LabelStatistics label_stats_;
 };
 
 // Interval-based shortest path search (Sec. 4.1, Algorithm 4; Hetzel 1998,

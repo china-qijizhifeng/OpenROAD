@@ -402,6 +402,26 @@ struct BonnRouteDRParams
   // the via that entered the layer, or whose cut violates them against the
   // net's earlier cuts (Lef58Rules.md).
   bool same_net_vias = true;
+  // Same-net rules in the vertex search as a label system (SameNetLabels.md;
+  // Ahrens 2020, Sec. 4.5 to 4.7). Every path of a search is checked against
+  // the rules between its vias, the access paths at its two ends and the
+  // net's pins and routed connections. 1: a path that violates a rule is
+  // searched again on (vertex, label type), and the new path replaces it
+  // when it has fewer violations. 2: that search runs for every path (a
+  // measurement; the routing equals that of 1). 3: the paths are checked
+  // and kept, no label search (an observation; the routing equals that of
+  // 0). 0: off.
+  int same_net_labels = 0;
+  // The label search of a connection settles at most this multiple of the
+  // vertices its plain search settled (0: no bound).
+  int same_net_label_effort = 32;
+  // The path of the label search costs at most this many pitches of the
+  // bottom layer more than the plain path (0: no bound).
+  int same_net_label_detour = 0;
+  // With notch_fill: pairs of the net's metal that notch_fill can join
+  // (SameNetLabelRules::notchFillable) are no violation of the label rules.
+  // 0: every separated pair closer than the rules counts.
+  bool same_net_label_notch_exempt = false;
   // Same-net post-processing of each connection (Sec. 4.4).
   bool postprocess = true;
   // Fill the gap between two separated pieces of one net's metal (wires,
@@ -1015,6 +1035,8 @@ class BonnRouteDR
 
   // Off-track pin access (Sec. 3.7-3.8, 4.3-4.4); see OffTrack.md.
   class Legality;
+  // Same-net label rules of a net's searches (BonnRouteLabelRules.h).
+  class LabelRules;
   struct AccessStats
   {
     int64_t pins = 0;
@@ -1542,6 +1564,12 @@ class BonnRouteDR
   bool routedConflicts(const RShape& shape, int net) const;
   frCoord spacing(int z, frCoord width1, frCoord width2, frCoord prl) const;
   void writeNets();
+  // Debug group bonnroute_same_net_trace (results unchanged): writes, per
+  // routed net, the chosen access path of every pin and the routed wires
+  // and vias to $RESULTS_DIR/bonnroute_same_net_trace.txt, so that a marker
+  // of the hand-off state can be assigned to the access paths, the on-track
+  // paths and the min-area pieces of its net.
+  void writeSameNetTrace() const;
   // start_check: FlexPA's via check on the written vias (statistics only).
   void checkPathStarts();
   // FlexPA's via check (FlexPA::isViaViolationFree) of via `def` at p on the
