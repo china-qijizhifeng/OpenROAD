@@ -599,6 +599,26 @@ cc_test(
 )
 
 cc_test(
+    name = "flex_dr_init_unittest",
+    srcs = [
+        "FlexDRInitTest.cpp",
+        "fixture.cpp",
+        "fixture.h",
+    ],
+    includes = [
+        "../src",
+    ],
+    deps = [
+        "//src/drt:base_types",
+        "//src/drt:drt_impl",
+        "//src/odb/src/db",
+        "//src/utl",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "route_trial_unittest",
     srcs = [
         "RouteTrialTest.cpp",

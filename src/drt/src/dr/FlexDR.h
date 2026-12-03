@@ -231,10 +231,12 @@ class FlexDR
   {
     initial_routing_cleanup_ = cleanup;
   }
+  void setDRObjInitialized(bool in) { dr_obj_initialized_ = in; }
   // maxSpacing fix
   void fixMaxSpacing();
 
  private:
+  struct ChangedRegionIndex;
   std::unique_ptr<FlexDRFlow> flow_state_machine_;
   TritonRoute* router_;
   frDesign* design_;
@@ -252,7 +254,7 @@ class FlexDR
   int numWorkUnits_;
   // Regions changed since the previous detailed routing and by this run, for
   // incremental runs whose changes are known.
-  std::optional<std::vector<odb::Rect>> incremental_changed_regions_;
+  std::unique_ptr<ChangedRegionIndex> incremental_changed_regions_;
   // DRT_ITER_MODE: when set for the running iteration, the flow state machine
   // still sees this (original) rip-up mode so only the rip-up scope changes.
   std::optional<RipUpMode> flow_args_mode_;
@@ -266,6 +268,7 @@ class FlexDR
   bool increaseClipsize_;
   float clipSizeInc_;
   int iter_;
+  bool dr_obj_initialized_{false};
   InitialRoutingCleanup initial_routing_cleanup_;
   // Workers of the current iteration that ran only the design-rule check.
   int num_check_only_workers_{0};
@@ -311,9 +314,9 @@ class FlexDR
   void normalizeInitialRouting();
   void endWorkersBatch(
       std::vector<std::unique_ptr<FlexDRWorker>>& workers_batch,
-      std::vector<odb::Rect>* changed_regions = nullptr);
+      ChangedRegionIndex* changed_regions = nullptr);
   // Writes one worker's result back and updates the iteration counters.
-  void endWorker(FlexDRWorker& worker, std::vector<odb::Rect>* changed_regions);
+  void endWorker(FlexDRWorker& worker, ChangedRegionIndex* changed_regions);
   // The grid workers of one marker-driven clean-up iteration, in the order
   // of optimizationFlow (batch by batch, creation order inside a batch).
   struct GridWorkerSlot
@@ -335,7 +338,7 @@ class FlexDR
                           const SearchRepairArgs& args,
                           IterationProgress& iter_prog,
                           bool skip_unaffected,
-                          std::vector<odb::Rect>* changed_regions);
+                          ChangedRegionIndex* changed_regions);
   // markers_only: only markers in the worker's DRC box count (repair
   // iterations after BonnRoute's incremental routing).
   // shape_regions: the changed regions are shapes, instance boxes and gcell
