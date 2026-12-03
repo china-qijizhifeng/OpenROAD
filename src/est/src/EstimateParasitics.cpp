@@ -705,39 +705,103 @@ void EstimateParasitics::updateParasitics()
         "updateParasitics() called with incremental parasitics disabled");
   }
 
-  // Call clearNetDrvrPinMap only without full blown ConcreteNetwork::clear()
-  // This is because netlist changes may invalidate cached net driver pin data
-  sta::LibertyLibrary* default_lib = network_->defaultLibertyLibrary();
-  network_->sta::Network::clear();
-  network_->setDefaultLibertyLibrary(default_lib);
+  auto invalidateDriverCache = [this](const sta::Net* net) {
+    db_network_->removeDriverFromCache(net);
+    if (db_network_->hasHierarchy()) {
+      if (odb::dbNet* db_net = db_network_->staToDb(net)) {
+        odb::PtrSet<odb::dbModNet> related_mod_nets;
+        db_net->findRelatedModNets(related_mod_nets);
+        for (odb::dbModNet* mod_net : related_mod_nets) {
+          db_network_->removeDriverFromCache(db_network_->dbToSta(mod_net));
+        }
+      }
+    }
+  };
 
   switch (parasitics_src_) {
-    case ParasiticsSrc::kPlacement:
+    case ParasiticsSrc::kPlacement: {
+      if (parasitics_invalid_.empty()) {
+        break;
+      }
       for (const sta::Net* net : parasitics_invalid_) {
-        if (isSkipNet(net)) {
-          continue;
+        invalidateDriverCache(net);
+      }
+      const int threads = logger_->debugCheck(EST, "estimate_parasitics", 1)
+                                  || logger_->debugCheck(EST, "steiner", 1)
+                              ? 1
+                              : sta_->threadCount();
+      if (threads > 1 && parasitics_invalid_.size() >= 64) {
+        std::vector<std::pair<const sta::Pin*, const sta::Net*>> work;
+        work.reserve(parasitics_invalid_.size());
+        for (const sta::Net* net : parasitics_invalid_) {
+          if (isSkipNet(net) || !db_network_->isFlat(net)) {
+            continue;
+          }
+          PinSet* drivers = network_->drivers(net);
+          if (drivers && !drivers->empty()) {
+            work.emplace_back(*drivers->begin(), net);
+          }
         }
-        //
-        // TODO: remove this check (we expect all to be flat net)
-        //
-        if (!(db_network_->isFlat(net))) {
+        if (work.size() >= 64) {
+          const int batch_threads
+              = std::min(threads, static_cast<int>(work.size()));
+          (void) isSkipPin(work.front().first);
+          stt_builder_->prepareForThreads();
+          std::vector<std::unique_ptr<sta::ArcDelayCalc>> calcs;
+          calcs.reserve(batch_threads);
+          for (int i = 0; i < batch_threads; ++i) {
+            calcs.emplace_back(arc_delay_calc_->copy());
+          }
+          std::set<sta::Parasitics*> done;
+          for (Scene* scene : sta_->scenes()) {
+            for (const sta::MinMax* min_max : sta::MinMax::range()) {
+              sta::Parasitics* parasitics = scene->parasitics(min_max);
+              if (parasitics && done.insert(parasitics).second) {
+                for (const auto& [drvr_pin, net] : work) {
+                  parasitics->ensureParasitics(drvr_pin);
+                }
+              }
+            }
+          }
+#pragma omp parallel for num_threads(batch_threads) schedule(dynamic, 32)
+          for (int i = 0; i < static_cast<int>(work.size()); ++i) {
+            auto [drvr_pin, net] = work[i];
+            estimateWireParasitic(
+                drvr_pin, net, nullptr, calcs[omp_get_thread_num()].get());
+          }
+        } else {
+          for (const auto& [drvr_pin, net] : work) {
+            estimateWireParasitic(drvr_pin, net);
+          }
+        }
+      } else {
+        for (const sta::Net* net : parasitics_invalid_) {
+          if (isSkipNet(net)) {
+            continue;
+          }
+          //
+          // TODO: remove this check (we expect all to be flat net)
+          //
+          if (!(db_network_->isFlat(net))) {
+            debugPrint(logger_,
+                       EST,
+                       "estimate_parasitics",
+                       1,
+                       "non-flat net {} is skipped",
+                       sdc_network_->pathName(net));
+            continue;
+          }
           debugPrint(logger_,
                      EST,
                      "estimate_parasitics",
                      1,
-                     "non-flat net {} is skipped",
+                     "net {} para is estimated for placement",
                      sdc_network_->pathName(net));
-          continue;
+          estimateWireParasitic(net);
         }
-        debugPrint(logger_,
-                   EST,
-                   "estimate_parasitics",
-                   1,
-                   "net {} para is estimated for placement",
-                   sdc_network_->pathName(net));
-        estimateWireParasitic(net);
       }
       break;
+    }
     case ParasiticsSrc::kGlobalRouting:
     case ParasiticsSrc::kDetailedRouting: {
       // TODO: update detailed route for modified nets
@@ -746,6 +810,7 @@ void EstimateParasitics::updateParasitics()
         parasiticsInvalid(db_net);
       }
       for (const sta::Net* net : parasitics_invalid_) {
+        invalidateDriverCache(net);
         if (isSkipNet(net)) {
           continue;
         }
@@ -760,6 +825,9 @@ void EstimateParasitics::updateParasitics()
       break;
     }
     case ParasiticsSrc::kNone:
+      for (const sta::Net* net : parasitics_invalid_) {
+        invalidateDriverCache(net);
+      }
       break;
   }
 
@@ -1252,11 +1320,14 @@ odb::dbTechLayer* EstimateParasitics::getPinLayer(const sta::Pin* pin)
   odb::dbShape pin_shape;
   if (iterm) {
     int min_layer_idx = std::numeric_limits<int>::max();
-    for (const auto& [layer, rect] : iterm->getGeometries()) {
-      if (layer->getType() == odb::dbTechLayerType::ROUTING
-          && layer->getRoutingLevel() < min_layer_idx) {
-        min_layer_idx = layer->getRoutingLevel();
-        pin_layer = layer;
+    for (odb::dbMPin* mpin : iterm->getMTerm()->getMPins()) {
+      for (odb::dbBox* box : mpin->getGeometry()) {
+        odb::dbTechLayer* layer = box->getTechLayer();
+        if (layer->getType() == odb::dbTechLayerType::ROUTING
+            && layer->getRoutingLevel() < min_layer_idx) {
+          min_layer_idx = layer->getRoutingLevel();
+          pin_layer = layer;
+        }
       }
     }
   } else if (bterm && bterm->getFirstPin(pin_shape)) {

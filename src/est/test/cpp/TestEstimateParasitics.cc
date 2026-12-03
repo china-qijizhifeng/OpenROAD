@@ -455,4 +455,30 @@ TEST_F(TestEstimateParasitics, WireRcPerTech)
   EXPECT_DOUBLE_EQ(ep_.wireSignalVResistance(scene), 2.0e3);
 }
 
+// Verifies that incremental updateParasitics() preserves cached driver entries
+// for untouched nets while refreshing edited nets.
+TEST_F(TestEstimateParasitics, UpdateParasiticsPreservesUntouchedDriverCache)
+{
+  readVerilogAndSetup("TestEstimateParasitics.v");
+  placeDesign();
+
+  sta::Scene* scene = sta_->scenes().front();
+  ep_.setHWireSignalRC(nullptr, scene, 1.0e3, 1.0e-10);
+  ep_.setVWireSignalRC(nullptr, scene, 1.0e3, 1.0e-10);
+  ep_.estimateWireParasitics();
+
+  sta::Net* untouched_net = flatNet(findTopPin("scan_clk"));
+  ASSERT_NE(untouched_net, nullptr);
+  sta::PinSet* cached_before = db_network_->drivers(untouched_net);
+  ASSERT_NE(cached_before, nullptr);
+
+  ep_.setIncrementalParasiticsEnabled(true);
+  resizeDff("reg0");
+  ep_.updateParasitics();
+  ep_.setIncrementalParasiticsEnabled(false);
+
+  sta::PinSet* cached_after = db_network_->drivers(untouched_net);
+  EXPECT_EQ(cached_after, cached_before);
+}
+
 }  // namespace est

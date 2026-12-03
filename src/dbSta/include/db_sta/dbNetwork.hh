@@ -525,6 +525,7 @@ class dbNetwork : public ConcreteNetwork
   PortMemberIterator* memberIterator(const Port* port) const override;
   PinSet* drivers(const Pin* pin) override;
   PinSet* drivers(const Net* net) override;
+  void removeDriverFromCache(const Net* net);
 
   using Network::cell;
   using Network::direction;
@@ -592,7 +593,6 @@ class dbNetwork : public ConcreteNetwork
 
  private:
   void addDriverToCacheIfPresent(const Net* net, const Pin* drvr);
-  void removeDriverFromCache(const Net* net);
   void removeDriverFromCache(const Net* net, const Pin* drvr);
 
   // Strip the parent-instance prefix from a hierarchical name, treating
