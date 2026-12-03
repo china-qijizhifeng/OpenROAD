@@ -303,9 +303,10 @@ void MakeWireParasitics::makeParasiticsToPin(sta::Parasitics* parasitics,
     via_res = getCutLayerRes(cut_layer, corner);
   }
 
-  const std::string pin_name = pin_loc.bterm != nullptr
-                                   ? pin_loc.bterm->getName()
-                                   : pin_loc.iterm->getName();
+  auto pinName = [&]() {
+    return pin_loc.bterm != nullptr ? pin_loc.bterm->getName()
+                                    : pin_loc.iterm->getName();
+  };
   if (grid_node) {
     // Make wire from pin to its route point on pin layer.
     const int wire_length_dbu
@@ -334,7 +335,7 @@ void MakeWireParasitics::makeParasiticsToPin(sta::Parasitics* parasitics,
                "est_rc",
                1,
                "pin {} -> to grid {}u layer={} r={} via_res={} c={}",
-               pin_name,
+               pinName(),
                static_cast<int>(dbuToMeters(wire_length_dbu) * 1e+6),
                layer,
                units->resistanceUnit()->asString(res),
@@ -355,7 +356,7 @@ void MakeWireParasitics::makeParasiticsToPin(sta::Parasitics* parasitics,
     logger_->warn(EST,
                   26,
                   "Missing route to pin {} in net {}.",
-                  pin_name,
+                  pinName(),
                   net->getName());
   }
 }
