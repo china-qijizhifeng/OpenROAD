@@ -18,6 +18,7 @@
 #include <numbers>
 #include <ostream>
 #include <random>
+#include <tuple>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -215,6 +216,40 @@ TEST(FftTest, SolveIsLinear)
     EXPECT_NEAR(sc.phi[k], a * s1.phi[k] + b * s2.phi[k], 1e-4f);
     EXPECT_NEAR(sc.ex[k], a * s1.ex[k] + b * s2.ex[k], 1e-4f);
     EXPECT_NEAR(sc.ey[k], a * s1.ey[k] + b * s2.ey[k], 1e-4f);
+  }
+}
+
+TEST(FftTest, SkipPhiMatchesFullFieldBitExactly)
+{
+  for (const auto& [nx, ny, threads] :
+       std::vector<std::tuple<int, int, int>>{{16, 8, 1}, {64, 64, 4}}) {
+    const std::size_t size = static_cast<std::size_t>(nx) * ny;
+    std::mt19937 rng(42 + nx);
+    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+    std::vector<float> density(size);
+    for (float& v : density) {
+      v = dist(rng);
+    }
+
+    std::vector<float> phi_full(size, 0.0f);
+    std::vector<float> ex_full(size, 0.0f);
+    std::vector<float> ey_full(size, 0.0f);
+    FFT fft_full(nx, ny, 1.0f, 1.5f);
+    fft_full.setNumThreads(threads);
+    fft_full.solveColumns(density, phi_full, ex_full, ey_full, true);
+
+    std::vector<float> phi_skip(size, -123.0f);
+    std::vector<float> ex_skip(size, 0.0f);
+    std::vector<float> ey_skip(size, 0.0f);
+    FFT fft_skip(nx, ny, 1.0f, 1.5f);
+    fft_skip.setNumThreads(threads);
+    fft_skip.solveColumns(density, phi_skip, ex_skip, ey_skip, false);
+
+    EXPECT_EQ(ex_skip, ex_full);
+    EXPECT_EQ(ey_skip, ey_full);
+    for (float v : phi_skip) {
+      EXPECT_EQ(v, -123.0f);
+    }
   }
 }
 

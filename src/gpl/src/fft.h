@@ -35,11 +35,13 @@ class FFT
 
   // Write directly into resident bin columns. Density is copied only to the
   // destructive DCT scratch buffer; fields are never copied through Bin
-  // objects.
+  // objects. When compute_phi is false, the inverse DCT for electro_phi is
+  // skipped while keeping field_x and field_y bit-identical.
   void solveColumns(const std::vector<float>& density,
                     std::vector<float>& phi,
                     std::vector<float>& field_x,
-                    std::vector<float>& field_y);
+                    std::vector<float>& field_y,
+                    bool compute_phi = true);
 
   // returning func
   std::pair<float, float> getElectroField(int x, int y) const;

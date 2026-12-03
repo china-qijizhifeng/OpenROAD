@@ -43,7 +43,8 @@ class CpuFftBackend : public FftBackend
   void solve(BinGridSpan density,
              BinGridSpan phi,
              BinGridSpan field_x,
-             BinGridSpan field_y) override;
+             BinGridSpan field_y,
+             bool compute_phi = true) override;
 
   const char* name() const override { return "CPU (Ooura DCT)"; }
   void setNumThreads(int threads) override { num_threads_ = threads; }
@@ -175,14 +176,19 @@ void CpuFftBackend::transform(float** rows, int sign, bool sine_x, bool sine_y)
 void CpuFftBackend::solve(BinGridSpan density,
                           BinGridSpan phi,
                           BinGridSpan field_x,
-                          BinGridSpan field_y)
+                          BinGridSpan field_y,
+                          bool compute_phi)
 {
   auto density_rows = makeRowPtrs(density);
-  auto phi_rows = makeRowPtrs(phi);
+  std::vector<float*> phi_rows;
+  float** phi_p = nullptr;
+  if (compute_phi) {
+    phi_rows = makeRowPtrs(phi);
+    phi_p = phi_rows.data();
+  }
   auto field_x_rows = makeRowPtrs(field_x);
   auto field_y_rows = makeRowPtrs(field_y);
   float** density_p = density_rows.data();
-  float** phi_p = phi_rows.data();
   float** field_x_p = field_x_rows.data();
   float** field_y_p = field_y_rows.data();
 
@@ -225,14 +231,18 @@ void CpuFftBackend::solve(BinGridSpan density,
         electro_y = phi_value * wy;
       }
 
-      phi_p[i][j] = phi_value;
+      if (compute_phi) {
+        phi_p[i][j] = phi_value;
+      }
       field_x_p[i][j] = electro_x;
       field_y_p[i][j] = electro_y;
     }
   }
 
   // Inverse DCT
-  transform(phi_p, 1, false, false);
+  if (compute_phi) {
+    transform(phi_p, 1, false, false);
+  }
   transform(field_x_p, 1, true, false);
   transform(field_y_p, 1, false, true);
 }
@@ -329,13 +339,15 @@ void FFT::doFFT()
 void FFT::solveColumns(const std::vector<float>& density,
                        std::vector<float>& phi,
                        std::vector<float>& field_x,
-                       std::vector<float>& field_y)
+                       std::vector<float>& field_y,
+                       bool compute_phi)
 {
   bin_density_ = density;
   backend_->solve({bin_density_.data(), bin_cnt_x_, bin_cnt_y_},
                   {phi.data(), bin_cnt_x_, bin_cnt_y_},
                   {field_x.data(), bin_cnt_x_, bin_cnt_y_},
-                  {field_y.data(), bin_cnt_x_, bin_cnt_y_});
+                  {field_y.data(), bin_cnt_x_, bin_cnt_y_},
+                  compute_phi);
 }
 
 const char* FFT::getBackendName() const

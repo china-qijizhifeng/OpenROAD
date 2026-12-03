@@ -37,7 +37,8 @@ class GpuFftBackend : public FftBackend
   void solve(BinGridSpan density,
              BinGridSpan phi,
              BinGridSpan field_x,
-             BinGridSpan field_y) override;
+             BinGridSpan field_y,
+             bool compute_phi = true) override;
 
   const char* name() const override { return "GPU (Kokkos Poisson)"; }
 
