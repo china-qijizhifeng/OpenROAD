@@ -136,6 +136,7 @@ void ShapeGrid::init(const ShapeClassTable* classes,
   classes_ = classes;
   x_chunks_ = x_chunks;
   y_chunks_ = y_chunks;
+  wide_fixed_frozen_ = false;
   configs_.clear();
   layers_.clear();
   layers_.resize(layers.size());
@@ -806,7 +807,7 @@ bool ShapeGrid::updateWide(const int layer_index,
       for (int k = w.cell_chunk_lo; k <= w.cell_chunk_hi; k++) {
         WideList& l = list(q, k);
         std::lock_guard lock(l.mutex);
-        if (std::ranges::none_of(l.shapes, same)) {
+        if (std::ranges::none_of(l.dynamic_shapes, same)) {
           return false;
         }
       }
@@ -817,17 +818,69 @@ bool ShapeGrid::updateWide(const int layer_index,
       WideList& l = list(q, k);
       std::lock_guard lock(l.mutex);
       if (insert) {
-        l.shapes.push_back(w);
+        l.dynamic_shapes.push_back(w);
       } else {
-        const auto it = std::ranges::find_if(l.shapes, same);
-        *it = l.shapes.back();
-        l.shapes.pop_back();
+        const auto it = std::ranges::find_if(l.dynamic_shapes, same);
+        *it = l.dynamic_shapes.back();
+        l.dynamic_shapes.pop_back();
       }
-      l.size.store(static_cast<uint32_t>(l.shapes.size()),
-                   std::memory_order_release);
+      l.dynamic_size.store(static_cast<uint32_t>(l.dynamic_shapes.size()),
+                           std::memory_order_release);
     }
   }
   return true;
+}
+
+void ShapeGrid::freezeFixedWide()
+{
+  for (Layer& layer : layers_) {
+    const size_t lists
+        = static_cast<size_t>(layer.along_chunks) * layer.cross_chunks;
+    for (size_t k = 0; k < lists; k++) {
+      WideList& l = layer.wide[k];
+      std::lock_guard lock(l.mutex);
+      if (l.dynamic_shapes.empty()) {
+        continue;
+      }
+      std::vector<WideShape> remaining;
+      for (const WideShape& w : l.dynamic_shapes) {
+        if (w.piece.type == ShapeType::kBlockage
+            || w.piece.type == ShapeType::kPin) {
+          l.fixed_shapes.push_back(w);
+        } else {
+          remaining.push_back(w);
+        }
+      }
+      l.dynamic_shapes = std::move(remaining);
+      l.dynamic_size.store(static_cast<uint32_t>(l.dynamic_shapes.size()),
+                           std::memory_order_release);
+    }
+  }
+  wide_fixed_frozen_ = true;
+}
+
+void ShapeGrid::unfreezeFixedWide()
+{
+  if (!wide_fixed_frozen_) {
+    return;
+  }
+  wide_fixed_frozen_ = false;
+  for (Layer& layer : layers_) {
+    const size_t lists
+        = static_cast<size_t>(layer.along_chunks) * layer.cross_chunks;
+    for (size_t k = 0; k < lists; k++) {
+      WideList& l = layer.wide[k];
+      std::lock_guard lock(l.mutex);
+      if (!l.fixed_shapes.empty()) {
+        l.dynamic_shapes.insert(l.dynamic_shapes.end(),
+                                l.fixed_shapes.begin(),
+                                l.fixed_shapes.end());
+        l.fixed_shapes.clear();
+        l.dynamic_size.store(static_cast<uint32_t>(l.dynamic_shapes.size()),
+                             std::memory_order_release);
+      }
+    }
+  }
 }
 
 bool ShapeGrid::insert(const int layer,
@@ -938,7 +991,8 @@ void ShapeGrid::emitPieces(const Layer& layer,
 
 void ShapeGrid::collect(const int layer_index,
                         const Rect& window,
-                        GridWindow& out) const
+                        GridWindow& out,
+                        const bool need_known_rows) const
 {
   out.clear();
   out.layer = layer_index;
@@ -961,10 +1015,13 @@ void ShapeGrid::collect(const int layer_index,
   const int r1 = clampRow(floorDivide(c_hi - g.cross_origin, g.cross_cell));
   const int k0 = layer.cell_chunk[c0];
   const int k1 = layer.cell_chunk[c1];
-  const int horizon_lo
-      = std::max(c0 - kKnownHorizon, layer.chunk_first_cell[k0]);
-  const int horizon_hi
-      = std::min(c1 + kKnownHorizon, layer.chunk_first_cell[k1 + 1] - 1);
+  const int clip_lo = need_known_rows ? std::max(c0 - kKnownHorizon,
+                                                 layer.chunk_first_cell[k0])
+                                      : c0;
+  const int clip_hi
+      = need_known_rows
+            ? std::min(c1 + kKnownHorizon, layer.chunk_first_cell[k1 + 1] - 1)
+            : c1;
   if (AccessFootprint* footprint = AccessFootprint::currentForRead())
       [[unlikely]] {
     footprint->record(
@@ -975,8 +1032,8 @@ void ShapeGrid::collect(const int layer_index,
   }
   for (int r = r0; r <= r1; r++) {
     const int row_chunk = layer.row_chunk[r];
-    int known_lo = horizon_lo;
-    int known_hi = horizon_hi;
+    int known_lo = clip_lo;
+    int known_hi = clip_hi;
     for (int k = k0; k <= k1; k++) {
       const Block* b = block(layer, row_chunk, k);
       if (b == nullptr) {
@@ -1000,8 +1057,8 @@ void ShapeGrid::collect(const int layer_index,
                        node.end,
                        p.config,
                        p.owner,
-                       horizon_lo,
-                       horizon_hi,
+                       clip_lo,
+                       clip_hi,
                        out);
           }
         } else {
@@ -1011,59 +1068,62 @@ void ShapeGrid::collect(const int layer_index,
                      node.end,
                      node.value,
                      node.owner,
-                     horizon_lo,
-                     horizon_hi,
+                     clip_lo,
+                     clip_hi,
                      out);
         }
       }
-      if (k == k0) {
-        const int x = from != to && from->begin <= c0 ? from->begin : c0;
-        const Interval* pred = findLast(*b, local, x - 1);
-        if (pred != nullptr) {
-          known_lo = std::max(known_lo, pred->end + 1);
+      if (need_known_rows) {
+        if (k == k0) {
+          const int x = from != to && from->begin <= c0 ? from->begin : c0;
+          const Interval* pred = findLast(*b, local, x - 1);
+          if (pred != nullptr) {
+            known_lo = std::max(known_lo, pred->end + 1);
+          }
+        }
+        if (k == k1) {
+          const int y = from != to && (to - 1)->end >= c1 ? (to - 1)->end : c1;
+          const Interval* succ = findFirst(*b, local, y + 1);
+          if (succ != nullptr) {
+            known_hi = std::min(known_hi, succ->begin - 1);
+          }
         }
       }
-      if (k == k1) {
-        const int y = from != to && (to - 1)->end >= c1 ? (to - 1)->end : c1;
-        const Interval* succ = findFirst(*b, local, y + 1);
-        if (succ != nullptr) {
-          known_hi = std::min(known_hi, succ->begin - 1);
-        }
+    }
+    if (need_known_rows) {
+      // Nothing is stored beyond the grid area, so it is known to be empty.
+      constexpr Coord kOutside = 1 << 30;
+      KnownRow kr;
+      kr.cross_lo
+          = static_cast<Coord>(g.cross_origin + int64_t(r) * g.cross_cell);
+      kr.cross_hi = kr.cross_lo + g.cross_cell;
+      kr.along_lo = static_cast<Coord>(g.along_origin
+                                       + int64_t(known_lo) * g.along_cell);
+      kr.along_hi = static_cast<Coord>(g.along_origin
+                                       + int64_t(known_hi + 1) * g.along_cell);
+      if (r == 0) {
+        kr.cross_lo = -kOutside;
       }
+      if (r == g.cross_cells - 1) {
+        kr.cross_hi = kOutside;
+      }
+      if (known_lo == 0) {
+        kr.along_lo = -kOutside;
+      }
+      if (known_hi == g.along_cells - 1) {
+        kr.along_hi = kOutside;
+      }
+      out.rows.push_back(kr);
     }
-    // Nothing is stored beyond the grid area, so it is known to be empty.
-    constexpr Coord kOutside = 1 << 30;
-    KnownRow kr;
-    kr.cross_lo
-        = static_cast<Coord>(g.cross_origin + int64_t(r) * g.cross_cell);
-    kr.cross_hi = kr.cross_lo + g.cross_cell;
-    kr.along_lo
-        = static_cast<Coord>(g.along_origin + int64_t(known_lo) * g.along_cell);
-    kr.along_hi = static_cast<Coord>(g.along_origin
-                                     + int64_t(known_hi + 1) * g.along_cell);
-    if (r == 0) {
-      kr.cross_lo = -kOutside;
-    }
-    if (r == g.cross_cells - 1) {
-      kr.cross_hi = kOutside;
-    }
-    if (known_lo == 0) {
-      kr.along_lo = -kOutside;
-    }
-    if (known_hi == g.along_cells - 1) {
-      kr.along_hi = kOutside;
-    }
-    out.rows.push_back(kr);
   }
-  // Wide shapes near the window and the known rows (which lie inside the
-  // rows r0..r1 and the cells horizon_lo..horizon_hi).
+  // Wide shapes near the window (and the known rows when requested).
   const Coord extra = std::max<Coord>(
       0,
       classes_->classReach(layer_index) - classes_->narrowReach(layer_index));
   const int64_t along_lo = std::min<int64_t>(
-      a_lo, g.along_origin + int64_t{horizon_lo} * g.along_cell);
+      a_lo, g.along_origin + int64_t{clip_lo} * g.along_cell);
   const int64_t along_hi = std::max<int64_t>(
-      a_hi, g.along_origin + int64_t{horizon_hi + 1} * g.along_cell);
+      a_hi, g.along_origin + int64_t{clip_hi + 1} * g.along_cell);
   const int64_t cross_lo
       = std::min<int64_t>(c_lo, g.cross_origin + int64_t{r0} * g.cross_cell);
   const int64_t cross_hi = std::max<int64_t>(
@@ -1111,31 +1171,38 @@ void ShapeGrid::collectWide(const Layer& layer,
                       out.layer,
                       chunkTiles(g.horizontal, k0, k1, q0, q1));
   }
+  auto scan
+      = [&](const std::vector<WideShape>& shapes, const int q, const int k) {
+          for (const WideShape& w : shapes) {
+            // Once per shape: from the first of its chunks inside the area.
+            if (k != std::max(w.cell_chunk_lo, k0)
+                || q != std::max(w.row_chunk_lo, q0)) {
+              continue;
+            }
+            const Rect& r = w.piece.rect;
+            const Coord pa_lo = g.horizontal ? r.xlo : r.ylo;
+            const Coord pa_hi = g.horizontal ? r.xhi : r.yhi;
+            const Coord pc_lo = g.horizontal ? r.ylo : r.xlo;
+            const Coord pc_hi = g.horizontal ? r.yhi : r.xhi;
+            if (pa_hi < area.xlo || pa_lo > area.xhi || pc_hi < area.ylo
+                || pc_lo > area.yhi) {
+              continue;
+            }
+            out.pieces.push_back(w.piece);
+          }
+        };
   for (int q = q0; q <= q1; q++) {
     for (int k = k0; k <= k1; k++) {
       const WideList& l
           = layer.wide[static_cast<size_t>(q) * layer.along_chunks + k];
-      if (l.size.load(std::memory_order_acquire) == 0) {
+      if (wide_fixed_frozen_ && !l.fixed_shapes.empty()) {
+        scan(l.fixed_shapes, q, k);
+      }
+      if (l.dynamic_size.load(std::memory_order_acquire) == 0) {
         continue;
       }
       std::lock_guard lock(l.mutex);
-      for (const WideShape& w : l.shapes) {
-        // Once per shape: from the first of its chunks inside the area.
-        if (k != std::max(w.cell_chunk_lo, k0)
-            || q != std::max(w.row_chunk_lo, q0)) {
-          continue;
-        }
-        const Rect& r = w.piece.rect;
-        const Coord pa_lo = g.horizontal ? r.xlo : r.ylo;
-        const Coord pa_hi = g.horizontal ? r.xhi : r.yhi;
-        const Coord pc_lo = g.horizontal ? r.ylo : r.xlo;
-        const Coord pc_hi = g.horizontal ? r.yhi : r.xhi;
-        if (pa_hi < area.xlo || pa_lo > area.xhi || pc_hi < area.ylo
-            || pc_lo > area.yhi) {
-          continue;
-        }
-        out.pieces.push_back(w.piece);
-      }
+      scan(l.dynamic_shapes, q, k);
     }
   }
 }
@@ -1149,8 +1216,13 @@ void ShapeGrid::forEachWideShape(
     for (int k = 0; k < layer.along_chunks; k++) {
       const WideList& l
           = layer.wide[static_cast<size_t>(q) * layer.along_chunks + k];
+      for (const WideShape& w : l.fixed_shapes) {
+        if (w.cell_chunk_lo == k && w.row_chunk_lo == q) {
+          fn(w.piece);
+        }
+      }
       std::lock_guard lock(l.mutex);
-      for (const WideShape& w : l.shapes) {
+      for (const WideShape& w : l.dynamic_shapes) {
         if (w.cell_chunk_lo == k && w.row_chunk_lo == q) {
           fn(w.piece);
         }
@@ -1166,7 +1238,8 @@ void ShapeGrid::compact()
         = static_cast<size_t>(layer.along_chunks) * layer.cross_chunks;
     for (size_t k = 0; k < lists; k++) {
       std::lock_guard lock(layer.wide[k].mutex);
-      layer.wide[k].shapes.shrink_to_fit();
+      layer.wide[k].fixed_shapes.shrink_to_fit();
+      layer.wide[k].dynamic_shapes.shrink_to_fit();
     }
     for (auto& b : layer.blocks) {
       if (b) {
@@ -1199,8 +1272,15 @@ ShapeGrid::Statistics ShapeGrid::statistics() const
     for (size_t k = 0; k < lists; k++) {
       const WideList& l = layer.wide[k];
       std::lock_guard lock(l.mutex);
-      s.bytes += l.shapes.capacity() * sizeof(WideShape);
-      for (const WideShape& w : l.shapes) {
+      s.bytes += (l.fixed_shapes.capacity() + l.dynamic_shapes.capacity())
+                 * sizeof(WideShape);
+      for (const WideShape& w : l.fixed_shapes) {
+        s.wide_shapes
+            += static_cast<size_t>(w.row_chunk_lo) * layer.along_chunks
+                   + w.cell_chunk_lo
+               == k;
+      }
+      for (const WideShape& w : l.dynamic_shapes) {
         s.wide_shapes
             += static_cast<size_t>(w.row_chunk_lo) * layer.along_chunks
                    + w.cell_chunk_lo

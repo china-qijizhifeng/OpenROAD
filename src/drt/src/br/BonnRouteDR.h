@@ -1468,7 +1468,8 @@ class BonnRouteDR
                    int owner,
                    bool insert,
                    Worker* local,
-                   br::FastGridBuilder::PendingRemovals* pending = nullptr);
+                   br::FastGridBuilder::PendingRemovals* pending = nullptr,
+                   bool update_fast_grid = true);
   // Sec. 4.4: the shapes of the components being connected (pins,
   // reservations), removed from routing space during the net's searches
   // through a fast-grid overlay.
@@ -1559,10 +1560,14 @@ class BonnRouteDR
   const frAccessPoint* accessPointAt(const frBlockObject* term,
                                      frLayerNum layer,
                                      const odb::Point& p) const;
-  // notch_fill for one written net; fills of earlier nets are in `fills`.
+  // Per-layer GCell-tile spatial index for notch fills of earlier nets.
+  struct NotchFillIndex;
+  // notch_fill for one written net; fills of earlier nets are in `fills` and
+  // indexed in `fill_index`.
   void fillNotches(frNet* net,
                    int id,
-                   std::vector<std::pair<frLayerNum, odb::Rect>>& fills);
+                   std::vector<std::pair<frLayerNum, odb::Rect>>& fills,
+                   NotchFillIndex& fill_index);
   // collapse_bridges: replace via up, one wire, via down by a wrong-way
   // wire on the lower layer where that wire is legal and neither via lies
   // on a pin of the net (pin contacts stay as routed). Returns the count.

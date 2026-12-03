@@ -780,6 +780,14 @@ class FastGridBuilder final : public LegalityOracle
       j1 = std::max(j1, j);
     }
     bool empty() const { return at.empty(); }
+    void clear()
+    {
+      at.clear();
+      i0 = 1 << 30;
+      i1 = -1;
+      j0 = 1 << 30;
+      j1 = -1;
+    }
   };
 
  public:

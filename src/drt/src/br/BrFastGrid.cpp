@@ -1344,8 +1344,10 @@ void FastGridBuilder::trackLevels(const int z,
   const int g = wiringGridLayer(z);
   const Point a = location(z, i, j0);
   const Point b = location(z, i, j1);
-  sg.collect(
-      g, windowOf(a, b, wiring_model_box_[z], modelReach(g)), out.pieces);
+  sg.collect(g,
+             windowOf(a, b, wiring_model_box_[z], modelReach(g)),
+             out.pieces,
+             /*need_known_rows=*/false);
   thread_local std::vector<LineSpan> spans;
   for (const GridPiece& p : out.pieces.pieces) {
     if (p.owner == ignored && p.owner != kNoNet && isOwned(p.type)) {
@@ -1410,7 +1412,8 @@ void FastGridBuilder::jogLevels(const int z,
   const Point a = location(z, p, j0);
   const Point b = location(z, p, j1);
   thread_local GridWindow window;
-  sg.collect(g, windowOf(a, b, box, modelReach(g)), window);
+  sg.collect(
+      g, windowOf(a, b, box, modelReach(g)), window, /*need_known_rows=*/false);
   thread_local std::vector<LineSpan> spans;
   for (const GridPiece& piece : window.pieces) {
     if (piece.owner == ignored && piece.owner != kNoNet
@@ -1564,8 +1567,10 @@ void FastGridBuilder::computeVia(const int z,
       const Rect& box = layer_index == viaGridLayer(z)
                             ? cut_model_box_[z]
                             : projection_model_box_[z];
-      sg.collect(
-          layer_index, windowOf(a, b, box, modelReach(layer_index)), window);
+      sg.collect(layer_index,
+                 windowOf(a, b, box, modelReach(layer_index)),
+                 window,
+                 /*need_known_rows=*/false);
       for (const GridPiece& p : window.pieces) {
         if (p.owner == ignored && p.owner != kNoNet && isOwned(p.type)) {
           continue;
@@ -2345,7 +2350,7 @@ void FastGridBuilder::recomputeCandidates(
       }
     }
     thread_local GridWindow pieces;
-    sg.collect(g, window, pieces);
+    sg.collect(g, window, pieces, /*need_known_rows=*/false);
     // Interaction distance of the models with a piece.
     auto piece_reach = [&](const GridPiece& p) {
       return std::max(reach, classes.reachOf(p.cls));
@@ -2781,18 +2786,29 @@ void FastGridBuilder::buildOverlay(const int32_t owner,
   overlay.owner = owner;
   // Positions that can change when the owner's shapes are removed, as for
   // a removal, recomputed exactly with the owner's shapes ignored.
+  const int num_layers = graph_->numLayers();
   thread_local std::vector<uint64_t> words;
-  thread_local std::map<uint64_t, std::map<int, uint64_t>> wiring;
-  thread_local std::map<uint64_t, std::map<int, uint64_t>> via;
-  wiring.clear();
-  via.clear();
   thread_local std::vector<Candidates> per_layer;
-  per_layer.assign(graph_->numLayers(), Candidates{});
+  if (static_cast<int>(per_layer.size()) != num_layers) {
+    per_layer.resize(num_layers);
+  }
+  for (Candidates& c : per_layer) {
+    c.clear();
+  }
+  thread_local std::vector<std::vector<std::tuple<int, int, uint64_t>>>
+      via_entries;
+  if (static_cast<int>(via_entries.size()) != num_layers) {
+    via_entries.resize(num_layers);
+  }
+  for (auto& entries : via_entries) {
+    entries.clear();
+  }
+  thread_local Candidates via_cand;
   for (const OwnShape& own : shapes) {
     const int g = own.grid_layer;
     if (g % 2 == 0) {
       const int z = g / 2;
-      if (z >= graph_->numLayers()) {
+      if (z >= num_layers) {
         continue;
       }
       wiringCandidates(z, g, own.shape, own.level, per_layer[z]);
@@ -2801,53 +2817,73 @@ void FastGridBuilder::buildOverlay(const int32_t owner,
     const int z = (g - 1) / 2;
     for (const bool projection : {false, true}) {
       const int vz = projection ? z - 1 : z;
-      if (vz < 0 || vz + 1 >= graph_->numLayers()
+      if (vz < 0 || vz + 1 >= num_layers
           || (projection && !has_projection_[vz])) {
         continue;
       }
-      Candidates c;
-      viaCandidates(vz, g, own.shape, own.level, projection, c);
-      if (c.empty()) {
+      via_cand.clear();
+      viaCandidates(vz, g, own.shape, own.level, projection, via_cand);
+      if (via_cand.empty()) {
         continue;
       }
-      computeVia(vz, c.i0, c.i1, c.j0, c.j1, owner, words);
-      const int n = c.j1 - c.j0 + 1;
-      for (int i = c.i0; i <= c.i1; i++) {
-        auto& track = via[FastGridOverlay::key(vz, i)];
-        for (int k = c.j0; k <= c.j1; k++) {
-          track[k] = words[static_cast<size_t>(i - c.i0) * n + (k - c.j0)];
+      computeVia(
+          vz, via_cand.i0, via_cand.i1, via_cand.j0, via_cand.j1, owner, words);
+      const int n = via_cand.j1 - via_cand.j0 + 1;
+      auto& entries = via_entries[vz];
+      for (int i = via_cand.i0; i <= via_cand.i1; i++) {
+        const size_t base = static_cast<size_t>(i - via_cand.i0) * n;
+        for (int k = via_cand.j0; k <= via_cand.j1; k++) {
+          entries.emplace_back(i, k, words[base + (k - via_cand.j0)]);
         }
       }
     }
   }
-  // All candidates of a layer in one recomputation.
-  thread_local std::vector<std::tuple<int, int, uint64_t>> changed;
-  for (int z = 0; z < graph_->numLayers(); z++) {
-    if (per_layer[z].empty()) {
-      continue;
-    }
-    changed.clear();
-    recomputeCandidates(z, per_layer[z], owner, changed);
-    for (const auto& [i, j, w] : changed) {
-      wiring[FastGridOverlay::key(z, i)][j] = w;
-    }
-  }
-  auto runs =
-      [](const std::map<uint64_t, std::map<int, uint64_t>>& in,
+  auto emit_runs =
+      [](const int layer,
+         std::vector<std::tuple<int, int, uint64_t>>& entries,
          std::unordered_map<uint64_t, std::vector<FastGridOverlay::Run>>& out) {
-        for (const auto& [key, track] : in) {
-          std::vector<FastGridOverlay::Run>& r = out[key];
-          for (const auto& [j, w] : track) {
+        if (entries.empty()) {
+          return;
+        }
+        std::ranges::sort(entries, [](const auto& a, const auto& b) {
+          return std::tie(std::get<0>(a), std::get<1>(a))
+                 < std::tie(std::get<0>(b), std::get<1>(b));
+        });
+        size_t k = 0;
+        const size_t n = entries.size();
+        while (k < n) {
+          const int track = std::get<0>(entries[k]);
+          std::vector<FastGridOverlay::Run>& r
+              = out[FastGridOverlay::key(layer, track)];
+          while (k < n && std::get<0>(entries[k]) == track) {
+            const int j = std::get<1>(entries[k]);
+            uint64_t w = std::get<2>(entries[k]);
+            while (k + 1 < n && std::get<0>(entries[k + 1]) == track
+                   && std::get<1>(entries[k + 1]) == j) {
+              k++;
+              w = std::get<2>(entries[k]);
+            }
             if (!r.empty() && r.back().hi + 1 == j && r.back().word == w) {
               r.back().hi = j;
             } else {
               r.push_back({j, j, w});
             }
+            k++;
           }
         }
       };
-  runs(wiring, overlay.wiring);
-  runs(via, overlay.via);
+  // All candidates of a layer in one recomputation.
+  thread_local std::vector<std::tuple<int, int, uint64_t>> changed;
+  for (int z = 0; z < num_layers; z++) {
+    if (!per_layer[z].empty()) {
+      changed.clear();
+      recomputeCandidates(z, per_layer[z], owner, changed);
+      emit_runs(z, changed, overlay.wiring);
+    }
+    if (!via_entries[z].empty()) {
+      emit_runs(z, via_entries[z], overlay.via);
+    }
+  }
 }
 
 RipupLevel FastGridBuilder::vertexLevel(const int z,

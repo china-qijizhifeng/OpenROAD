@@ -361,6 +361,12 @@ int runCase(std::mt19937& rng, const int case_id, const bool long_case = false)
       }
     }
   }
+  // Freeze fixed wide shapes on half the cases before querying collect(), then
+  // verify both need_known_rows=true and need_known_rows=false.
+  const bool frozen = (case_id % 2) == 0;
+  if (frozen) {
+    grid.freezeFixedWide();
+  }
   // collect(): pieces cover exactly the content of the known area.
   for (int q = 0; q < 30; q++) {
     const int layer = randomInt(rng, 0, classes.numLayers() - 1);
@@ -370,6 +376,15 @@ int runCase(std::mt19937& rng, const int case_id, const bool long_case = false)
         x, y, x + randomInt(rng, 0, 80), y + randomInt(rng, 0, 80)};
     GridWindow out;
     grid.collect(layer, window, out);
+    GridWindow no_rows;
+    grid.collect(layer, window, no_rows, /*need_known_rows=*/false);
+    if (!no_rows.rows.empty()) {
+      std::printf(
+          "case %d query %d: collect(need_known_rows=false) returned rows\n",
+          case_id,
+          q);
+      fails++;
+    }
     const ShapeGridLayerGeometry& g = grid.geometry(layer);
     // Wide pieces: live ones, each once, all of those within reach -
     // narrowReach of the window or of a known row (closed).
@@ -468,6 +483,90 @@ int runCase(std::mt19937& rng, const int case_id, const bool long_case = false)
                   q);
       fails++;
     }
+    // Verify collect(need_known_rows=false) matches all cells meeting window
+    // and all wide shapes within extra of window.
+    std::vector<WideKey> wide_no_rows;
+    std::map<CellKey, Content> got_no_rows;
+    for (const GridPiece& p : no_rows.pieces) {
+      if (classes.wide(p.cls)) {
+        wide_no_rows.push_back(wideKey(p));
+        continue;
+      }
+      StoredShape s{layer, p.rect, p.cls, p.type, p.owner};
+      std::map<CellKey, Content> one;
+      addPieces(grid, s, one);
+      for (auto& [key, content] : one) {
+        for (auto [owner, piece] : content) {
+          piece.line_end_ends = 0;
+          got_no_rows[key].emplace_back(owner, piece);
+        }
+      }
+    }
+    std::ranges::sort(wide_no_rows);
+    if (!std::ranges::includes(wide_all, wide_no_rows)) {
+      std::printf(
+          "case %d query %d: collect(no_rows) reports unstored/duplicate "
+          "wide\n",
+          case_id,
+          q);
+      fails++;
+    }
+    const Rect wide_need = window.bloated(extra, extra);
+    for (const GridPiece& p : wide_live[layer]) {
+      if (meets(p.rect, wide_need)
+          && !std::ranges::binary_search(wide_no_rows, wideKey(p))) {
+        std::printf("case %d query %d: collect(no_rows) misses a wide shape\n",
+                    case_id,
+                    q);
+        fails++;
+        break;
+      }
+    }
+    const Coord a_lo = g.horizontal ? window.xlo : window.ylo;
+    const Coord a_hi = g.horizontal ? window.xhi : window.yhi;
+    const Coord c_lo = g.horizontal ? window.ylo : window.xlo;
+    const Coord c_hi = g.horizontal ? window.yhi : window.xhi;
+    const int wc0 = static_cast<int>(
+        std::clamp<int64_t>(floorDivide(a_lo - g.along_origin, g.along_cell),
+                            0,
+                            g.along_cells - 1));
+    const int wc1 = static_cast<int>(
+        std::clamp<int64_t>(floorDivide(a_hi - g.along_origin, g.along_cell),
+                            0,
+                            g.along_cells - 1));
+    const int wr0 = static_cast<int>(
+        std::clamp<int64_t>(floorDivide(c_lo - g.cross_origin, g.cross_cell),
+                            0,
+                            g.cross_cells - 1));
+    const int wr1 = static_cast<int>(
+        std::clamp<int64_t>(floorDivide(c_hi - g.cross_origin, g.cross_cell),
+                            0,
+                            g.cross_cells - 1));
+    std::map<CellKey, Content> want_no_rows;
+    for (int r = wr0; r <= wr1; r++) {
+      for (int c = wc0; c <= wc1; c++) {
+        auto it = expected.find({layer, r, c});
+        if (it != expected.end()) {
+          for (auto [owner, piece] : it->second) {
+            piece.line_end_ends = 0;
+            want_no_rows[{layer, r, c}].emplace_back(owner, piece);
+          }
+        }
+      }
+    }
+    for (auto& [key, content] : got_no_rows) {
+      content = sorted(content);
+    }
+    for (auto& [key, content] : want_no_rows) {
+      content = sorted(content);
+    }
+    if (got_no_rows != want_no_rows) {
+      std::printf(
+          "case %d query %d: collect(no_rows) differs on window cells\n",
+          case_id,
+          q);
+      fails++;
+    }
   }
   const ShapeGrid::Statistics st = grid.statistics();
   if (st.shared_cells != shared) {
@@ -477,6 +576,14 @@ int runCase(std::mt19937& rng, const int case_id, const bool long_case = false)
   if (st.wide_shapes != wide_count) {
     std::printf("case %d: wide shape count\n", case_id);
     fails++;
+  }
+  if (frozen) {
+    grid.unfreezeFixedWide();
+    const ShapeGrid::Statistics st_after = grid.statistics();
+    if (st_after.wide_shapes != wide_count) {
+      std::printf("case %d: wide shape count after unfreeze\n", case_id);
+      fails++;
+    }
   }
   g_wide_shapes += wide_count;
   return fails;

@@ -284,7 +284,17 @@ class ShapeGrid
   // extends at least narrowReach beyond a model therefore holds every
   // shape the model can violate, also for its shifts inside the known area.
   static constexpr int kKnownHorizon = 128;
-  void collect(int layer, const Rect& window, GridWindow& out) const;
+  void collect(int layer,
+               const Rect& window,
+               GridWindow& out,
+               bool need_known_rows = true) const;
+
+  // Moves fixed wide shapes (blockages and pins) into an immutable list so
+  // collect() scans them lock-free. Call after fixed-shape setup and before
+  // parallel readers; call unfreezeFixedWide() before mutating fixed shapes
+  // serially during incremental sync.
+  void freezeFixedWide();
+  void unfreezeFixedWide();
 
   // Sec. 3.3: ripup level from shape type and net.
   RipupLevel level(const ShapeType type, const int32_t owner) const
@@ -354,12 +364,16 @@ class ShapeGrid
   };
   // Writers are the threads owning the chunk (Sec. 5.1); readers of
   // collect() windows that reach into another region's chunk only take
-  // pieces that do not affect their own answers, under the lock.
+  // pieces that do not affect their own answers, under the lock. Fixed
+  // wide shapes frozen after setup live in `fixed_shapes` and are scanned
+  // lock-free; dynamic wide shapes (wires, vias, reservations) live in
+  // `dynamic_shapes` and are skipped without locking when dynamic_size == 0.
   struct WideList
   {
+    std::vector<WideShape> fixed_shapes;
     mutable std::mutex mutex;
-    std::atomic<uint32_t> size{0};
-    std::vector<WideShape> shapes;
+    std::atomic<uint32_t> dynamic_size{0};
+    std::vector<WideShape> dynamic_shapes;
   };
   // One stored interval of a row chunk: cells [begin, end] (absolute cell
   // indices) with equal configuration and owner. `value` is the
@@ -512,6 +526,7 @@ class ShapeGrid
   ChunkAxis y_chunks_;
   CellConfigurationTable configs_;
   std::vector<RipupLevel> net_levels_;
+  bool wide_fixed_frozen_ = false;
 };
 
 // Largest cell edge for a layer such that two pieces of different nets in
