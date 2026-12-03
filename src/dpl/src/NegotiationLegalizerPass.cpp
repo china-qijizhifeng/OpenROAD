@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2018-2026, The OpenROAD Authors
 
+#include <omp.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -328,28 +330,149 @@ int NegotiationLegalizer::negotiationIter(std::vector<int>& activeCells,
   int moves_count = 0;
   sortByNegotiationOrder(activeCells);
 
-  for (int idx : activeCells) {
-    if (cells_[idx].fixed) {
-      continue;
+  const bool use_parallel = num_threads_ > 1 && debug_observer_ == nullptr
+                            && !logger_->debugCheck(utl::DPL, "negotiation", 2)
+                            && activeCells.size() >= 256;
+
+  bool ran_parallel_sweep = false;
+  if (use_parallel) {
+    const int base_horiz_reach
+        = disable_window_extension_
+              ? std::min(site_search_window_, opendp_->max_displacement_x_)
+              : std::min(4 * site_search_window_, opendp_->max_displacement_x_);
+    const int base_vert_reach
+        = std::min(row_search_window_, opendp_->max_displacement_y_);
+    const int base_drc_halo_x
+        = (opendp_ && opendp_->drc_engine_
+           && opendp_->drc_engine_->hasCellEdgeSpacingTable())
+              ? 32
+              : 16;
+    const int min_tile_w
+        = std::max(64, 2 * (base_horiz_reach + base_drc_halo_x) + 16);
+    const int min_tile_h = std::max(16, 2 * (base_vert_reach + 4) + 4);
+
+    const int nx = std::max(1, grid_w_ / min_tile_w);
+    const int ny = std::max(1, grid_h_ / min_tile_h);
+
+    if (nx > 1 || ny > 1) {
+      ran_parallel_sweep = true;
+      const int tile_w = (nx > 1) ? ((grid_w_ + nx - 1) / nx) : grid_w_;
+      const int tile_h = (ny > 1) ? ((grid_h_ + ny - 1) / ny) : grid_h_;
+      const int half_w = tile_w / 2;
+      const int half_h = tile_h / 2;
+
+      std::vector<std::vector<int>> tile_cells(static_cast<size_t>(nx) * ny);
+      std::vector<int> overflow_cells;
+
+      for (const int idx : activeCells) {
+        const NegCell& c = cells_[idx];
+        if (c.fixed) {
+          continue;
+        }
+        if (iter >= kIsolationPt && isCellLegal(idx)) {
+          continue;
+        }
+        const int tx = std::clamp(c.x / tile_w, 0, nx - 1);
+        const int ty = std::clamp(c.y / tile_h, 0, ny - 1);
+
+        const int site_win = effectiveSiteWindow(c);
+        const int horiz_reach
+            = disable_window_extension_
+                  ? site_win
+                  : std::min(4 * site_win, opendp_->max_displacement_x_);
+        const int vert_reach = effectiveRowCap(c);
+        const int drc_halo_x = std::max(base_drc_halo_x, c.width + 8);
+        const int drc_halo_y = c.height + 2;
+
+        const int rw_xlo = std::min(c.x, c.init_x) - horiz_reach - drc_halo_x;
+        const int rw_xhi
+            = std::max(c.x, c.init_x) + c.width + horiz_reach + drc_halo_x;
+        const int rw_ylo = std::min(c.y, c.init_y) - vert_reach - drc_halo_y;
+        const int rw_yhi
+            = std::max(c.y, c.init_y) + c.height + vert_reach + drc_halo_y;
+
+        const bool fits_x = (nx == 1)
+                            || (rw_xlo >= tx * tile_w - half_w + 1
+                                && rw_xhi <= (tx + 1) * tile_w + half_w - 1);
+        const bool fits_y = (ny == 1)
+                            || (rw_ylo >= ty * tile_h - half_h + 1
+                                && rw_yhi <= (ty + 1) * tile_h + half_h - 1);
+
+        if (fits_x && fits_y) {
+          tile_cells[static_cast<size_t>(ty) * nx + tx].push_back(idx);
+        } else {
+          overflow_cells.push_back(idx);
+        }
+      }
+
+      // Deterministic 4-color checkerboard sweep: tiles of the same color are
+      // separated by at least one full tile (> 2x half-tile halo), ensuring
+      // disjoint read/write pixel footprints across threads.
+      for (int cy = 0; cy < (ny > 1 ? 2 : 1); ++cy) {
+        for (int cx = 0; cx < (nx > 1 ? 2 : 1); ++cx) {
+          std::vector<int> color_tiles;
+          for (int ty = cy; ty < ny; ty += 2) {
+            for (int tx = cx; tx < nx; tx += 2) {
+              const int tid = ty * nx + tx;
+              if (!tile_cells[tid].empty()) {
+                color_tiles.push_back(tid);
+              }
+            }
+          }
+#pragma omp parallel for schedule(dynamic, 1) num_threads(num_threads_) \
+    reduction(+ : moves_count) if (color_tiles.size() >= 2)
+          for (int t = 0; t < static_cast<int>(color_tiles.size()); ++t) {
+            for (const int idx : tile_cells[color_tiles[t]]) {
+              if (iter >= kIsolationPt && isCellLegal(idx)) {
+                continue;
+              }
+              ripUp(idx);
+              const auto [bx, by] = findBestLocation(idx, iter);
+              place(idx, bx, by);
+              moves_count++;
+            }
+          }
+        }
+      }
+
+      // Process cells whose search/DRC envelope crosses half-tile bounds
+      // sequentially in deterministic order.
+      for (const int idx : overflow_cells) {
+        if (iter >= kIsolationPt && isCellLegal(idx)) {
+          continue;
+        }
+        ripUp(idx);
+        const auto [bx, by] = findBestLocation(idx, iter);
+        place(idx, bx, by);
+        moves_count++;
+      }
     }
-    // Isolation point: skip legal cells during phase 2.
-    if (iter >= kIsolationPt && isCellLegal(idx)) {
-      continue;
+  }
+
+  if (!ran_parallel_sweep) {
+    for (int idx : activeCells) {
+      if (cells_[idx].fixed) {
+        continue;
+      }
+      // Isolation point: skip legal cells during phase 2.
+      if (iter >= kIsolationPt && isCellLegal(idx)) {
+        continue;
+      }
+      ripUp(idx);
+      const auto [bx, by] = findBestLocation(idx, iter);
+      place(idx, bx, by);
+      moves_count++;
+      debugPrint(logger_,
+                 utl::DPL,
+                 "negotiation",
+                 2,
+                 "Negotiation iter {}, cell {}, moves {}, best location {}, {}",
+                 iter,
+                 cells_[idx].db_inst->getName(),
+                 moves_count,
+                 bx,
+                 by);
     }
-    ripUp(idx);
-    const auto [bx, by] = findBestLocation(idx, iter);
-    place(idx, bx, by);
-    moves_count++;
-    debugPrint(logger_,
-               utl::DPL,
-               "negotiation",
-               2,
-               "Negotiation iter {}, cell {}, moves {}, best location {}, {}",
-               iter,
-               cells_[idx].db_inst->getName(),
-               moves_count,
-               bx,
-               by);
   }
 
   // Re-sync the DPL pixel grid before checking violations.  During the
@@ -367,7 +490,13 @@ int NegotiationLegalizer::negotiationIter(std::vector<int>& activeCells,
   int totalViolations = 0;
   int illegalCellCount = 0;
   int illegalSiteCount = 0;
-  for (int idx : activeCells) {
+  const int num_active = static_cast<int>(activeCells.size());
+#pragma omp parallel for schedule(static) num_threads(num_threads_) \
+    reduction(+ : totalViolations,                                  \
+                  illegalCellCount,                                 \
+                  illegalSiteCount) if (num_threads_ > 1 && num_active >= 512)
+  for (int ai = 0; ai < num_active; ++ai) {
+    const int idx = activeCells[ai];
     if (cells_[idx].fixed) {
       continue;
     }
@@ -394,15 +523,24 @@ int NegotiationLegalizer::negotiationIter(std::vector<int>& activeCells,
   // Scan all movable cells for newly-created DRC violations outside the
   // current active set.  This handles cases where a move in the active
   // set created a one-site gap (or other DRC issue) with a bystander.
-  std::vector<char> is_active(cells_.size(), 0);
+  const int num_cells = static_cast<int>(cells_.size());
+  std::vector<char> is_active(num_cells, 0);
   for (int idx : activeCells) {
     is_active[idx] = 1;
   }
-  for (int i = 0; i < static_cast<int>(cells_.size()); ++i) {
+  std::vector<char> newly_illegal(num_cells, 0);
+#pragma omp parallel for schedule(static) \
+    num_threads(num_threads_) if (num_threads_ > 1 && num_cells >= 512)
+  for (int i = 0; i < num_cells; ++i) {
     if (cells_[i].fixed || is_active[i]) {
       continue;
     }
     if (!isCellLegal(i)) {
+      newly_illegal[i] = 1;
+    }
+  }
+  for (int i = 0; i < num_cells; ++i) {
+    if (newly_illegal[i]) {
       activeCells.push_back(i);
       ++totalViolations;
       ++illegalCellCount;

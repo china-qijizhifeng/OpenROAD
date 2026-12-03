@@ -3,6 +3,8 @@
 
 #include "HTreeBuilder.h"
 
+#include <omp.h>
+
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -1810,6 +1812,18 @@ void HTreeBuilder::computeBranchingPoints(const unsigned level,
   }
 
   LevelTopology& parentTopology = topologyForEachLevel_[level - 2];
+
+  struct BranchTask
+  {
+    unsigned branchPtIdx1 = 0;
+    unsigned branchPtIdx2 = 0;
+    Point<double> clockRoot{0.0, 0.0};
+    std::vector<std::pair<float, float>> sinks;
+    std::vector<std::pair<float, float>> means;
+    std::vector<std::vector<unsigned>> clusters;
+  };
+
+  std::vector<BranchTask> tasks;
   parentTopology.forEachBranchingPoint(
       [&](unsigned idx, Point<double> clockRoot) {
         Point<double> low(clockRoot);
@@ -1824,11 +1838,81 @@ void HTreeBuilder::computeBranchingPoints(const unsigned level,
         const unsigned branchPtIdx1 = topology.addBranchingPoint(low, idx);
         const unsigned branchPtIdx2 = topology.addBranchingPoint(high, idx);
 
-        std::vector<std::pair<float, float>> sinks;
-        computeBranchSinks(parentTopology, idx, sinks);
-        refineBranchingPointsWithClustering(
-            topology, level, branchPtIdx1, branchPtIdx2, clockRoot, sinks);
+        BranchTask task;
+        task.branchPtIdx1 = branchPtIdx1;
+        task.branchPtIdx2 = branchPtIdx2;
+        task.clockRoot = clockRoot;
+        computeBranchSinks(parentTopology, idx, task.sinks);
+        task.means.emplace_back(low.getX(), low.getY());
+        task.means.emplace_back(high.getX(), high.getY());
+        tasks.push_back(std::move(task));
       });
+
+  const int num_tasks = static_cast<int>(tasks.size());
+  const int num_threads = options_->getNumThreads();
+  const unsigned clustering_power = options_->getClusteringPower();
+  const bool use_max_fanout = options_->getMaxFanout() != 0;
+  const double clustering_cap = options_->getClusteringCapacity();
+
+#pragma omp parallel for schedule(dynamic, 1) \
+    num_threads(num_threads) if (num_threads > 1 && num_tasks >= 2)
+  for (int t = 0; t < num_tasks; ++t) {
+    BranchTask& task = tasks[t];
+    CKMeans::Clustering clusteringEngine(
+        task.sinks, task.clockRoot.getX(), task.clockRoot.getY(), logger_);
+    clusteringEngine.setUseFastTwoCluster(num_threads > 1);
+    const unsigned cap
+        = use_max_fanout
+              ? static_cast<unsigned>(task.sinks.size() * 0.5)
+              : static_cast<unsigned>(task.sinks.size() * clustering_cap);
+    clusteringEngine.iterKmeans(
+        1, task.means.size(), cap, 5, clustering_power, task.means);
+    clusteringEngine.getClusters(task.clusters);
+  }
+
+  const bool update_branch_pts
+      = (static_cast<int>(options_->getNumStaticLayers())
+         - static_cast<int>(level))
+        < 0;
+  const double errorFactor = 1.2;
+  for (const BranchTask& task : tasks) {
+    Point<double>& branchPt1 = topology.getBranchingPoint(task.branchPtIdx1);
+    Point<double>& branchPt2 = topology.getBranchingPoint(task.branchPtIdx2);
+    if (update_branch_pts) {
+      branchPt1 = Point<double>(task.means[0].first, task.means[0].second);
+      branchPt2 = Point<double>(task.means[1].first, task.means[1].second);
+    }
+    unsigned movedSinks = 0;
+    for (size_t clusterIdx = 0; clusterIdx < task.clusters.size();
+         ++clusterIdx) {
+      for (const unsigned sinkIdx : task.clusters[clusterIdx]) {
+        const Point<double> sinkLoc(task.sinks[sinkIdx].first,
+                                    task.sinks[sinkIdx].second);
+        const double dist = clusterIdx == 0 ? computeDist(branchPt1, sinkLoc)
+                                            : computeDist(branchPt2, sinkLoc);
+        const double distOther = clusterIdx == 0
+                                     ? computeDist(branchPt2, sinkLoc)
+                                     : computeDist(branchPt1, sinkLoc);
+        if (clusterIdx == 0) {
+          topology.addSinkToBranch(task.branchPtIdx1, sinkLoc);
+        } else {
+          topology.addSinkToBranch(task.branchPtIdx2, sinkLoc);
+        }
+        if (dist >= distOther * errorFactor) {
+          movedSinks++;
+        }
+      }
+    }
+    if (movedSinks > 0) {
+      debugPrint(logger_,
+                 CTS,
+                 "clustering",
+                 1,
+                 " Out of {} sinks, {} sinks closer to other cluster.",
+                 task.sinks.size(),
+                 movedSinks);
+    }
+  }
 }
 
 void HTreeBuilder::initTopLevelSinks(

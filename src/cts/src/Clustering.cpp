@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -59,7 +60,6 @@ Clustering::Clustering(const std::vector<std::pair<float, float>>& sinks,
     : Clustering(sinks, logger)
 {
   branching_point_ = {xBranch, yBranch};
-  srand(56);
 }
 
 Clustering::~Clustering() = default;
@@ -275,6 +275,47 @@ void Clustering::minCostFlow(const std::vector<std::pair<float, float>>& means,
                              const float dist,
                              const unsigned power)
 {
+  const int remaining = sinks_.size() % means.size();
+
+  // Fast O(N log N) exact solver for the common 2-cluster balanced capacity
+  // case (means.size() == 2, cap0 + cap1 == N) when all sink-cluster edges are
+  // valid. Minimizing sum_{i in C0} c0[i] + sum_{i in C1} c1[i] subject to
+  // |C0| = cap0, |C1| = cap1 is equivalent to assigning the cap0 sinks with
+  // smallest (c0[i] - c1[i]) to cluster 0 and the rest to cluster 1.
+  if (use_fast_two_cluster_ && means.size() == 2 && !sinks_.empty()
+      && static_cast<size_t>(2 * cap + remaining) == sinks_.size()) {
+    const size_t n_sinks = sinks_.size();
+    const size_t cap0 = cap + remaining;
+    std::vector<std::pair<int64_t, size_t>> diffs;
+    diffs.reserve(n_sinks);
+    bool all_valid = true;
+    for (size_t i = 0; i < n_sinks; ++i) {
+      const double d0 = calcDist(means[0], &sinks_[i]);
+      const double d1 = calcDist(means[1], &sinks_[i]);
+      if (d0 > dist || d1 > dist) {
+        all_valid = false;
+        break;
+      }
+      const double p0 = std::pow(d0, power);
+      const double p1 = std::pow(d1, power);
+      if (p0 >= std::numeric_limits<int>::max()
+          || p1 >= std::numeric_limits<int>::max()) {
+        all_valid = false;
+        break;
+      }
+      const int64_t c0 = static_cast<int>(p0);
+      const int64_t c1 = static_cast<int>(p1);
+      diffs.emplace_back(c0 - c1, i);
+    }
+    if (all_valid) {
+      std::ranges::sort(diffs);
+      for (size_t k = 0; k < n_sinks; ++k) {
+        sinks_[diffs[k].second].cluster_idx = (k < cap0) ? 0 : 1;
+      }
+      return;
+    }
+  }
+
   // Builds src -> [sink nodes] -> [cluster nodes] - > target
   ListDigraph graph;
 
@@ -341,8 +382,6 @@ void Clustering::minCostFlow(const std::vector<std::pair<float, float>>& means,
     edge_cost[sink_cluster_edges[i]] = costs[i];
   }
 
-  const int remaining = sinks_.size() % means.size();
-
   for (size_t i = 0; i < cluster_sink_edges.size(); ++i) {
     if (i < remaining) {
       edge_capacity[cluster_sink_edges[i]] = cap + 1;
@@ -351,16 +390,18 @@ void Clustering::minCostFlow(const std::vector<std::pair<float, float>>& means,
     }
   }
 
-  for (ListDigraph::ArcIt it(graph); it != INVALID; ++it) {
-    debugPrint(logger_,
-               CTS,
-               "clustering",
-               2,
-               "{}-{}",
-               graph.id(graph.source(it)),
-               graph.id(graph.target(it)));
-    debugPrint(logger_, CTS, "clustering", 2, " cost = ", edge_cost[it]);
-    debugPrint(logger_, CTS, "clustering", 2, " cap = ", edge_capacity[it]);
+  if (logger_->debugCheck(CTS, "clustering", 2)) {
+    for (ListDigraph::ArcIt it(graph); it != INVALID; ++it) {
+      debugPrint(logger_,
+                 CTS,
+                 "clustering",
+                 2,
+                 "{}-{}",
+                 graph.id(graph.source(it)),
+                 graph.id(graph.target(it)));
+      debugPrint(logger_, CTS, "clustering", 2, " cost = ", edge_cost[it]);
+      debugPrint(logger_, CTS, "clustering", 2, " cap = ", edge_capacity[it]);
+    }
   }
 
   NetworkSimplex<ListDigraph, int, int> flow(graph);

@@ -97,4 +97,63 @@ TEST(SinkClusteringTest, ZeroHeightRegion)
   // Pass == no crash
 }
 
+TEST(SinkClusteringTest, ParallelMatchesSingleThreadAndSpatialRepair)
+{
+  auto run_with_threads =
+      [](int threads, int num_sinks, unsigned group_size, float max_diameter) {
+        utl::Logger logger;
+        CtsOptions options(&logger, nullptr);
+        options.setNumThreads(threads);
+        options.setSinkClusteringSize(group_size);
+        options.setMaxDiameter(max_diameter);
+        TechChar techChar(
+            &options, nullptr, nullptr, nullptr, nullptr, nullptr, &logger);
+        Clock net("clock", "clock", "clock", 0, 0);
+        HTreeBuilder HTree(&options, net, nullptr, &logger, nullptr);
+        SinkClustering clustering(&options, &techChar, &HTree);
+        for (int i = 0; i < num_sinks; ++i) {
+          const double x = static_cast<double>((i * 37) % 1000);
+          const double y = static_cast<double>((i * 73) % 1000);
+          clustering.addPoint(x, y);
+          clustering.addCap(1e-15f);
+        }
+        unsigned best_size = 0;
+        float best_diameter = 0.0f;
+        clustering.run(group_size, max_diameter, 1, best_size, best_diameter);
+        return clustering.sinkClusteringSolution();
+      };
+
+  // Exercises both parallel cyclic shifts (>64 sinks, group_size=20) and the
+  // spatial-grid repair path (>64 clusters with small diameter).
+  const auto sol_1t = run_with_threads(1, 320, 20, 120.0f);
+  const auto sol_4t = run_with_threads(4, 320, 20, 120.0f);
+  ASSERT_FALSE(sol_1t.empty());
+  EXPECT_EQ(sol_1t, sol_4t);
+}
+
+TEST(Cluster, BalancedTwoClusterFastPath)
+{
+  utl::Logger logger;
+  std::vector<std::pair<float, float>> sinks;
+  sinks.reserve(100);
+  for (int i = 0; i < 100; ++i) {
+    sinks.emplace_back(static_cast<float>((i * 19) % 100),
+                       static_cast<float>((i * 43) % 100));
+  }
+  CKMeans::Clustering engine(sinks, 50.0f, 50.0f, &logger);
+  engine.setUseFastTwoCluster(true);
+  std::vector<std::pair<float, float>> means = {{25.0f, 50.0f}, {75.0f, 50.0f}};
+  engine.iterKmeans(/*iter=*/1,
+                    /*n=*/2,
+                    /*cap=*/50,
+                    /*max=*/5,
+                    /*power=*/2,
+                    means);
+  std::vector<std::vector<unsigned>> clusters;
+  engine.getClusters(clusters);
+  ASSERT_EQ(clusters.size(), 2u);
+  EXPECT_EQ(clusters[0].size(), 50u);
+  EXPECT_EQ(clusters[1].size(), 50u);
+}
+
 }  // namespace cts

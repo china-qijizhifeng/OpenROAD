@@ -51,21 +51,12 @@ class OptimizeMirroring
                     odb::dbDatabase* db,
                     Network* network,
                     Grid* grid,
-                    PlacementDRC* drc_engine);
+                    PlacementDRC* drc_engine,
+                    int num_threads = 1);
 
   void run();
 
  private:
-  int mirrorCandidates(std::vector<odb::dbInst*>& mirror_candidates);
-  void findNetBoxes();
-  std::vector<odb::dbInst*> findMirrorCandidates(NetBoxes& net_boxes);
-
-  void updateNetBoxes(odb::dbInst* inst);
-  void saveNetBoxes(odb::dbInst* inst);
-  void restoreNetBoxes(odb::dbInst* inst);
-
-  int64_t hpwl(odb::dbInst* inst);  // Sum of ITerm hpwl's.
-
   // Mirroring swaps the left/right cell edges, so the LEF58 cell edge
   // spacing rules have to be rechecked for the mirrored orientation.
   bool isEdgeSpacingLegal(const Node* cell,
@@ -94,6 +85,8 @@ class OptimizeMirroring
   // Candidates rejected because mirroring would short a pin to power
   // via metal.
   int blocked_layers_reject_count_ = 0;
+
+  int num_threads_ = 1;
 
   // Net bounding box size on nets with more instance terminals
   // than this are ignored.

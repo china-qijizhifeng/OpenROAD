@@ -42,6 +42,9 @@ cc_library(
         "include",
         "src",
     ],
+    copts = [
+        "-fopenmp",
+    ],
     visibility = ["//src/cts:__subpackages__"],
     deps = [
         "//src/dbSta",
@@ -56,6 +59,7 @@ cc_library(
         "@boost.polygon",
         "@boost.unordered",
         "@coin-or-lemon//:lemon",
+        "@openmp",
     ],
 )
 

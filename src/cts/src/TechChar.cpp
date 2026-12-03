@@ -3,12 +3,21 @@
 
 #include "TechChar.h"
 
+#include <unistd.h>
+
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
 #include <bitset>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -27,11 +36,13 @@
 #include "sta/Delay.hh"
 #include "sta/Graph.hh"
 #include "sta/GraphDelayCalc.hh"
+#include "sta/InternalPower.hh"
 #include "sta/Liberty.hh"
 #include "sta/LibertyClass.hh"
 #include "sta/MinMax.hh"
 #include "sta/Mode.hh"
 #include "sta/PowerClass.hh"
+#include "sta/Scene.hh"
 #include "sta/Sdc.hh"
 #include "sta/Search.hh"
 #include "sta/SearchClass.hh"
@@ -47,6 +58,298 @@
 namespace cts {
 
 using utl::CTS;
+
+namespace {
+
+constexpr char kTechCharCacheMagic[16] = "OR_CTS_TC_V0001";
+
+class Sha256
+{
+ public:
+  void update(const void* data, size_t len)
+  {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    bit_len_ += static_cast<uint64_t>(len) * 8;
+    size_t i = 0;
+    if (buf_len_ > 0) {
+      while (i < len && buf_len_ < 64) {
+        buf_[buf_len_++] = bytes[i++];
+      }
+      if (buf_len_ == 64) {
+        transform(buf_.data());
+        buf_len_ = 0;
+      }
+    }
+    while (i + 64 <= len) {
+      transform(bytes + i);
+      i += 64;
+    }
+    while (i < len) {
+      buf_[buf_len_++] = bytes[i++];
+    }
+  }
+
+  template <typename T>
+  void updateVal(const T& val)
+  {
+    static_assert(std::is_trivially_copyable_v<T>);
+    update(&val, sizeof(T));
+  }
+
+  void updateFloat(float v) { updateVal(std::bit_cast<uint32_t>(v)); }
+  void updateDouble(double v) { updateVal(std::bit_cast<uint64_t>(v)); }
+
+  void updateStr(const std::string& s)
+  {
+    const uint64_t n = s.size();
+    updateVal(n);
+    if (n > 0) {
+      update(s.data(), n);
+    }
+  }
+
+  std::array<uint8_t, 32> digest()
+  {
+    std::array<uint8_t, 64> pad{};
+    std::memcpy(pad.data(), buf_.data(), buf_len_);
+    pad[buf_len_] = 0x80;
+    if (buf_len_ >= 56) {
+      transform(pad.data());
+      pad.fill(0);
+    }
+    for (int i = 0; i < 8; ++i) {
+      pad[63 - i] = static_cast<uint8_t>((bit_len_ >> (8 * i)) & 0xFF);
+    }
+    transform(pad.data());
+
+    std::array<uint8_t, 32> out{};
+    for (int i = 0; i < 8; ++i) {
+      out[4 * i + 0] = static_cast<uint8_t>((state_[i] >> 24) & 0xFF);
+      out[4 * i + 1] = static_cast<uint8_t>((state_[i] >> 16) & 0xFF);
+      out[4 * i + 2] = static_cast<uint8_t>((state_[i] >> 8) & 0xFF);
+      out[4 * i + 3] = static_cast<uint8_t>(state_[i] & 0xFF);
+    }
+    return out;
+  }
+
+  static std::string toHex(const std::array<uint8_t, 32>& d)
+  {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(64, '0');
+    for (size_t i = 0; i < 32; ++i) {
+      out[2 * i] = kHex[(d[i] >> 4) & 0xF];
+      out[2 * i + 1] = kHex[d[i] & 0xF];
+    }
+    return out;
+  }
+
+ private:
+  static inline uint32_t rotr(uint32_t x, uint32_t n)
+  {
+    return (x >> n) | (x << (32 - n));
+  }
+
+  void transform(const uint8_t block[64])
+  {
+    static constexpr uint32_t kK[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+        0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+        0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+        0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) {
+      w[i] = (static_cast<uint32_t>(block[4 * i]) << 24)
+             | (static_cast<uint32_t>(block[4 * i + 1]) << 16)
+             | (static_cast<uint32_t>(block[4 * i + 2]) << 8)
+             | static_cast<uint32_t>(block[4 * i + 3]);
+    }
+    for (int i = 16; i < 64; ++i) {
+      const uint32_t s0
+          = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      const uint32_t s1
+          = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+
+    uint32_t a = state_[0];
+    uint32_t b = state_[1];
+    uint32_t c = state_[2];
+    uint32_t d = state_[3];
+    uint32_t e = state_[4];
+    uint32_t f = state_[5];
+    uint32_t g = state_[6];
+    uint32_t h = state_[7];
+
+    for (int i = 0; i < 64; ++i) {
+      const uint32_t s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const uint32_t ch = (e & f) ^ ((~e) & g);
+      const uint32_t temp1 = h + s1 + ch + kK[i] + w[i];
+      const uint32_t s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      const uint32_t temp2 = s0 + maj;
+
+      h = g;
+      g = f;
+      f = e;
+      e = d + temp1;
+      d = c;
+      c = b;
+      b = a;
+      a = temp1 + temp2;
+    }
+
+    state_[0] += a;
+    state_[1] += b;
+    state_[2] += c;
+    state_[3] += d;
+    state_[4] += e;
+    state_[5] += f;
+    state_[6] += g;
+    state_[7] += h;
+  }
+
+  std::array<uint32_t, 8> state_ = {0x6a09e667,
+                                    0xbb67ae85,
+                                    0x3c6ef372,
+                                    0xa54ff53a,
+                                    0x510e527f,
+                                    0x9b05688c,
+                                    0x1f83d9ab,
+                                    0x5be0cd19};
+  std::array<uint8_t, 64> buf_{};
+  size_t buf_len_ = 0;
+  uint64_t bit_len_ = 0;
+};
+
+void hashTableModel(Sha256& sha, const sta::TableModel* model)
+{
+  if (model == nullptr) {
+    sha.updateVal(uint8_t{0});
+    return;
+  }
+  sha.updateVal(uint8_t{1});
+  const int order = model->order();
+  sha.updateVal(static_cast<int32_t>(order));
+
+  auto hash_axis = [&](const sta::TableAxis* axis) {
+    if (axis == nullptr) {
+      sha.updateVal(uint8_t{0});
+      return size_t{1};
+    }
+    sha.updateVal(uint8_t{1});
+    sha.updateVal(static_cast<int32_t>(axis->variable()));
+    const sta::FloatSeq& vals = axis->values();
+    sha.updateVal(static_cast<uint64_t>(vals.size()));
+    for (float v : vals) {
+      sha.updateFloat(v);
+    }
+    return vals.size();
+  };
+
+  const size_t n1 = hash_axis(model->axis1());
+  const size_t n2 = hash_axis(model->axis2());
+  const size_t n3 = hash_axis(model->axis3());
+
+  if (order == 0) {
+    sha.updateFloat(model->value(0, 0, 0));
+  } else if (order == 1) {
+    for (size_t i1 = 0; i1 < n1; ++i1) {
+      sha.updateFloat(model->value(i1, 0, 0));
+    }
+  } else if (order == 2) {
+    for (size_t i1 = 0; i1 < n1; ++i1) {
+      for (size_t i2 = 0; i2 < n2; ++i2) {
+        sha.updateFloat(model->value(i1, i2, 0));
+      }
+    }
+  } else if (order == 3) {
+    for (size_t i1 = 0; i1 < n1; ++i1) {
+      for (size_t i2 = 0; i2 < n2; ++i2) {
+        for (size_t i3 = 0; i3 < n3; ++i3) {
+          sha.updateFloat(model->value(i1, i2, i3));
+        }
+      }
+    }
+  }
+}
+
+void writeBytes(std::vector<uint8_t>& out, const void* data, size_t len)
+{
+  const auto* p = static_cast<const uint8_t*>(data);
+  out.insert(out.end(), p, p + len);
+}
+
+template <typename T>
+void writePod(std::vector<uint8_t>& out, const T& val)
+{
+  static_assert(std::is_trivially_copyable_v<T>);
+  writeBytes(out, &val, sizeof(T));
+}
+
+template <typename T>
+bool readPod(const uint8_t*& cur, const uint8_t* end, T& val)
+{
+  static_assert(std::is_trivially_copyable_v<T>);
+  if (static_cast<size_t>(end - cur) < sizeof(T)) {
+    return false;
+  }
+  std::memcpy(&val, cur, sizeof(T));
+  cur += sizeof(T);
+  return true;
+}
+
+// Generate all monotonic non-decreasing buffer configs of length B over
+// [0..M-1] in the exact wrap-around order visited by TechChar:
+// starting at [M-1, ..., M-1], then [0, ..., 0], ..., up to the predecessor of
+// [M-1, ..., M-1].
+void generateMonotonicConfigs(const size_t num_buffers,
+                              const size_t num_nodes,
+                              std::vector<std::vector<size_t>>& out)
+{
+  out.clear();
+  if (num_nodes == 0 || num_buffers == 0) {
+    return;
+  }
+  // Collect all monotonic configs in ascending base-M order of
+  // sum(c[i] * M^i), where c[0] <= c[1] <= ... <= c[B-1].
+  // Because c[B-1] is the most significant digit, iterating c[B-1] from 0..M-1,
+  // c[B-2] from 0..c[B-1], ..., c[0] from 0..c[1] produces the exact same
+  // order as incrementing currNumber and filtering by isTopologyMonotonic.
+  std::vector<std::vector<size_t>> asc;
+  std::vector<size_t> cur(num_nodes, 0);
+  auto dfs = [&](auto&& self, int pos, size_t upper) -> void {
+    if (pos < 0) {
+      asc.push_back(cur);
+      return;
+    }
+    for (size_t v = 0; v <= upper; ++v) {
+      cur[pos] = v;
+      self(self, pos - 1, v);
+    }
+  };
+  dfs(dfs, static_cast<int>(num_nodes) - 1, num_buffers - 1);
+
+  if (asc.empty()) {
+    return;
+  }
+  // Original code starts at [M-1, ..., M-1] (the last element of asc), then
+  // wraps to asc[0], asc[1], ..., asc[asc.size() - 2].
+  out.reserve(asc.size());
+  out.push_back(asc.back());
+  for (size_t i = 0; i + 1 < asc.size(); ++i) {
+    out.push_back(std::move(asc[i]));
+  }
+}
+
+}  // namespace
 
 TechChar::TechChar(CtsOptions* options,
                    odb::dbDatabase* db,
@@ -556,13 +859,6 @@ void TechChar::initCharacterization()
     logger_->error(
         CTS, 541, "Could not find buffer output port for {}.", bufMasterName);
   }
-  // Creates the new characterization block. (Wiresegments are created here
-  // instead of the main block)
-  const char* characterizationBlockName = "CharacterizationBlock";
-  if (auto char_block = block->findChild(characterizationBlockName)) {
-    odb::dbBlock::destroy(char_block);
-  }
-  charBlock_ = odb::dbBlock::create(block, characterizationBlockName);
 
   // Defines the different wirelengths to test and the characterization unit.
   const unsigned wirelengthIterations = options_->getCharWirelengthIterations();
@@ -1840,6 +2136,389 @@ unsigned TechChar::normalizeCharResults(float value,
   return normVal;
 }
 
+std::string TechChar::computeCacheKeyHex() const
+{
+  Sha256 sha;
+  sha.update(kTechCharCacheMagic, sizeof(kTechCharCacheMagic));
+
+  sha.updateVal(static_cast<uint32_t>(options_->getWireSegmentUnit()));
+  sha.updateVal(static_cast<uint32_t>(lengthUnit_));
+  sha.updateDouble(resPerDBU_);
+  sha.updateDouble(capPerDBU_);
+  sha.updateFloat(charSlewStepSize_);
+  sha.updateFloat(charCapStepSize_);
+  sha.updateDouble(options_->getMaxCharSlew());
+
+  sha.updateVal(static_cast<uint64_t>(wirelengthsToTest_.size()));
+  for (float wl : wirelengthsToTest_) {
+    sha.updateFloat(wl);
+  }
+  sha.updateVal(static_cast<uint64_t>(loadsToTest_.size()));
+  for (float load : loadsToTest_) {
+    sha.updateFloat(load);
+  }
+  sha.updateVal(static_cast<uint64_t>(slewsToTest_.size()));
+  for (float slew : slewsToTest_) {
+    sha.updateFloat(slew);
+  }
+
+  if (const sta::Units* units = openSta_->units()) {
+    sha.updateFloat(units->timeUnit()->scale());
+    sha.updateFloat(units->capacitanceUnit()->scale());
+    sha.updateFloat(units->resistanceUnit()->scale());
+    sha.updateFloat(units->powerUnit()->scale());
+  }
+
+  sta::Scene* cmd_scene = openSta_->cmdScene();
+  sha.updateStr(cmd_scene ? cmd_scene->name() : std::string());
+  sha.updateVal(static_cast<uint64_t>(openSta_->scenes().size()));
+  for (const sta::Scene* sc : openSta_->scenes()) {
+    sha.updateStr(sc->name());
+  }
+
+  if (openSta_->cmdMode() && openSta_->cmdMode()->sdc()) {
+    const sta::OperatingConditions* op_cond
+        = openSta_->cmdMode()->sdc()->operatingConditions(sta::MinMax::max());
+    if (op_cond != nullptr) {
+      sha.updateVal(uint8_t{1});
+      sha.updateFloat(op_cond->process());
+      sha.updateFloat(op_cond->voltage());
+      sha.updateFloat(op_cond->temperature());
+    } else {
+      sha.updateVal(uint8_t{0});
+    }
+  }
+
+  sha.updateStr(charBuf_ ? charBuf_->getName() : std::string());
+  sha.updateStr(charBufIn_ ? charBufIn_->getName() : std::string());
+  sha.updateStr(charBufOut_ ? charBufOut_->getName() : std::string());
+
+  sha.updateVal(static_cast<uint64_t>(masterNames_.size()));
+  for (const std::string& master_name : masterNames_) {
+    sha.updateStr(master_name);
+    odb::dbMaster* master = db_->findMaster(master_name.c_str());
+    if (master == nullptr) {
+      sha.updateVal(uint8_t{0});
+      continue;
+    }
+    sha.updateVal(uint8_t{1});
+    sha.updateVal(static_cast<uint32_t>(master->getWidth()));
+    sha.updateVal(static_cast<uint32_t>(master->getHeight()));
+
+    sta::Cell* master_cell = db_network_->dbToSta(master);
+    sta::LibertyCell* lib_cell = db_network_->libertyCell(master_cell);
+    if (lib_cell == nullptr) {
+      sha.updateVal(uint8_t{0});
+      continue;
+    }
+    if (cmd_scene != nullptr) {
+      if (sta::LibertyCell* scene_cell
+          = lib_cell->sceneCell(cmd_scene, sta::MinMax::max())) {
+        lib_cell = scene_cell;
+      }
+    }
+    sha.updateVal(uint8_t{1});
+    sha.updateStr(lib_cell->libertyLibrary()->name());
+    sha.updateStr(lib_cell->name());
+
+    float leakage = 0.0f;
+    bool leakage_exists = false;
+    lib_cell->leakagePower(leakage, leakage_exists);
+    sha.updateVal(static_cast<uint8_t>(leakage_exists ? 1 : 0));
+    if (leakage_exists) {
+      sha.updateFloat(leakage);
+    }
+
+    sta::LibertyPort* in_port = nullptr;
+    sta::LibertyPort* out_port = nullptr;
+    lib_cell->bufferPorts(in_port, out_port);
+    if (in_port != nullptr && out_port != nullptr) {
+      sha.updateVal(uint8_t{1});
+      sha.updateStr(in_port->name());
+      sha.updateStr(out_port->name());
+      sha.updateFloat(in_port->capacitance());
+      sha.updateFloat(
+          in_port->capacitance(sta::RiseFall::rise(), sta::MinMax::max()));
+      sha.updateFloat(
+          in_port->capacitance(sta::RiseFall::fall(), sta::MinMax::max()));
+      sha.updateFloat(out_port->driveResistance());
+
+      const sta::TimingArcSetSeq arc_sets
+          = lib_cell->timingArcSets(in_port, out_port);
+      sha.updateVal(static_cast<uint64_t>(arc_sets.size()));
+      for (const sta::TimingArcSet* arc_set : arc_sets) {
+        const sta::TimingArcSeq& arcs = arc_set->arcs();
+        sha.updateVal(static_cast<uint64_t>(arcs.size()));
+        for (const sta::TimingArc* arc : arcs) {
+          sha.updateVal(static_cast<int32_t>(arc->fromEdge()->index()));
+          sha.updateVal(static_cast<int32_t>(arc->toEdge()->index()));
+          if (const auto* gate_model
+              = dynamic_cast<const sta::GateTableModel*>(arc->model())) {
+            sha.updateVal(uint8_t{1});
+            hashTableModel(sha, gate_model->delayModel());
+            hashTableModel(sha, gate_model->slewModel());
+          } else {
+            sha.updateVal(uint8_t{0});
+          }
+        }
+      }
+    } else {
+      sha.updateVal(uint8_t{0});
+    }
+
+    const sta::InternalPowerSeq& int_powers = lib_cell->internalPowers();
+    sha.updateVal(static_cast<uint64_t>(int_powers.size()));
+    for (const sta::InternalPower& pwr : int_powers) {
+      sha.updateStr(pwr.port() ? pwr.port()->name() : std::string());
+      sha.updateStr(pwr.relatedPort() ? pwr.relatedPort()->name()
+                                      : std::string());
+      hashTableModel(sha, pwr.model(sta::RiseFall::rise()).model());
+      hashTableModel(sha, pwr.model(sta::RiseFall::fall()).model());
+    }
+  }
+
+  return Sha256::toHex(sha.digest());
+}
+
+std::string TechChar::resolveCacheFilePath(const std::string& key_hex) const
+{
+  std::filesystem::path cache_dir;
+  if (const char* env_dir = std::getenv("OPENROAD_CTS_TECHCHAR_CACHE_DIR")) {
+    const std::string dir_str(env_dir);
+    if (dir_str.empty() || dir_str == "0" || dir_str == "off"
+        || dir_str == "OFF" || dir_str == "none" || dir_str == "NONE"
+        || dir_str == "false" || dir_str == "FALSE") {
+      return {};
+    }
+    cache_dir = dir_str;
+  } else if (const char* test_tmpdir = std::getenv("TEST_TMPDIR")) {
+    if (test_tmpdir[0] != '\0') {
+      cache_dir = std::filesystem::path(test_tmpdir) / "cts_techchar";
+    }
+  } else if (const char* xdg = std::getenv("XDG_CACHE_HOME")) {
+    if (xdg[0] != '\0') {
+      cache_dir = std::filesystem::path(xdg) / "openroad" / "cts_techchar";
+    }
+  } else if (const char* home = std::getenv("HOME")) {
+    if (home[0] != '\0') {
+      cache_dir = std::filesystem::path(home) / ".cache" / "openroad"
+                  / "cts_techchar";
+    }
+  }
+  if (cache_dir.empty()) {
+    return {};
+  }
+  return (cache_dir / ("techchar_" + key_hex + ".bin")).string();
+}
+
+bool TechChar::loadFromDiskCache(const std::string& cache_path,
+                                 const std::string& key_hex)
+{
+  std::ifstream ifs(cache_path, std::ios::binary | std::ios::ate);
+  if (!ifs.is_open()) {
+    return false;
+  }
+  const std::streamsize file_size = ifs.tellg();
+  if (file_size
+      < static_cast<std::streamsize>(sizeof(kTechCharCacheMagic) + 64 + 32)) {
+    return false;
+  }
+  ifs.seekg(0, std::ios::beg);
+  std::vector<uint8_t> buf(static_cast<size_t>(file_size));
+  if (!ifs.read(reinterpret_cast<char*>(buf.data()), file_size)) {
+    return false;
+  }
+
+  // Verify trailing SHA-256 over the entire payload.
+  const size_t payload_size = buf.size() - 32;
+  Sha256 sha;
+  sha.update(buf.data(), payload_size);
+  const auto computed_digest = sha.digest();
+  if (std::memcmp(computed_digest.data(), buf.data() + payload_size, 32) != 0) {
+    return false;
+  }
+
+  const uint8_t* cur = buf.data();
+  const uint8_t* end = buf.data() + payload_size;
+
+  if (std::memcmp(cur, kTechCharCacheMagic, sizeof(kTechCharCacheMagic)) != 0) {
+    return false;
+  }
+  cur += sizeof(kTechCharCacheMagic);
+
+  if (static_cast<size_t>(end - cur) < 64
+      || std::memcmp(cur, key_hex.data(), 64) != 0) {
+    return false;
+  }
+  cur += 64;
+
+  uint32_t length_unit = 0;
+  uint32_t length_unit_ratio = 0;
+  uint32_t min_seg_len = 0;
+  uint32_t max_seg_len = 0;
+  uint32_t min_cap = 0;
+  uint32_t max_cap = 0;
+  uint32_t min_slew = 0;
+  uint32_t max_slew = 0;
+  uint32_t actual_min_cap = 0;
+  uint32_t num_segments = 0;
+
+  if (!readPod(cur, end, length_unit) || !readPod(cur, end, length_unit_ratio)
+      || !readPod(cur, end, min_seg_len) || !readPod(cur, end, max_seg_len)
+      || !readPod(cur, end, min_cap) || !readPod(cur, end, max_cap)
+      || !readPod(cur, end, min_slew) || !readPod(cur, end, max_slew)
+      || !readPod(cur, end, actual_min_cap)
+      || !readPod(cur, end, num_segments)) {
+    return false;
+  }
+
+  wireSegments_.clear();
+  keyToWireSegments_.clear();
+
+  for (uint32_t s = 0; s < num_segments; ++s) {
+    uint8_t length = 0;
+    uint8_t load = 0;
+    uint8_t out_slew = 0;
+    uint8_t in_cap = 0;
+    uint8_t in_slew = 0;
+    double power = 0.0;
+    uint32_t delay = 0;
+    int32_t wl2_first = 0;
+    int32_t last_wl = 0;
+    uint32_t num_bufs = 0;
+
+    if (!readPod(cur, end, length) || !readPod(cur, end, load)
+        || !readPod(cur, end, out_slew) || !readPod(cur, end, in_cap)
+        || !readPod(cur, end, in_slew) || !readPod(cur, end, power)
+        || !readPod(cur, end, delay) || !readPod(cur, end, wl2_first)
+        || !readPod(cur, end, last_wl) || !readPod(cur, end, num_bufs)) {
+      wireSegments_.clear();
+      keyToWireSegments_.clear();
+      return false;
+    }
+
+    WireSegment& seg = createWireSegment(
+        length, load, out_slew, power, delay, in_cap, in_slew);
+    seg.setWl2FirstBuffer(wl2_first);
+    seg.setLastWl(last_wl);
+
+    for (uint32_t b = 0; b < num_bufs; ++b) {
+      double loc = 0.0;
+      uint32_t master_idx = 0;
+      if (!readPod(cur, end, loc) || !readPod(cur, end, master_idx)
+          || master_idx >= masterNames_.size()) {
+        wireSegments_.clear();
+        keyToWireSegments_.clear();
+        return false;
+      }
+      seg.addBuffer(loc);
+      seg.addBufferMaster(masterNames_[master_idx]);
+    }
+  }
+
+  if (cur != end) {
+    wireSegments_.clear();
+    keyToWireSegments_.clear();
+    return false;
+  }
+
+  lengthUnit_ = length_unit;
+  lengthUnitRatio_ = length_unit_ratio;
+  minSegmentLength_ = min_seg_len;
+  maxSegmentLength_ = max_seg_len;
+  minCapacitance_ = min_cap;
+  maxCapacitance_ = max_cap;
+  minSlew_ = min_slew;
+  maxSlew_ = max_slew;
+  actualMinInputCap_ = actual_min_cap;
+
+  reportCharacterizationBounds();
+  checkCharacterizationBounds();
+  return true;
+}
+
+void TechChar::saveToDiskCache(const std::string& cache_path,
+                               const std::string& key_hex) const
+{
+  std::error_code ec;
+  const std::filesystem::path target_path(cache_path);
+  std::filesystem::create_directories(target_path.parent_path(), ec);
+  if (ec) {
+    return;
+  }
+
+  std::unordered_map<std::string, uint32_t> name_to_idx;
+  name_to_idx.reserve(masterNames_.size());
+  for (uint32_t i = 0; i < static_cast<uint32_t>(masterNames_.size()); ++i) {
+    name_to_idx[masterNames_[i]] = i;
+  }
+
+  std::vector<uint8_t> payload;
+  payload.reserve(128 + wireSegments_.size() * 64);
+  writeBytes(payload, kTechCharCacheMagic, sizeof(kTechCharCacheMagic));
+  writeBytes(payload, key_hex.data(), 64);
+  writePod(payload, static_cast<uint32_t>(lengthUnit_));
+  writePod(payload, static_cast<uint32_t>(lengthUnitRatio_));
+  writePod(payload, static_cast<uint32_t>(minSegmentLength_));
+  writePod(payload, static_cast<uint32_t>(maxSegmentLength_));
+  writePod(payload, static_cast<uint32_t>(minCapacitance_));
+  writePod(payload, static_cast<uint32_t>(maxCapacitance_));
+  writePod(payload, static_cast<uint32_t>(minSlew_));
+  writePod(payload, static_cast<uint32_t>(maxSlew_));
+  writePod(payload, static_cast<uint32_t>(actualMinInputCap_));
+  writePod(payload, static_cast<uint32_t>(wireSegments_.size()));
+
+  for (const WireSegment& seg : wireSegments_) {
+    writePod(payload, seg.getLength());
+    writePod(payload, seg.getLoad());
+    writePod(payload, seg.getOutputSlew());
+    writePod(payload, seg.getInputCap());
+    writePod(payload, seg.getInputSlew());
+    writePod(payload, seg.getPower());
+    writePod(payload, static_cast<uint32_t>(seg.getDelay()));
+    writePod(payload, static_cast<int32_t>(seg.getWl2FirstBuffer()));
+    writePod(payload, static_cast<int32_t>(seg.getLastWl()));
+    const uint32_t num_bufs = seg.getNumBuffers();
+    writePod(payload, num_bufs);
+    for (uint32_t b = 0; b < num_bufs; ++b) {
+      writePod(payload, seg.getBufferLocation(b));
+      auto it = name_to_idx.find(seg.getBufferMaster(b));
+      if (it == name_to_idx.end()) {
+        return;
+      }
+      writePod(payload, it->second);
+    }
+  }
+
+  Sha256 sha;
+  sha.update(payload.data(), payload.size());
+  const auto digest = sha.digest();
+  writeBytes(payload, digest.data(), digest.size());
+
+  static std::atomic<uint64_t> tmp_seq{0};
+  const std::filesystem::path tmp_path(
+      cache_path + ".tmp." + std::to_string(getpid()) + "."
+      + std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed)));
+
+  {
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+      return;
+    }
+    ofs.write(reinterpret_cast<const char*>(payload.data()),
+              static_cast<std::streamsize>(payload.size()));
+    if (!ofs.good()) {
+      ofs.close();
+      std::filesystem::remove(tmp_path, ec);
+      return;
+    }
+  }
+  std::filesystem::rename(tmp_path, target_path, ec);
+  if (ec) {
+    std::filesystem::remove(tmp_path, ec);
+  }
+}
+
 void TechChar::create()
 {
   //
@@ -1851,12 +2530,61 @@ void TechChar::create()
   // whenever a "scratchpad" dbBlock and sta are created for characterizing
   // structures.
   //
-  bool is_hierarchical = db_network_->hasHierarchy();
+  const bool is_hierarchical = db_network_->hasHierarchy();
   if (is_hierarchical) {
     db_network_->disableHierarchy();
   }
   // Setup of the attributes required to run the characterization.
   initCharacterization();
+
+  // Check content-hashed disk cache before running scratch STA sweeps.
+  const std::string cache_key = computeCacheKeyHex();
+  const std::string cache_path = resolveCacheFilePath(cache_key);
+  if (!cache_path.empty() && loadFromDiskCache(cache_path, cache_key)) {
+    debugPrint(logger_,
+               CTS,
+               "tech char",
+               1,
+               "Loaded TechChar LUT from cache: {}",
+               cache_path);
+    if (logger_->debugCheck(CTS, "characterization", 3)) {
+      printCharacterization();
+      printSolution();
+    }
+    if (is_hierarchical) {
+      db_network_->setHierarchy();
+    }
+    return;
+  }
+
+  // Create scratch characterization block only on cache miss.
+  odb::dbBlock* block = db_->getChip()->getBlock();
+  const char* characterizationBlockName = "CharacterizationBlock";
+  if (auto char_block = block->findChild(characterizationBlockName)) {
+    odb::dbBlock::destroy(char_block);
+  }
+  charBlock_ = odb::dbBlock::create(block, characterizationBlockName);
+
+  // Pre-resolve buffer dbMasters and input pin capacitances once to avoid
+  // repeated string lookups and Liberty queries in the hot sweep loop.
+  std::vector<odb::dbMaster*> masterPtrs(masterNames_.size(), nullptr);
+  std::vector<float> masterInPinCaps(masterNames_.size(), 0.0f);
+  for (size_t m = 0; m < masterNames_.size(); ++m) {
+    masterPtrs[m] = db_->findMaster(masterNames_[m].c_str());
+    sta::LibertyCell* lib_cell
+        = db_network_->libertyCell(db_network_->dbToSta(masterPtrs[m]));
+    sta::LibertyPort* in_port
+        = lib_cell->findLibertyPort(charBufIn_->getName().c_str());
+    masterInPinCaps[m] = in_port->capacitance();
+  }
+
+  // Cache monotonic buffer configuration lists by number of buffers in chain.
+  std::vector<std::vector<std::vector<size_t>>> monotonicConfigsByDepth(6);
+  for (size_t depth = 1; depth < monotonicConfigsByDepth.size(); ++depth) {
+    generateMonotonicConfigs(
+        masterNames_.size(), depth, monotonicConfigsByDepth[depth]);
+  }
+
   int64_t topologiesCreated = 0;
   for (unsigned setupWirelength : wirelengthsToTest_) {
     // Creates the topologies for the current wirelength.
@@ -1870,14 +2598,14 @@ void TechChar::create()
     setParasitics(topologiesVector, setupWirelength);
     // For each topology...
     sta::Graph* graph = openStaChar_->ensureGraph();
+    const sta::SceneSeq charCorner1({charCorner_});
     int topoIndex = 0;
-    for (SolutionData solution : topologiesVector) {
+    for (SolutionData& solution : topologiesVector) {
       // clang-format off
       debugPrint(logger_, CTS, "tech char", 1, "*genrate combinations for "
                  "topology: {} of {}", topoIndex + 1, topologiesVector.size());
       // clang-format on
       topoIndex++;
-      // Gets the input and output port (as terms, pins and vertices).
       odb::dbBTerm* inBTerm = solution.inPort->getBTerm();
       odb::dbBTerm* outBTerm = solution.outPort->getBTerm();
       odb::dbNet* lastNet = solution.netVector.back();
@@ -1886,23 +2614,18 @@ void TechChar::create()
       sta::Vertex* outPinVert = graph->pinLoadVertex(outPin);
       sta::Vertex* inPinVert = graph->pinDrvrVertex(inPin);
 
-      // Gets the first pin of the last net. Needed to set a new parasitic
-      // (load) value.
       sta::Pin* firstPinLastNet = nullptr;
       if (lastNet->getBTerms().size() > 1) {
-        // Parasitics for purewire segment.
-        // First and last pin are already available.
         firstPinLastNet = inPin;
       } else {
-        // Parasitics for the end/start of a net. One Port and one
-        // instance pin.
         odb::dbITerm* netITerm = lastNet->get1stITerm();
         firstPinLastNet = db_network_->dbToSta(netITerm);
       }
 
-      float c1, c2, r1;
+      float c1 = 0.0f;
+      float c2 = 0.0f;
+      float r1 = 0.0f;
       bool piExists = false;
-      // Gets the parasitics that are currently used for the last net.
       openStaChar_->findPiElmore(firstPinLastNet,
                                  sta::RiseFall::rise(),
                                  sta::MinMax::max(),
@@ -1911,71 +2634,147 @@ void TechChar::create()
                                  c1,
                                  piExists);
 
-      // clang-format off
-      debugPrint(logger_, CTS, "tech char", 1, "*# bufs = {}; "
-                 "# nodes with buf = {}",
-                 masterNames_.size(), solution.instVector.size());
-      // clang-format on
-      // For each possible buffer combination (different sizes).
-      unsigned buffersCombinations
-          = getBufferingCombo(masterNames_.size(), solution.instVector.size());
-
-      if (buffersCombinations == 0) {
-        continue;
+      const size_t num_bufs = solution.instVector.size();
+      if (logger_->debugCheck(CTS, "tech char", 1)) {
+        // clang-format off
+        debugPrint(logger_, CTS, "tech char", 1, "*# bufs = {}; "
+                   "# nodes with buf = {}",
+                   masterNames_.size(), num_bufs);
+        // clang-format on
+        getBufferingCombo(masterNames_.size(), num_bufs);
+      }
+      // Pre-map each buffer instance index to its index in topologyDescriptor
+      // and pre-extract sta::Instance* pointers once per topology.
+      std::vector<sta::Instance*> instStaVec(num_bufs, nullptr);
+      std::vector<size_t> bufTopoIdx(num_bufs, 0);
+      if (!solution.isPureWire) {
+        for (size_t b = 0; b < num_bufs; ++b) {
+          instStaVec[b] = db_network_->dbToSta(solution.instVector[b]);
+          // Topology descriptor alternates wire, buffer, wire, buffer, ...
+          bufTopoIdx[b] = 2 * b + 1;
+        }
       }
 
-      do {
-        // For each possible load.
-        for (float load : loadsToTest_) {
-          // Sets the new parasitic of the last net (load added to last pin).
-          openStaChar_->makePiElmore(firstPinLastNet,
-                                     sta::RiseFall::rise(),
-                                     sta::MinMaxAll::all(),
-                                     c2,
-                                     r1,
-                                     c1 + load);
-          openStaChar_->setElmore(firstPinLastNet,
-                                  outPin,
-                                  sta::RiseFall::rise(),
-                                  sta::MinMaxAll::all(),
-                                  r1 * (c1 + c2 + load));
-          // For each possible input slew.
-          for (float inputslew : slewsToTest_) {
-            // Sets the slew on the input vertex.
-            // Here the new pattern is created (combination of load, buffers
-            // and slew values).
-            openStaChar_->setAnnotatedSlew(inPinVert,
-                                           charCorner_,
-                                           sta::MinMaxAll::all(),
-                                           sta::RiseFallBoth::riseFall(),
-                                           inputslew);
-            // Updates timing for the new pattern.
-            // The slew annotation (setAnnotatedSlew) and parasitic updates
-            // (makePiElmore/setElmore) above already mark the affected
-            // delays invalid incrementally, so a full arrivals
-            // invalidation is unnecessary: an incremental update
-            // (updateTiming(false)) recomputes exactly the affected cones
-            // and yields identical arrivals/slews.
+      const float first_wire_len
+          = solution.isPureWire
+                ? static_cast<float>(setupWirelength)
+                : static_cast<float>(solution.nodesWithoutBufVector[0]
+                                     * options_->getWireSegmentUnit());
+      const float first_wire_cap = first_wire_len * capPerDBU_;
+
+      std::vector<std::vector<size_t>> local_configs;
+      const std::vector<std::vector<size_t>>* configs = nullptr;
+      size_t num_combos = 1;
+      if (!solution.isPureWire) {
+        if (num_bufs < monotonicConfigsByDepth.size()) {
+          configs = &monotonicConfigsByDepth[num_bufs];
+        } else {
+          generateMonotonicConfigs(
+              masterNames_.size(), num_bufs, local_configs);
+          configs = &local_configs;
+        }
+        num_combos = configs->size();
+        if (num_combos == 0) {
+          continue;
+        }
+      }
+
+      for (size_t combo_idx = 0; combo_idx < num_combos; ++combo_idx) {
+        // Apply buffer masters for this monotonic combination.
+        float first_pin_cap = 0.0f;
+        if (!solution.isPureWire) {
+          const auto& cfg = (*configs)[combo_idx];
+          for (size_t b = 0; b < num_bufs; ++b) {
+            odb::dbMaster* new_master = masterPtrs[cfg[b]];
+            if (solution.instVector[b]->getMaster() != new_master) {
+              solution.instVector[b]->swapMaster(new_master);
+              solution.topologyDescriptor[bufTopoIdx[b]] = masterNames_[cfg[b]];
+            }
+          }
+          first_pin_cap = masterInPinCaps[cfg[0]];
+        }
+
+        // Swapping slews (outer) and loads (inner) preserves the exact entry
+        // order within each solutionMap_[CharKey] bucket (since load is part
+        // of CharKey), while allowing incremental updateTiming(false) and
+        // upstream buffer power (buf[0..B-2]) to be reused across all loads.
+        for (float inputslew : slewsToTest_) {
+          openStaChar_->setAnnotatedSlew(inPinVert,
+                                         charCorner_,
+                                         sta::MinMaxAll::all(),
+                                         sta::RiseFallBoth::riseFall(),
+                                         inputslew);
+          bool upstream_power_ready = false;
+          float upstream_power = 0.0f;
+
+          for (float load : loadsToTest_) {
+            openStaChar_->makePiElmore(firstPinLastNet,
+                                       sta::RiseFall::rise(),
+                                       sta::MinMaxAll::all(),
+                                       c2,
+                                       r1,
+                                       c1 + load);
+            openStaChar_->setElmore(firstPinLastNet,
+                                    outPin,
+                                    sta::RiseFall::rise(),
+                                    sta::MinMaxAll::all(),
+                                    r1 * (c1 + c2 + load));
+
             openStaChar_->updateTiming(false);
 
-            // Gets the results (delay, slew, power...) for the pattern.
-            ResultData results = computeTopologyResults(
-                solution, outPinVert, load, inputslew, setupWirelength);
+            ResultData results;
+            results.wirelength = setupWirelength;
+            results.topology = solution.topologyDescriptor;
+            results.isPureWire = solution.isPureWire;
+            results.load = load;
+            results.inSlew = inputslew;
 
-            // Appends the results to a map, grouping each result by
-            // wirelength, load, output slew and input cap.
+            float totalPower = 0.0f;
+            if (!solution.isPureWire) {
+              if (!upstream_power_ready) {
+                for (size_t b = 0; b + 1 < num_bufs; ++b) {
+                  sta::PowerResult instResults
+                      = openStaChar_->power(instStaVec[b], charCorner_);
+                  upstream_power = upstream_power + instResults.total();
+                }
+                upstream_power_ready = true;
+              }
+              sta::PowerResult lastResults
+                  = openStaChar_->power(instStaVec[num_bufs - 1], charCorner_);
+              totalPower = upstream_power + lastResults.total();
+            }
+            results.totalPower = totalPower;
+
+            const float incap = solution.isPureWire
+                                    ? (load + first_wire_cap)
+                                    : (first_pin_cap + first_wire_cap);
+            results.totalcap
+                = std::round(incap / charCapStepSize_) * charCapStepSize_;
+
+            results.pinArrival
+                = openStaChar_->arrival(outPinVert,
+                                        sta::RiseFallBoth::fall(),
+                                        charCorner1,
+                                        sta::MinMax::max());
+            const float pinRise = openStaChar_->slew(outPinVert,
+                                                     sta::RiseFallBoth::rise(),
+                                                     charCorner1,
+                                                     sta::MinMax::max());
+            const float pinFall = openStaChar_->slew(outPinVert,
+                                                     sta::RiseFallBoth::fall(),
+                                                     charCorner1,
+                                                     sta::MinMax::max());
+            results.pinSlew
+                = std::round((pinRise + pinFall) / 2 / charSlewStepSize_)
+                  * charSlewStepSize_;
+
             CharKey solutionKey;
             solutionKey.wirelength = results.wirelength;
             solutionKey.pinSlew = results.pinSlew;
             solutionKey.load = results.load;
             solutionKey.totalcap = results.totalcap;
-            if (solutionMap_.find(solutionKey) != solutionMap_.end()) {
-              solutionMap_[solutionKey].push_back(results);
-            } else {
-              std::vector<ResultData> resultGroup;
-              resultGroup.push_back(results);
-              solutionMap_[solutionKey] = std::move(resultGroup);
-            }
+            solutionMap_[solutionKey].push_back(std::move(results));
+
             topologiesCreated++;
             if (logger_->debugCheck(utl::CTS, "tech char", 1)
                 && topologiesCreated % 50000 == 0) {
@@ -1988,14 +2787,7 @@ void TechChar::create()
             }
           }
         }
-        // If the solution is not a pure-wire, update the buffer topologies.
-        if (!solution.isPureWire && buffersCombinations > 1) {
-          updateBufferTopologies(solution);
-        }
-        // For pure-wire solution buffersCombinations == 1, so it only runs
-        // once.
-        buffersCombinations--;
-      } while (buffersCombinations != 0);
+      }
     }
     openStaChar_.reset(nullptr);
   }
@@ -2007,11 +2799,15 @@ void TechChar::create()
   const std::vector<ResultData> convertedSolutions
       = characterizationPostProcess();
   compileLut(convertedSolutions);
+  if (!cache_path.empty()) {
+    saveToDiskCache(cache_path, cache_key);
+  }
   if (logger_->debugCheck(CTS, "characterization", 3)) {
     printCharacterization();
     printSolution();
   }
   odb::dbBlock::destroy(charBlock_);
+  charBlock_ = nullptr;
   if (is_hierarchical) {
     db_network_->setHierarchy();
   }

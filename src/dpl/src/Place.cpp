@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2018-2025, The OpenROAD Authors
 
+#include <omp.h>
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -382,40 +384,193 @@ void Opendp::place()
 
   int count = 0;
   total_moves_ = 0;
-  for (Node* cell : sorted_cells) {
-    if (iterative_debug_) {
-      count++;
-      logger_->report("Placing cell {}, multi-row: {}, count {}, %: {:.2f}",
-                      cell->name(),
-                      isMultiRow(cell),
-                      count,
-                      100.0 * count / sorted_cells.size());
-    }
 
-    const odb::Point pos_before = getDplLocation(cell);
-    bool diamond_move = diamondMove(cell);
-    bool rip_up_move = false;
+  const int num_threads = getNumThreads();
+  const int grid_w = grid_->getRowSiteCount().v;
+  const int grid_h = grid_->getRowCount().v;
+  const int drc_halo_x
+      = (drc_engine_ && drc_engine_->hasCellEdgeSpacingTable()) ? 32 : 16;
+  constexpr int kDrcHaloY = 2;
+  const int min_tile_w = std::max(128, 2 * drc_halo_x + 64);
+  constexpr int kMinTileH = 24;
+  const int nx = std::max(1, grid_w / min_tile_w);
+  const int ny = std::max(1, grid_h / kMinTileH);
 
-    if (!diamond_move) {
-      // TODO: this is non-deteministic due to std::set<Node*>,
-      // and experiments show no legalization for failed diamond searches.
-      // ripUpAndReplace() counts its own moves: it relocates the target cell
-      // plus every surrounding cell it rips up, and those neighbors were
-      // already placed (and counted) by an earlier iteration of this loop.
-      rip_up_move = ripUpAndReplace(cell);
-      if (!rip_up_move) {
-        failed_rip_up++;
+  const bool use_parallel = num_threads > 1 && debug_observer_ == nullptr
+                            && !iterative_debug_ && journal_ == nullptr
+                            && sorted_cells.size() >= 256 && (nx > 1 || ny > 1);
+
+  if (use_parallel) {
+    const int tile_w = (nx > 1) ? ((grid_w + nx - 1) / nx) : grid_w;
+    const int tile_h = (ny > 1) ? ((grid_h + ny - 1) / ny) : grid_h;
+    const int half_w = tile_w / 2;
+    const int half_h = tile_h / 2;
+
+    std::vector<Node*> multi_row_cells;
+    std::vector<std::vector<Node*>> tile_cells(static_cast<size_t>(nx) * ny);
+    std::vector<Node*> overflow_cells;
+
+    for (Node* cell : sorted_cells) {
+      if (isMultiRow(cell)) {
+        multi_row_cells.push_back(cell);
+        continue;
       }
-    } else if (getDplLocation(cell) != pos_before) {
-      total_moves_++;
+      const GridPt init = legalGridPt(cell, false);
+      const int cell_w = grid_->gridPaddedWidth(cell).v;
+      const int tx = std::clamp(init.x.v / tile_w, 0, nx - 1);
+      const int ty = std::clamp(init.y.v / tile_h, 0, ny - 1);
+      const int safe_x_min
+          = (nx > 1) ? std::max(0, tx * tile_w - half_w + drc_halo_x) : 0;
+      const int safe_x_max
+          = (nx > 1)
+                ? std::min(grid_w - 1,
+                           (tx + 1) * tile_w + half_w - drc_halo_x - cell_w)
+                : (grid_w - 1);
+      const int safe_y_min
+          = (ny > 1) ? std::max(0, ty * tile_h - half_h + kDrcHaloY) : 0;
+      const int safe_y_max
+          = (ny > 1) ? std::min(grid_h - 1,
+                                (ty + 1) * tile_h + half_h - kDrcHaloY - 1)
+                     : (grid_h - 1);
+      if (init.x.v >= safe_x_min && init.x.v <= safe_x_max
+          && init.y.v >= safe_y_min && init.y.v <= safe_y_max) {
+        tile_cells[static_cast<size_t>(ty) * nx + tx].push_back(cell);
+      } else {
+        overflow_cells.push_back(cell);
+      }
     }
-    diamond_move == 1 ? success_diamond_move++ : failed_diamond_move++;
 
-    if (iterative_debug_) {
-      odb::Point final_location = getDplLocation(cell);
-      float len = odb::Point::squaredDistance(pos_before, final_location);
-      if (len > 0) {
-        report_placement(cell, diamond_move, rip_up_move);
+    auto place_serial_cell = [&](Node* cell) {
+      const odb::Point pos_before = getDplLocation(cell);
+      const bool diamond_move = diamondMove(cell);
+      if (!diamond_move) {
+        const bool rip_up_move = ripUpAndReplace(cell);
+        if (!rip_up_move) {
+          failed_rip_up++;
+        }
+        failed_diamond_move++;
+      } else {
+        if (getDplLocation(cell) != pos_before) {
+          total_moves_++;
+        }
+        success_diamond_move++;
+      }
+    };
+
+    // Place multi-row cells first sequentially (matching CellPlaceOrderLess).
+    for (Node* cell : multi_row_cells) {
+      place_serial_cell(cell);
+    }
+
+    // Deterministic 4-color checkerboard parallel placement for single-row
+    // cells whose search stays strictly inside their tile's exclusive halo.
+    std::vector<std::vector<Node*>> tile_failed(static_cast<size_t>(nx) * ny);
+    for (int cy = 0; cy < (ny > 1 ? 2 : 1); ++cy) {
+      for (int cx = 0; cx < (nx > 1 ? 2 : 1); ++cx) {
+        std::vector<int> color_tiles;
+        for (int ty = cy; ty < ny; ty += 2) {
+          for (int tx = cx; tx < nx; tx += 2) {
+            const int tid = ty * nx + tx;
+            if (!tile_cells[tid].empty()) {
+              color_tiles.push_back(tid);
+            }
+          }
+        }
+        int color_moves = 0;
+        int color_success = 0;
+#pragma omp parallel for schedule(dynamic, 1) num_threads(num_threads) \
+    reduction(+ : color_moves, color_success) if (color_tiles.size() >= 2)
+        for (int t = 0; t < static_cast<int>(color_tiles.size()); ++t) {
+          const int tid = color_tiles[t];
+          const int tx = tid % nx;
+          const int ty = tid / nx;
+          const int base_x_min
+              = (nx > 1) ? std::max(0, tx * tile_w - half_w + drc_halo_x) : 0;
+          const int base_x_max
+              = (nx > 1) ? std::min(grid_w - 1,
+                                    (tx + 1) * tile_w + half_w - drc_halo_x)
+                         : (grid_w - 1);
+          const int safe_y_min
+              = (ny > 1) ? std::max(0, ty * tile_h - half_h + kDrcHaloY) : 0;
+          const int safe_y_max
+              = (ny > 1) ? std::min(grid_h - 1,
+                                    (ty + 1) * tile_h + half_h - kDrcHaloY - 1)
+                         : (grid_h - 1);
+
+          for (Node* cell : tile_cells[tid]) {
+            const odb::Point pos_before = getDplLocation(cell);
+            const GridPt init = legalGridPt(cell, false);
+            const int cell_w = grid_->gridPaddedWidth(cell).v;
+            const int safe_x_max = std::max(base_x_min, base_x_max - cell_w);
+            const PixelPt pixel_pt = diamondSearchBounded(cell,
+                                                          init.x,
+                                                          init.y,
+                                                          GridX{base_x_min},
+                                                          GridX{safe_x_max},
+                                                          GridY{safe_y_min},
+                                                          GridY{safe_y_max});
+            if (pixel_pt.pixel) {
+              placeCell(cell, pixel_pt.x, pixel_pt.y);
+              if (getDplLocation(cell) != pos_before) {
+                color_moves++;
+              }
+              color_success++;
+            } else {
+              tile_failed[tid].push_back(cell);
+            }
+          }
+        }
+        total_moves_ += color_moves;
+        success_diamond_move += color_success;
+      }
+    }
+
+    // Deterministically place any cells that could not fit inside their local
+    // bounded tile box using full unbounded diamondMove + ripUpAndReplace.
+    for (int tid = 0; tid < nx * ny; ++tid) {
+      for (Node* cell : tile_failed[tid]) {
+        place_serial_cell(cell);
+      }
+    }
+    for (Node* cell : overflow_cells) {
+      place_serial_cell(cell);
+    }
+  } else {
+    for (Node* cell : sorted_cells) {
+      if (iterative_debug_) {
+        count++;
+        logger_->report("Placing cell {}, multi-row: {}, count {}, %: {:.2f}",
+                        cell->name(),
+                        isMultiRow(cell),
+                        count,
+                        100.0 * count / sorted_cells.size());
+      }
+
+      const odb::Point pos_before = getDplLocation(cell);
+      bool diamond_move = diamondMove(cell);
+      bool rip_up_move = false;
+
+      if (!diamond_move) {
+        // TODO: this is non-deteministic due to std::set<Node*>,
+        // and experiments show no legalization for failed diamond searches.
+        // ripUpAndReplace() counts its own moves: it relocates the target cell
+        // plus every surrounding cell it rips up, and those neighbors were
+        // already placed (and counted) by an earlier iteration of this loop.
+        rip_up_move = ripUpAndReplace(cell);
+        if (!rip_up_move) {
+          failed_rip_up++;
+        }
+      } else if (getDplLocation(cell) != pos_before) {
+        total_moves_++;
+      }
+      diamond_move == 1 ? success_diamond_move++ : failed_diamond_move++;
+
+      if (iterative_debug_) {
+        odb::Point final_location = getDplLocation(cell);
+        float len = odb::Point::squaredDistance(pos_before, final_location);
+        if (len > 0) {
+          report_placement(cell, diamond_move, rip_up_move);
+        }
       }
     }
   }
@@ -861,6 +1016,23 @@ PixelPt Opendp::diamondSearch(const Node* cell,
                               const GridX x,
                               const GridY y) const
 {
+  return diamondSearchBounded(cell,
+                              x,
+                              y,
+                              GridX{0},
+                              grid_->getRowSiteCount(),
+                              GridY{0},
+                              grid_->getRowCount());
+}
+
+PixelPt Opendp::diamondSearchBounded(const Node* cell,
+                                     const GridX x,
+                                     const GridY y,
+                                     const GridX bound_x_min,
+                                     const GridX bound_x_max,
+                                     const GridY bound_y_min,
+                                     const GridY bound_y_max) const
+{
   if (debug_observer_) {
     debug_observer_->clearDiamondSearch(cell);
   }
@@ -884,11 +1056,11 @@ PixelPt Opendp::diamondSearch(const Node* cell,
     y_max = max.y;
   }
 
-  // Clip limits to grid bounds.
-  x_min = max(GridX{0}, x_min);
-  y_min = max(GridY{0}, y_min);
-  x_max = min(grid_->getRowSiteCount(), x_max);
-  y_max = min(grid_->getRowCount(), y_max);
+  // Clip limits to grid and caller-supplied tile bounds.
+  x_min = max(max(GridX{0}, bound_x_min), x_min);
+  y_min = max(max(GridY{0}, bound_y_min), y_min);
+  x_max = min(min(grid_->getRowSiteCount(), bound_x_max), x_max);
+  y_max = min(min(grid_->getRowCount(), bound_y_max), y_max);
   debugPrint(logger_,
              DPL,
              "place",

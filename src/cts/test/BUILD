@@ -310,6 +310,18 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "TestTechCharCache",
+    srcs = ["cpp/TestTechCharCache.cc"],
+    deps = [
+        "//src/cts:cts_impl",
+        "//src/odb/src/db",
+        "//src/tst:integrated_fixture",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
 py_test(
     name = "cts_man_tcl_check",
     srcs = ["cts_man_tcl_check.py"],

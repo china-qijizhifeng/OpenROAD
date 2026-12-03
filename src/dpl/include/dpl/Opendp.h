@@ -172,6 +172,12 @@ class Opendp
   }
   void setExtraDplEnabled(bool enabled) { extra_dpl_enabled_ = enabled; }
   bool isExtraDplEnabled() const { return extra_dpl_enabled_; }
+  void setNumThreads(int num_threads) { num_threads_ = num_threads; }
+  void setThreadCountProvider(std::function<int()> provider)
+  {
+    thread_count_provider_ = std::move(provider);
+  }
+  int getNumThreads() const;
 
   // Place decap cells
   void addDecapMaster(odb::dbMaster* decap_master, double decap_cap);
@@ -252,6 +258,13 @@ class Opendp
   static bool isInside(const odb::Rect& cell, const odb::Rect& box);
   bool isInside(const Node* cell, const odb::Rect& rect) const;
   PixelPt diamondSearch(const Node* cell, GridX x, GridY y) const;
+  PixelPt diamondSearchBounded(const Node* cell,
+                               GridX x,
+                               GridY y,
+                               GridX bound_x_min,
+                               GridX bound_x_max,
+                               GridY bound_y_min,
+                               GridY bound_y_max) const;
   int calcDist(GridPt p0, GridPt p1) const;
   bool canBePlaced(const Node* cell, GridX bin_x, GridY bin_y) const;
   bool checkRegionOverlap(const Node* cell,
@@ -454,6 +467,8 @@ class Opendp
   static constexpr int rand_seed_ = 777;
   GlobalSwapParams global_swap_params_;
   bool extra_dpl_enabled_ = false;
+  int num_threads_ = 0;
+  std::function<int()> thread_count_provider_;
 };
 
 int divRound(int dividend, int divisor);

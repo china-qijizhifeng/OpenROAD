@@ -17,12 +17,14 @@
 
 #include "detailed_mis.h"
 
+#include <omp.h>
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <deque>
 #include <limits>
 #include <map>
 #include <queue>
@@ -38,12 +40,9 @@
 #include "infrastructure/detailed_segment.h"
 #include "infrastructure/network.h"
 #include "lemon/core.h"
-#include "lemon/cost_scaling.h"
-#include "lemon/cycle_canceling.h"
 #include "lemon/list_graph.h"
 #include "lemon/network_simplex.h"
 #include "lemon/preflow.h"
-#include "lemon/smart_graph.h"
 #include "odb/geom.h"
 #include "util/color.h"
 #include "util/journal.h"
@@ -54,13 +53,108 @@ using utl::DPL;
 
 namespace dpl {
 
+namespace {
+
+constexpr int kSmallLapLimit = 32;
+constexpr int64_t kForbiddenLapCost = int64_t{1} << 50;
+
+struct OtherPinBox
+{
+  int other_xmin;
+  int other_xmax;
+  int other_ymin;
+  int other_ymax;
+  int self_ox_min;
+  int self_ox_max;
+  int self_oy_min;
+  int self_oy_max;
+};
+
+bool solveLapHungarianImpl(const int n,
+                           const int64_t* cost,
+                           const int64_t forbidden_cost,
+                           int64_t* u,
+                           int64_t* v,
+                           int64_t* minv,
+                           int* p,
+                           int* way,
+                           uint8_t* used,
+                           std::vector<int>& assign)
+{
+  constexpr int64_t kInf = std::numeric_limits<int64_t>::max();
+  std::fill(u, u + n + 1, int64_t{0});
+  std::fill(v, v + n + 1, int64_t{0});
+  std::fill(p, p + n + 1, 0);
+  std::fill(way, way + n + 1, 0);
+
+  for (int i = 1; i <= n; ++i) {
+    p[0] = i;
+    int j0 = 0;
+    std::fill(minv + 1, minv + n + 1, kInf);
+    std::fill(used, used + n + 1, uint8_t{0});
+    do {
+      used[j0] = 1;
+      const int i0 = p[j0];
+      int64_t delta = kInf;
+      int j1 = 0;
+      const int64_t* row = cost + static_cast<size_t>(i0 - 1) * n;
+      for (int j = 1; j <= n; ++j) {
+        if (!used[j]) {
+          const int64_t cur = row[j - 1] - u[i0] - v[j];
+          if (cur < minv[j]) {
+            minv[j] = cur;
+            way[j] = j0;
+          }
+          if (minv[j] < delta) {
+            delta = minv[j];
+            j1 = j;
+          }
+        }
+      }
+      for (int j = 0; j <= n; ++j) {
+        if (used[j]) {
+          u[p[j]] += delta;
+          v[j] -= delta;
+        } else {
+          minv[j] -= delta;
+        }
+      }
+      j0 = j1;
+    } while (p[j0] != 0);
+
+    do {
+      const int j1 = way[j0];
+      p[j0] = p[j1];
+      j0 = j1;
+    } while (j0 != 0);
+  }
+
+  assign.assign(n, -1);
+  for (int j = 1; j <= n; ++j) {
+    const int i = p[j] - 1;
+    if (i < 0 || i >= n) {
+      return false;
+    }
+    assign[i] = j - 1;
+  }
+  for (int i = 0; i < n; ++i) {
+    if (assign[i] < 0
+        || cost[static_cast<size_t>(i) * n + assign[i]] >= forbidden_cost) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 ////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////
 struct DetailedMis::Bucket
 {
   void clear() { nodes.clear(); }
 
-  std::deque<Node*> nodes;
+  std::vector<Node*> nodes;
   double xmin = 0.0;
   double xmax = 0.0;
   double ymin = 0.0;
@@ -69,6 +163,57 @@ struct DetailedMis::Bucket
   int j = 0;
   int travId = 0;
 };
+
+////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////
+bool DetailedMis::solveLapHungarian(const int n,
+                                    const int64_t* cost,
+                                    const int64_t forbidden_cost,
+                                    std::vector<int>& assign)
+{
+  if (n <= 0) {
+    assign.clear();
+    return true;
+  }
+  if (n == 1) {
+    assign.assign(1, 0);
+    return cost[0] < forbidden_cost;
+  }
+  if (n <= kSmallLapLimit) {
+    std::array<int64_t, kSmallLapLimit + 1> u{};
+    std::array<int64_t, kSmallLapLimit + 1> v{};
+    std::array<int64_t, kSmallLapLimit + 1> minv{};
+    std::array<int, kSmallLapLimit + 1> p{};
+    std::array<int, kSmallLapLimit + 1> way{};
+    std::array<uint8_t, kSmallLapLimit + 1> used{};
+    return solveLapHungarianImpl(n,
+                                 cost,
+                                 forbidden_cost,
+                                 u.data(),
+                                 v.data(),
+                                 minv.data(),
+                                 p.data(),
+                                 way.data(),
+                                 used.data(),
+                                 assign);
+  }
+  std::vector<int64_t> u(n + 1, 0);
+  std::vector<int64_t> v(n + 1, 0);
+  std::vector<int64_t> minv(n + 1, 0);
+  std::vector<int> p(n + 1, 0);
+  std::vector<int> way(n + 1, 0);
+  std::vector<uint8_t> used(n + 1, 0);
+  return solveLapHungarianImpl(n,
+                               cost,
+                               forbidden_cost,
+                               u.data(),
+                               v.data(),
+                               minv.data(),
+                               p.data(),
+                               way.data(),
+                               used.data(),
+                               assign);
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////
@@ -212,37 +357,102 @@ void DetailedMis::place()
   // Populate the grid.  Used for searching.
   populateGrid();
 
-  timesUsed_.resize(network_->getNumNodes());
-  std::ranges::fill(timesUsed_, 0);
+  const int num_nodes = network_->getNumNodes();
+  timesUsed_.assign(num_nodes, 0);
 
-  // Select candidates and solve matching problem.  Note that we need to do
-  // something to make this more efficient, otherwise we will solve way too
-  // many problems for larger circuits.  I think one effective idea is to
-  // keep track of how many problems a candidate cell has been involved in;
-  // if it has been involved is >= a certain number of problems, it has "had
-  // some chance" to be moved, so skip it.
   mgrPtr_->shuffle(candidates_);
-  for (Node* ndi : candidates_) {  // Pick a candidate as a seed.
-    // Skip seed if it has been used already.
-    if (timesUsed_[ndi->getId()] >= maxTimesUsed_) {
+
+  const int num_threads = mgrPtr_->getNumThreads();
+  if (num_threads <= 1) {
+    for (Node* ndi : candidates_) {
+      if (timesUsed_[ndi->getId()] >= maxTimesUsed_) {
+        continue;
+      }
+      if (!gatherNeighbours(ndi)) {
+        continue;
+      }
+      solveMatch();
+      for (const Node* ndj : neighbours_) {
+        ++timesUsed_[ndj->getId()];
+      }
+    }
+    return;
+  }
+
+  // Parallel independent-set wave execution:
+  // Partition shuffled candidates by color class (or a single class when
+  // useSameColor_ is false for displacement). Within each color class, cells
+  // share no evaluated nets, so spatially/cell-disjoint neighborhoods can
+  // build cost matrices and solve LAPs concurrently via OpenMP, then commit
+  // moves deterministically in wave index order.
+  const int color_buckets = useSameColor_ ? std::max(1, numColors_) : 1;
+  std::vector<std::vector<Node*>> by_color(color_buckets);
+  for (Node* ndi : candidates_) {
+    const int c = useSameColor_ ? colors_[ndi->getId()] : 0;
+    if (c >= 0 && c < color_buckets) {
+      by_color[c].push_back(ndi);
+    }
+  }
+
+  struct Subproblem
+  {
+    std::vector<Node*> nodes;
+    std::vector<std::pair<DbuX, DbuY>> pos;
+  };
+
+  std::vector<int> used_in_wave(num_nodes, 0);
+  int wave_id = 0;
+  std::vector<Subproblem> wave;
+  std::vector<std::vector<int>> assignments;
+
+  for (int c = 0; c < color_buckets; ++c) {
+    const auto& color_nodes = by_color[c];
+    if (color_nodes.size() <= 1) {
       continue;
     }
+    while (true) {
+      ++wave_id;
+      wave.clear();
 
-    // Get other cells within the vicinity.
-    if (!gatherNeighbours(ndi)) {
-      continue;
+      for (Node* ndi : color_nodes) {
+        const int id = ndi->getId();
+        if (timesUsed_[id] >= maxTimesUsed_ || used_in_wave[id] == wave_id) {
+          continue;
+        }
+        Subproblem sub;
+        if (!gatherNeighboursFiltered(ndi, wave_id, used_in_wave, sub.nodes)
+            || sub.nodes.size() <= 1) {
+          continue;
+        }
+        sub.pos.resize(sub.nodes.size());
+        for (size_t k = 0; k < sub.nodes.size(); ++k) {
+          Node* ndj = sub.nodes[k];
+          used_in_wave[ndj->getId()] = wave_id;
+          sub.pos[k] = std::make_pair(ndj->getLeft(), ndj->getBottom());
+        }
+        wave.push_back(std::move(sub));
+      }
+
+      if (wave.empty()) {
+        break;
+      }
+
+      assignments.assign(wave.size(), {});
+#pragma omp parallel for schedule(dynamic, 2) \
+    num_threads(num_threads) if (wave.size() >= 4)
+      for (int w = 0; w < static_cast<int>(wave.size()); ++w) {
+        computeMatchAssignment(wave[w].nodes, wave[w].pos, assignments[w]);
+      }
+
+      // Deterministic sequential application preserves Grid/Segment/DRC
+      // invariants identically regardless of thread scheduling.
+      for (size_t w = 0; w < wave.size(); ++w) {
+        applyMatchAssignment(wave[w].nodes, wave[w].pos, assignments[w]);
+        for (const Node* ndj : wave[w].nodes) {
+          ++timesUsed_[ndj->getId()];
+        }
+      }
     }
-
-    // Solve the flow.
-    solveMatch();
-
-    // Increment times each node has been used.
-    for (const Node* ndj : neighbours_) {
-      ++timesUsed_[ndj->getId()];
-    }
-
-    // Update grid?  Or, do we need to even bother?
-    ;
   }
 }
 
@@ -307,6 +517,7 @@ void DetailedMis::colorCells()
 
   // The actual coloring.
   gr.greedyColoring();
+  numColors_ = gr.getNumColors();
 
   for (int i = 0; i < network_->getNumNodes(); i++) {
     const Node* ndi = network_->getNode(i);
@@ -384,7 +595,7 @@ void DetailedMis::populateGrid()
   const double ymin = arch_->getMinY().v;
 
   // Insert cells into the constructed grid.
-  cellToBinMap_.clear();
+  cellToBin_.assign(network_->getNumNodes(), nullptr);
   for (Node* ndi : candidates_) {
     const double y = ndi->getBottom().v + 0.5 * ndi->getHeight().v;
     const double x = ndi->getLeft().v + 0.5 * ndi->getWidth().v;
@@ -393,7 +604,7 @@ void DetailedMis::populateGrid()
     const int i = std::max(std::min((int) ((x - xmin) / stepX_), dimW_ - 1), 0);
 
     grid_[i][j]->nodes.push_back(ndi);
-    cellToBinMap_[ndi] = grid_[i][j];
+    cellToBin_[ndi->getId()] = grid_[i][j];
   }
 }
 
@@ -416,23 +627,34 @@ void DetailedMis::clearGrid()
 //////////////////////////////////////////////////////////////////////////////////
 bool DetailedMis::gatherNeighbours(Node* ndi)
 {
+  static const std::vector<int> kNoFilter;
+  return gatherNeighboursFiltered(ndi, 0, kNoFilter, neighbours_);
+}
+
+//////////////////////////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////
+bool DetailedMis::gatherNeighboursFiltered(Node* ndi,
+                                           const int wave_id,
+                                           const std::vector<int>& used_in_wave,
+                                           std::vector<Node*>& out_neighbours)
+{
   const double singleRowHeight = arch_->getRow(0)->getHeight().v;
 
-  neighbours_.clear();
-  neighbours_.push_back(ndi);
+  out_neighbours.clear();
+  out_neighbours.push_back(ndi);
 
-  // Scan the grid structure gathering up cells which are compatible with the
-  // current cell.
-
-  auto it = cellToBinMap_.find(ndi);
-  if (it == cellToBinMap_.end()) {
+  const int ndi_id = ndi->getId();
+  if (ndi_id < 0 || ndi_id >= static_cast<int>(cellToBin_.size())
+      || cellToBin_[ndi_id] == nullptr) {
     return false;
   }
 
   const int spanned_i = std::lround(ndi->getHeight().v / singleRowHeight);
+  const int ndi_color = colors_[ndi_id];
+  const bool filter_wave = (wave_id != 0 && !used_in_wave.empty());
 
   std::queue<Bucket*> Q;
-  Q.push(it->second);
+  Q.push(cellToBin_[ndi_id]);
   ++traversal_;
   while (!Q.empty()) {
     Bucket* currPtr = Q.front();
@@ -446,17 +668,16 @@ bool DetailedMis::gatherNeighbours(Node* ndi)
     // Scan all the cells in this bucket.  If they are compatible with the
     // original cell, then add them to the neighbour list.
     for (Node* ndj : currPtr->nodes) {
-      // Check to make sure the cell is not the original, that they have
-      // the same region, that they have the same size (if applicable),
-      // and that they have the same color (if applicable).
-
-      // diff nodes
       if (ndj == ndi) {
+        continue;
+      }
+      const int ndj_id = ndj->getId();
+      if (filter_wave && used_in_wave[ndj_id] == wave_id) {
         continue;
       }
 
       // Must be the same color to avoid sharing nets.
-      if (useSameColor_ && colors_[ndi->getId()] != colors_[ndj->getId()]) {
+      if (useSameColor_ && ndi_color != colors_[ndj_id]) {
         continue;
       }
 
@@ -479,11 +700,10 @@ bool DetailedMis::gatherNeighbours(Node* ndi)
         continue;
       }
 
-      // If compatible, include this current cell.
-      neighbours_.push_back(ndj);
+      out_neighbours.push_back(ndj);
     }
 
-    if (neighbours_.size() >= maxProblemSize_) {
+    if (static_cast<int>(out_neighbours.size()) >= maxProblemSize_) {
       break;
     }
 
@@ -512,119 +732,151 @@ void DetailedMis::solveMatch()
     return;
   }
   const std::vector<Node*>& nodes = neighbours_;
-
-  const int nNodes = (int) nodes.size();
-  const int nSpots = (int) nodes.size();
+  const int nNodes = static_cast<int>(nodes.size());
+  const int nSpots = nNodes;
 
   // Original position of cells.
   std::vector<std::pair<DbuX, DbuY>> pos(nNodes);
   // Original segment assignment of cells.
   std::vector<std::vector<DetailedSeg*>> seg(nNodes);
-  for (size_t i = 0; i < nodes.size(); i++) {
+  for (int i = 0; i < nNodes; ++i) {
     Node* ndi = nodes[i];
-
     pos[i] = std::make_pair(ndi->getLeft(), ndi->getBottom());
-    seg[i] = mgrPtr_->getReverseCellToSegs(ndi->getId());  // copy!
+    seg[i] = mgrPtr_->getReverseCellToSegs(ndi->getId());
   }
 
   lemon::ListDigraph g;
-  std::vector<lemon::ListDigraph::Node> nodeForCell;
-  std::vector<lemon::ListDigraph::Node> nodeForSpot;
-  nodeForCell.resize(nNodes);
-  nodeForSpot.resize(nNodes);
-  for (size_t i = 0; i < nodes.size(); i++) {
+  std::vector<lemon::ListDigraph::Node> nodeForCell(nNodes);
+  std::vector<lemon::ListDigraph::Node> nodeForSpot(nNodes);
+  for (int i = 0; i < nNodes; ++i) {
     nodeForCell[i] = g.addNode();
     nodeForSpot[i] = g.addNode();
   }
   lemon::ListDigraph::Node supplyNode = g.addNode();
   lemon::ListDigraph::Node demandNode = g.addNode();
 
-  // Hook up the graph.
-  lemon::ListDigraph::ArcMap<int> l_i(g);  // Lower bound on flow.
-  lemon::ListDigraph::ArcMap<int> u_i(g);  // Upper bound on flow.
-  lemon::ListDigraph::ArcMap<int> c_i(g);  // Cost of flow.
-
+  lemon::ListDigraph::ArcMap<int> l_i(g);
+  lemon::ListDigraph::ArcMap<int> u_i(g);
+  lemon::ListDigraph::ArcMap<int> c_i(g);
   std::map<lemon::ListDigraph::Arc, std::pair<int, int>> reverseMap;
 
-  double icost;
-  for (int i = 0; i < nNodes; i++) {
-    // Supply to node.
+  std::vector<OtherPinBox> edge_boxes;
+  constexpr int kIntMax = std::numeric_limits<int>::max();
+  constexpr int kIntMin = std::numeric_limits<int>::min();
+  const int max_disp_x = mgrPtr_->getMaxDisplacementX();
+  const int max_disp_y = mgrPtr_->getMaxDisplacementY();
+
+  for (int i = 0; i < nNodes; ++i) {
     lemon::ListDigraph::Arc arc_sv = g.addArc(supplyNode, nodeForCell[i]);
     l_i[arc_sv] = 0;
     u_i[arc_sv] = 1;
     c_i[arc_sv] = 0;
 
-    // Spot to demand.
     lemon::ListDigraph::Arc arc_vt = g.addArc(nodeForSpot[i], demandNode);
     l_i[arc_vt] = 0;
     u_i[arc_vt] = 1;
     c_i[arc_vt] = 0;
 
-    // Nodes to spots.
     const Node* ndi = nodes[i];
-    for (int j = 0; j < nSpots; j++) {
-      // Determine the cost of assigning cell "ndi" to the
-      // current position.  Note that we might want to
-      // skip this location if it violates the maximum
-      // displacement limit. We _never_ prevent a cell
-      // from being assigned to its original position as
-      // this guarantees a solution!
-      if (i != j) {
-        const DbuX dx = abs(pos[j].first - ndi->getOrigLeft());
-        if (dx > mgrPtr_->getMaxDisplacementX()) {
+    const int half_w = ndi->getWidth().v / 2;
+    const int half_h = ndi->getHeight().v / 2;
+    const int orig_left = ndi->getOrigLeft().v;
+    const int orig_bot = ndi->getOrigBottom().v;
+
+    if (obj_ == DetailedMis::Hpwl) {
+      edge_boxes.clear();
+      const int num_node_pins = ndi->getNumPins();
+      edge_boxes.reserve(num_node_pins);
+      for (int pi = 0; pi < num_node_pins; ++pi) {
+        const Edge* edi = ndi->getPins()[pi]->getEdge();
+        const int npins = edi->getNumPins();
+        if (npins <= 1 || npins > skipEdgesLargerThanThis_) {
           continue;
         }
-        const DbuY dy = abs(pos[j].second - ndi->getOrigBottom());
-        if (dy > mgrPtr_->getMaxDisplacementY()) {
+        OtherPinBox ob{kIntMax,
+                       kIntMin,
+                       kIntMax,
+                       kIntMin,
+                       kIntMax,
+                       kIntMin,
+                       kIntMax,
+                       kIntMin};
+        for (int pj = 0; pj < npins; ++pj) {
+          const Pin* pinj = edi->getPins()[pj];
+          const Node* ndj = pinj->getNode();
+          if (ndj == ndi) {
+            const int ox = pinj->getOffsetX().v;
+            const int oy = pinj->getOffsetY().v;
+            ob.self_ox_min = std::min(ob.self_ox_min, ox);
+            ob.self_ox_max = std::max(ob.self_ox_max, ox);
+            ob.self_oy_min = std::min(ob.self_oy_min, oy);
+            ob.self_oy_max = std::max(ob.self_oy_max, oy);
+          } else {
+            const int x = ndj->getCenterX().v + pinj->getOffsetX().v;
+            const int y = ndj->getCenterY().v + pinj->getOffsetY().v;
+            ob.other_xmin = std::min(ob.other_xmin, x);
+            ob.other_xmax = std::max(ob.other_xmax, x);
+            ob.other_ymin = std::min(ob.other_ymin, y);
+            ob.other_ymax = std::max(ob.other_ymax, y);
+          }
+        }
+        edge_boxes.push_back(ob);
+      }
+    }
+
+    for (int j = 0; j < nSpots; ++j) {
+      if (i != j) {
+        if (std::abs(pos[j].first.v - orig_left) > max_disp_x) {
+          continue;
+        }
+        if (std::abs(pos[j].second.v - orig_bot) > max_disp_y) {
           continue;
         }
       }
 
-      // Okay to assign the cell to this location.
+      uint64_t icost = 0;
       if (obj_ == DetailedMis::Hpwl) {
-        icost = getHpwl(ndi,
-                        pos[j].first + ndi->getWidth() / 2,
-                        pos[j].second + ndi->getHeight() / 2);
+        const int xi = pos[j].first.v + half_w;
+        const int yi = pos[j].second.v + half_h;
+        for (const OtherPinBox& ob : edge_boxes) {
+          const int xmin = std::min(ob.other_xmin, xi + ob.self_ox_min);
+          const int xmax = std::max(ob.other_xmax, xi + ob.self_ox_max);
+          const int ymin = std::min(ob.other_ymin, yi + ob.self_oy_min);
+          const int ymax = std::max(ob.other_ymax, yi + ob.self_oy_max);
+          if (xmax >= xmin && ymax >= ymin) {
+            icost += static_cast<uint64_t>(xmax - xmin)
+                     + static_cast<uint64_t>(ymax - ymin);
+          }
+        }
       } else {
         icost = getDisp(ndi, pos[j].first, pos[j].second);
       }
 
-      // Node to spot.
       lemon::ListDigraph::Arc arc_vu = g.addArc(nodeForCell[i], nodeForSpot[j]);
       l_i[arc_vu] = 0;
       u_i[arc_vu] = 1;
-      c_i[arc_vu] = icost > std::numeric_limits<int>::max()
-                        ? std::numeric_limits<int>::max()
+      c_i[arc_vu] = icost > static_cast<uint64_t>(kIntMax)
+                        ? kIntMax
                         : static_cast<int>(icost);
-
       reverseMap[arc_vu] = std::make_pair(i, j);
     }
   }
-  // Try max flow.
+
   lemon::Preflow<lemon::ListDigraph> preflow(g, u_i, supplyNode, demandNode);
   preflow.run();
   const int maxFlow = preflow.flowValue();
   if (maxFlow != nNodes) {
     return;
   }
-  // Find mincost flow.
+
   lemon::NetworkSimplex<lemon::ListDigraph> mincost(g);
   mincost.lowerMap(l_i);
   mincost.upperMap(u_i);
   mincost.costMap(c_i);
   mincost.stSupply(supplyNode, demandNode, maxFlow);
-  // lemon::CycleCanceling<lemon::ListDigraph>::ProblemType ret = mincost.run();
-  lemon::NetworkSimplex<lemon::ListDigraph>::ProblemType ret = mincost.run();
-  if (ret != lemon::NetworkSimplex<lemon::ListDigraph>::OPTIMAL) {
+  if (mincost.run() != lemon::NetworkSimplex<lemon::ListDigraph>::OPTIMAL) {
     return;
   }
-
-  // Get the solution and assign nodes to new spots.  We also need to update the
-  // assignment of cells to segments!  I _believe_ it should be fine to go cell
-  // by cell and remove, reposition and update segment assignments one-by-one.
-  //
-  // This is somewhat tricky.  We need to use the target spot to figure out the
-  // segments into which the cell needs to be replaced.
 
   lemon::ListDigraph::ArcMap<int> flow(g);
   mincost.flowMap(flow);
@@ -637,16 +889,10 @@ void DetailedMis::solveMatch()
       if (reverseMap.end() == it1) {
         mgrPtr_->internalError("Unable to interpret flow during matching");
       }
-
       const int i = it1->second.first;
       const int j = it1->second.second;
-
-      // If cell "i" is assigned to location "i", it means that it has not
-      // moved. We don't need to remove and reinsert it...
-
       Node* ndi = nodes[i];
       const Node* ndj = nodes[j];
-
       const int spanned_i = arch_->getCellHeightInRows(ndi);
       const int spanned_j = arch_->getCellHeightInRows(ndj);
 
@@ -655,11 +901,8 @@ void DetailedMis::solveMatch()
             || ndi->getHeight() != ndj->getHeight()) {
           mgrPtr_->internalError("Unable to interpret flow during matching");
         }
-
-        // Remove cell "i" from its old segments.
         std::vector<DetailedSeg*>& old_segs = seg[i];
-        if (spanned_i != old_segs.size()) {
-          // This means an error someplace else...
+        if (spanned_i != static_cast<int>(old_segs.size())) {
           mgrPtr_->internalError("Unable to interpret flow during matching");
         }
         std::vector<int> old_seg_ids;
@@ -670,42 +913,36 @@ void DetailedMis::solveMatch()
           mgrPtr_->removeCellFromSegment(ndi, segId);
         }
 
-        // Update the postion of cell "i".
         mgrPtr_->eraseFromGrid(ndi);
         ndi->setLeft(DbuX{pos[j].first});
         ndi->setBottom(pos[j].second);
         mgrPtr_->paintInGrid(ndi);
 
-        // Determine new segments and add cell "i" to its new segments.
         const std::vector<DetailedSeg*>& new_segs = seg[j];
-        if (spanned_i != new_segs.size()) {
-          // Not setup for non-same size stuff right now.
+        if (spanned_i != static_cast<int>(new_segs.size())) {
           mgrPtr_->internalError("Unable to interpret flow during matching");
         }
         std::vector<int> new_seg_ids;
         new_seg_ids.reserve(new_segs.size());
-
         for (const DetailedSeg* segPtr : new_segs) {
           const int segId = segPtr->getSegId();
           new_seg_ids.push_back(segId);
           mgrPtr_->addCellToSegment(ndi, segId);
         }
-        {
-          MoveCellAction action(ndi,
-                                pos[i].first,
-                                pos[i].second,
-                                pos[j].first,
-                                pos[j].second,
-                                true,
-                                old_seg_ids,
-                                new_seg_ids);
-          journal.addAction(action);
-        }
+        MoveCellAction action(ndi,
+                              pos[i].first,
+                              pos[i].second,
+                              pos[j].first,
+                              pos[j].second,
+                              true,
+                              old_seg_ids,
+                              new_seg_ids);
+        journal.addAction(action);
       }
     }
   }
   bool viol = false;
-  for (const auto node : nodes) {
+  for (const auto* node : nodes) {
     if (mgrPtr_->hasPlacementViolation(node)) {
       viol = true;
       break;
@@ -719,7 +956,223 @@ void DetailedMis::solveMatch()
 
 //////////////////////////////////////////////////////////////////////////////////
 //////////////////////////////////////////////////////////////////////////////////
-uint64_t DetailedMis::getDisp(const Node* ndi, DbuX xi, DbuY yi)
+void DetailedMis::computeMatchAssignment(
+    const std::vector<Node*>& nodes,
+    const std::vector<std::pair<DbuX, DbuY>>& pos,
+    std::vector<int>& assign) const
+{
+  assign.clear();
+  const int nNodes = static_cast<int>(nodes.size());
+  if (nNodes <= 1) {
+    return;
+  }
+
+  std::vector<int64_t> cost(static_cast<size_t>(nNodes) * nNodes,
+                            kForbiddenLapCost);
+  std::vector<OtherPinBox> edge_boxes;
+  const int max_disp_x = mgrPtr_->getMaxDisplacementX();
+  const int max_disp_y = mgrPtr_->getMaxDisplacementY();
+  constexpr int kIntMax = std::numeric_limits<int>::max();
+  constexpr int kIntMin = std::numeric_limits<int>::min();
+
+  int64_t identity_cost = 0;
+  for (int i = 0; i < nNodes; ++i) {
+    const Node* ndi = nodes[i];
+    const int half_w = ndi->getWidth().v / 2;
+    const int half_h = ndi->getHeight().v / 2;
+    const int orig_left = ndi->getOrigLeft().v;
+    const int orig_bot = ndi->getOrigBottom().v;
+
+    if (obj_ == DetailedMis::Hpwl) {
+      edge_boxes.clear();
+      const int num_node_pins = ndi->getNumPins();
+      edge_boxes.reserve(num_node_pins);
+      for (int pi = 0; pi < num_node_pins; ++pi) {
+        const Edge* edi = ndi->getPins()[pi]->getEdge();
+        const int npins = edi->getNumPins();
+        if (npins <= 1 || npins > skipEdgesLargerThanThis_) {
+          continue;
+        }
+        OtherPinBox ob{kIntMax,
+                       kIntMin,
+                       kIntMax,
+                       kIntMin,
+                       kIntMax,
+                       kIntMin,
+                       kIntMax,
+                       kIntMin};
+        for (int pj = 0; pj < npins; ++pj) {
+          const Pin* pinj = edi->getPins()[pj];
+          const Node* ndj = pinj->getNode();
+          if (ndj == ndi) {
+            const int ox = pinj->getOffsetX().v;
+            const int oy = pinj->getOffsetY().v;
+            ob.self_ox_min = std::min(ob.self_ox_min, ox);
+            ob.self_ox_max = std::max(ob.self_ox_max, ox);
+            ob.self_oy_min = std::min(ob.self_oy_min, oy);
+            ob.self_oy_max = std::max(ob.self_oy_max, oy);
+          } else {
+            const int x = ndj->getCenterX().v + pinj->getOffsetX().v;
+            const int y = ndj->getCenterY().v + pinj->getOffsetY().v;
+            ob.other_xmin = std::min(ob.other_xmin, x);
+            ob.other_xmax = std::max(ob.other_xmax, x);
+            ob.other_ymin = std::min(ob.other_ymin, y);
+            ob.other_ymax = std::max(ob.other_ymax, y);
+          }
+        }
+        edge_boxes.push_back(ob);
+      }
+    }
+
+    int64_t* row = cost.data() + static_cast<size_t>(i) * nNodes;
+    for (int j = 0; j < nNodes; ++j) {
+      if (i != j) {
+        if (std::abs(pos[j].first.v - orig_left) > max_disp_x) {
+          continue;
+        }
+        if (std::abs(pos[j].second.v - orig_bot) > max_disp_y) {
+          continue;
+        }
+      }
+
+      uint64_t icost = 0;
+      if (obj_ == DetailedMis::Hpwl) {
+        const int xi = pos[j].first.v + half_w;
+        const int yi = pos[j].second.v + half_h;
+        for (const OtherPinBox& ob : edge_boxes) {
+          const int xmin = std::min(ob.other_xmin, xi + ob.self_ox_min);
+          const int xmax = std::max(ob.other_xmax, xi + ob.self_ox_max);
+          const int ymin = std::min(ob.other_ymin, yi + ob.self_oy_min);
+          const int ymax = std::max(ob.other_ymax, yi + ob.self_oy_max);
+          if (xmax >= xmin && ymax >= ymin) {
+            icost += static_cast<uint64_t>(xmax - xmin)
+                     + static_cast<uint64_t>(ymax - ymin);
+          }
+        }
+      } else {
+        icost = getDisp(ndi, pos[j].first, pos[j].second);
+      }
+
+      const int64_t clamped = icost > static_cast<uint64_t>(kIntMax)
+                                  ? static_cast<int64_t>(kIntMax)
+                                  : static_cast<int64_t>(icost);
+      row[j] = clamped;
+      if (i == j) {
+        identity_cost += clamped;
+      }
+    }
+  }
+
+  if (!solveLapHungarian(nNodes, cost.data(), kForbiddenLapCost, assign)) {
+    assign.clear();
+    return;
+  }
+
+  int64_t opt_cost = 0;
+  bool any_moved = false;
+  for (int i = 0; i < nNodes; ++i) {
+    opt_cost += cost[static_cast<size_t>(i) * nNodes + assign[i]];
+    if (assign[i] != i) {
+      any_moved = true;
+    }
+  }
+  if (!any_moved || opt_cost >= identity_cost) {
+    assign.clear();
+  }
+}
+
+//////////////////////////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////
+void DetailedMis::applyMatchAssignment(
+    const std::vector<Node*>& nodes,
+    const std::vector<std::pair<DbuX, DbuY>>& pos,
+    const std::vector<int>& assign)
+{
+  if (assign.empty()) {
+    return;
+  }
+  const int nNodes = static_cast<int>(nodes.size());
+
+  // Snapshot segment assignments before mutating segments.
+  std::vector<std::vector<DetailedSeg*>> seg(nNodes);
+  for (int i = 0; i < nNodes; ++i) {
+    seg[i] = mgrPtr_->getReverseCellToSegs(nodes[i]->getId());
+  }
+
+  // Pass 1: validate and remove all moving cells from old segments and grid
+  // so no cell overwrites another moving cell's pixels before erasure.
+  std::vector<std::vector<int>> old_seg_ids(nNodes);
+  for (int i = 0; i < nNodes; ++i) {
+    const int j = assign[i];
+    if (i == j) {
+      continue;
+    }
+    Node* ndi = nodes[i];
+    const Node* ndj = nodes[j];
+    const int spanned_i = arch_->getCellHeightInRows(ndi);
+    const int spanned_j = arch_->getCellHeightInRows(ndj);
+    if (spanned_i != spanned_j || ndi->getWidth() != ndj->getWidth()
+        || ndi->getHeight() != ndj->getHeight()
+        || spanned_i != static_cast<int>(seg[i].size())
+        || spanned_i != static_cast<int>(seg[j].size())) {
+      mgrPtr_->internalError("Unable to interpret flow during matching");
+    }
+    old_seg_ids[i].reserve(seg[i].size());
+    for (const DetailedSeg* segPtr : seg[i]) {
+      const int segId = segPtr->getSegId();
+      old_seg_ids[i].push_back(segId);
+      mgrPtr_->removeCellFromSegment(ndi, segId);
+    }
+    mgrPtr_->eraseFromGrid(ndi);
+  }
+
+  // Pass 2: place all moving cells into their new positions, grid, and
+  // segments, recording journal actions for rollback on DRC violations.
+  Journal journal(mgrPtr_->getGrid(), mgrPtr_);
+  for (int i = 0; i < nNodes; ++i) {
+    const int j = assign[i];
+    if (i == j) {
+      continue;
+    }
+    Node* ndi = nodes[i];
+    ndi->setLeft(DbuX{pos[j].first});
+    ndi->setBottom(pos[j].second);
+    mgrPtr_->paintInGrid(ndi);
+
+    std::vector<int> new_seg_ids;
+    new_seg_ids.reserve(seg[j].size());
+    for (const DetailedSeg* segPtr : seg[j]) {
+      const int segId = segPtr->getSegId();
+      new_seg_ids.push_back(segId);
+      mgrPtr_->addCellToSegment(ndi, segId);
+    }
+    MoveCellAction action(ndi,
+                          pos[i].first,
+                          pos[i].second,
+                          pos[j].first,
+                          pos[j].second,
+                          true,
+                          old_seg_ids[i],
+                          new_seg_ids);
+    journal.addAction(action);
+  }
+
+  bool viol = false;
+  for (const auto* node : nodes) {
+    if (mgrPtr_->hasPlacementViolation(node)) {
+      viol = true;
+      break;
+    }
+  }
+  if (viol) {
+    journal.undo();
+    journal.clear();
+  }
+}
+
+//////////////////////////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////
+uint64_t DetailedMis::getDisp(const Node* ndi, DbuX xi, DbuY yi) const
 {
   // Compute displacement of cell ndi if placed at (xi,y1) from its orig pos.
   const DbuX dx = abs(xi - ndi->getOrigLeft());
@@ -729,12 +1182,12 @@ uint64_t DetailedMis::getDisp(const Node* ndi, DbuX xi, DbuY yi)
 
 //////////////////////////////////////////////////////////////////////////////////
 //////////////////////////////////////////////////////////////////////////////////
-uint64_t DetailedMis::getHpwl(const Node* ndi, DbuX xi, DbuY yi)
+uint64_t DetailedMis::getHpwl(const Node* ndi, DbuX xi, DbuY yi) const
 {
   // Compute the HPWL of nets connected to ndi assuming ndi is at the
   // specified (xi,yi).
 
-  uint64_t hpwl = 0.;
+  uint64_t hpwl = 0;
   for (int pi = 0; pi < ndi->getNumPins(); pi++) {
     const Pin* pini = ndi->getPins()[pi];
 

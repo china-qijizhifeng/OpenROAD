@@ -3,6 +3,8 @@
 
 #include "SinkClustering.h"
 
+#include <omp.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -221,7 +223,77 @@ void SinkClustering::repairClusteringSolution(
     int& single_cluster_count,
     int& solved_cluster_count)
 {
-  int cluster_num = solutions.size();
+  int cluster_num = static_cast<int>(solutions.size());
+  if (cluster_num <= 1) {
+    return;
+  }
+
+  double min_ins_delay = 0.0;
+  if (!pointsInsDelay_.empty()) {
+    min_ins_delay = *std::ranges::min_element(pointsInsDelay_);
+  }
+  const double max_possible_radius
+      = static_cast<double>(maxInternalDiameter_) - 2.0 * min_ins_delay;
+  const bool use_grid = (cluster_num >= 64 && max_possible_radius > 0.0
+                         && max_possible_radius < 0.45);
+
+  struct ClusterBBox
+  {
+    double xmin = 0.0;
+    double xmax = 0.0;
+    double ymin = 0.0;
+    double ymax = 0.0;
+  };
+
+  int grid_dim = 1;
+  vector<vector<int>> grid_cells;
+  vector<ClusterBBox> bboxes;
+  vector<int> visited;
+  vector<int> cand_clusters;
+  int visit_id = 0;
+
+  auto to_grid = [&](double v) -> int {
+    const int g = static_cast<int>(std::floor(v * grid_dim));
+    return std::clamp(g, 0, grid_dim - 1);
+  };
+
+  auto compute_bbox = [](const vector<Point<double>>& pts) -> ClusterBBox {
+    ClusterBBox bb{pts[0].getX(), pts[0].getX(), pts[0].getY(), pts[0].getY()};
+    for (size_t i = 1; i < pts.size(); ++i) {
+      bb.xmin = std::min(bb.xmin, pts[i].getX());
+      bb.xmax = std::max(bb.xmax, pts[i].getX());
+      bb.ymin = std::min(bb.ymin, pts[i].getY());
+      bb.ymax = std::max(bb.ymax, pts[i].getY());
+    }
+    return bb;
+  };
+
+  auto insert_cluster_in_grid = [&](int k, const ClusterBBox& bb) {
+    const int gx0 = to_grid(bb.xmin);
+    const int gx1 = to_grid(bb.xmax);
+    const int gy0 = to_grid(bb.ymin);
+    const int gy1 = to_grid(bb.ymax);
+    for (int gy = gy0; gy <= gy1; ++gy) {
+      for (int gx = gx0; gx <= gx1; ++gx) {
+        grid_cells[static_cast<size_t>(gy) * grid_dim + gx].push_back(k);
+      }
+    }
+  };
+
+  if (use_grid) {
+    const double cell_size = std::max(max_possible_radius, 1.0 / 128.0);
+    grid_dim = std::clamp(static_cast<int>(std::ceil(1.0 / cell_size)), 2, 128);
+    grid_cells.resize(static_cast<size_t>(grid_dim) * grid_dim);
+    bboxes.resize(cluster_num);
+    visited.assign(cluster_num, 0);
+    for (int k = 0; k < cluster_num; ++k) {
+      if (!solutionPoints[k].empty()) {
+        bboxes[k] = compute_bbox(solutionPoints[k]);
+        insert_cluster_in_grid(k, bboxes[k]);
+      }
+    }
+  }
+
   for (int c = 0; c < cluster_num; ++c) {
     // only clusters with a single sink
     if (solutionPoints[c].size() == 1) {
@@ -234,12 +306,8 @@ void SinkClustering::repairClusteringSolution(
       int min_sink_idx_to_add = -1, min_cluster_idx_to_add = -1;
       double min_dist_to_merge = maxInternalDiameter_;
       int cluster_idx_to_merge = -1;
-      // Find cluster to add one sink
-      for (int k = 0; k < cluster_num; ++k) {
-        if (k == c) {
-          continue;
-        }
-        // iter all sinks of candidate cluster
+
+      auto eval_candidate = [&](int k) {
         unsigned pointIdx = 0;
         double distanceCost = 0;
         double capCost = pointsCap_[idx];
@@ -270,7 +338,59 @@ void SinkClustering::repairClusteringSolution(
           cluster_idx_to_merge = k;
           min_dist_to_merge = distanceCost;
         }
+      };
+
+      // Find cluster to add one sink
+      if (use_grid) {
+        const double search_radius = static_cast<double>(maxInternalDiameter_)
+                                     - pointsInsDelay_[idx] - min_ins_delay;
+        if (search_radius >= 0.0) {
+          constexpr double kEps = 1e-9;
+          const double r = search_radius + kEps;
+          const int gx0 = to_grid(p.getX() - r);
+          const int gx1 = to_grid(p.getX() + r);
+          const int gy0 = to_grid(p.getY() - r);
+          const int gy1 = to_grid(p.getY() + r);
+          ++visit_id;
+          cand_clusters.clear();
+          for (int gy = gy0; gy <= gy1; ++gy) {
+            for (int gx = gx0; gx <= gx1; ++gx) {
+              for (const int k :
+                   grid_cells[static_cast<size_t>(gy) * grid_dim + gx]) {
+                if (k == c || k >= cluster_num || visited[k] == visit_id) {
+                  continue;
+                }
+                visited[k] = visit_id;
+                const ClusterBBox& bb = bboxes[k];
+                const double dx
+                    = p.getX() < bb.xmin
+                          ? bb.xmin - p.getX()
+                          : (p.getX() > bb.xmax ? p.getX() - bb.xmax : 0.0);
+                const double dy
+                    = p.getY() < bb.ymin
+                          ? bb.ymin - p.getY()
+                          : (p.getY() > bb.ymax ? p.getY() - bb.ymax : 0.0);
+                if (dx + dy <= r) {
+                  cand_clusters.push_back(k);
+                }
+              }
+            }
+          }
+          // Preserve exact ascending cluster-index tie-breaking.
+          std::ranges::sort(cand_clusters);
+          for (const int k : cand_clusters) {
+            eval_candidate(k);
+          }
+        }
+      } else {
+        for (int k = 0; k < cluster_num; ++k) {
+          if (k == c) {
+            continue;
+          }
+          eval_candidate(k);
+        }
       }
+
       // cluster found to merge the single cluster
       if (cluster_idx_to_merge != -1) {
         solved_cluster_count++;
@@ -278,6 +398,17 @@ void SinkClustering::repairClusteringSolution(
         solutionPoints[cluster_idx_to_merge].push_back(p);
         solutionPointsIdx[cluster_idx_to_merge].push_back(idx);
         solutions[cluster_idx_to_merge].push_back(idx);
+        if (use_grid) {
+          ClusterBBox& bb = bboxes[cluster_idx_to_merge];
+          bb.xmin = std::min(bb.xmin, p.getX());
+          bb.xmax = std::max(bb.xmax, p.getX());
+          bb.ymin = std::min(bb.ymin, p.getY());
+          bb.ymax = std::max(bb.ymax, p.getY());
+          const int gx = to_grid(p.getX());
+          const int gy = to_grid(p.getY());
+          grid_cells[static_cast<size_t>(gy) * grid_dim + gx].push_back(
+              cluster_idx_to_merge);
+        }
         // move cluster to the last to remove it from the vectors
         std::swap(solutionPoints[c], solutionPoints[cluster_num - 1]);
         solutionPoints.pop_back();
@@ -285,6 +416,13 @@ void SinkClustering::repairClusteringSolution(
         solutionPointsIdx.pop_back();
         std::swap(solutions[c], solutions[cluster_num - 1]);
         solutions.pop_back();
+        if (use_grid) {
+          if (c < cluster_num - 1) {
+            bboxes[c] = bboxes[cluster_num - 1];
+            insert_cluster_in_grid(c, bboxes[c]);
+          }
+          bboxes.pop_back();
+        }
         cluster_num--;
         if (c < cluster_num && solutionPoints[c].size() == 1) {
           c--;
@@ -312,6 +450,18 @@ void SinkClustering::repairClusteringSolution(
         std::swap(solutions[min_cluster_idx_to_add][min_sink_idx_to_add],
                   solutions[min_cluster_idx_to_add][old_size - 1]);
         solutions[min_cluster_idx_to_add].pop_back();
+        if (use_grid) {
+          ClusterBBox& bb_c = bboxes[c];
+          bb_c.xmin = std::min(bb_c.xmin, points_[idx_p].getX());
+          bb_c.xmax = std::max(bb_c.xmax, points_[idx_p].getX());
+          bb_c.ymin = std::min(bb_c.ymin, points_[idx_p].getY());
+          bb_c.ymax = std::max(bb_c.ymax, points_[idx_p].getY());
+          const int gx = to_grid(points_[idx_p].getX());
+          const int gy = to_grid(points_[idx_p].getY());
+          grid_cells[static_cast<size_t>(gy) * grid_dim + gx].push_back(c);
+          bboxes[min_cluster_idx_to_add]
+              = compute_bbox(solutionPoints[min_cluster_idx_to_add]);
+        }
       }
     }
   }
@@ -348,7 +498,17 @@ bool SinkClustering::findBestMatching(const unsigned groupSize)
   if (sinks_num == 0) {
     return false;
   }
-  for (unsigned j = 0; j < groupSize; ++j) {
+  const int num_threads = options_->getNumThreads();
+  const bool debug_stree = logger_->debugCheck(CTS, "Stree", 4);
+  const unsigned est_clusters = (sinks_num / std::max(1U, groupSize)) + 4;
+#pragma omp parallel for schedule(dynamic, 1)                     \
+    num_threads(num_threads) if (num_threads > 1 && groupSize > 2 \
+                                     && sinks_num >= 64 && !debug_stree)
+  for (int j_signed = 1; j_signed < static_cast<int>(groupSize); ++j_signed) {
+    const unsigned j = static_cast<unsigned>(j_signed);
+    solutions[j].reserve(est_clusters);
+    solutionPoints[j].reserve(est_clusters);
+    solutionPointsIdx[j].reserve(est_clusters);
     for (unsigned i = 0; i < sinks_num; ++i) {
       if (solutions[j].empty()) {
         // Create first cluster on vector
@@ -381,14 +541,16 @@ bool SinkClustering::findBestMatching(const unsigned groupSize)
                           distanceCost,
                           capCost,
                           groupSize)) {
-        debugPrint(logger_,
-                   CTS,
-                   "Stree",
-                   4,
-                   "Created cluster of size {}, dia {:.3}, cap {:.3e}",
-                   solutionPoints[j][clusters[j]].size(),
-                   distanceCost,
-                   capCost);
+        if (debug_stree) {
+          debugPrint(logger_,
+                     CTS,
+                     "Stree",
+                     4,
+                     "Created cluster of size {}, dia {:.3}, cap {:.3e}",
+                     solutionPoints[j][clusters[j]].size(),
+                     distanceCost,
+                     capCost);
+        }
         max_diameter[j] = std::max(max_diameter[j], previousCosts[j]);
         max_size[j] = std::max(
             max_size[j], (unsigned) solutionPoints[j][clusters[j]].size());
