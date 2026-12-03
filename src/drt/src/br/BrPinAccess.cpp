@@ -4,6 +4,7 @@
 #include "br/BrPinAccess.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -503,6 +504,57 @@ int64_t pinContactViolations(const std::vector<RouteNode>& contacts,
     }
   }
   return violations;
+}
+
+CheckerboardPlan buildCheckerboardPlan(
+    const std::vector<std::array<int, 4>>& tile_boxes,
+    const int block_size)
+{
+  CheckerboardPlan plan;
+  const int b = std::max(2, (block_size + 1) & ~1);
+  const int half = b / 2;
+  const std::array<std::pair<int, int>, 4> shifts{
+      {{0, 0}, {half, 0}, {0, half}, {half, half}}};
+  auto floor_div = [](const int a, const int d) {
+    return a >= 0 ? a / d : -((-a + d - 1) / d);
+  };
+  std::array<std::map<std::pair<int, int>, std::vector<int>>, 4> shift_bins;
+  for (int k = 0; k < static_cast<int>(tile_boxes.size()); k++) {
+    const auto& box = tile_boxes[k];
+    if (box[0] > box[2] || box[1] > box[3]) {
+      plan.remainder.push_back(k);
+      continue;
+    }
+    bool placed = false;
+    for (int s = 0; s < 4; s++) {
+      const int sx = shifts[s].first;
+      const int sy = shifts[s].second;
+      const int bx0 = floor_div(box[0] + sx, b);
+      const int bx1 = floor_div(box[2] + sx, b);
+      const int by0 = floor_div(box[1] + sy, b);
+      const int by1 = floor_div(box[3] + sy, b);
+      if (bx0 == bx1 && by0 == by1) {
+        shift_bins[s][{bx0, by0}].push_back(k);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) {
+      plan.remainder.push_back(k);
+    }
+  }
+  for (int s = 0; s < 4; s++) {
+    if (shift_bins[s].empty()) {
+      continue;
+    }
+    std::vector<std::vector<int>> round;
+    round.reserve(shift_bins[s].size());
+    for (auto& [key, items] : shift_bins[s]) {
+      round.push_back(std::move(items));
+    }
+    plan.rounds.push_back(std::move(round));
+  }
+  return plan;
 }
 
 }  // namespace drt::br

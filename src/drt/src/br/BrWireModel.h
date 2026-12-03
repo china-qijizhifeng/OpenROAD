@@ -535,4 +535,36 @@ struct WireTypeGeometry
 WireType makeWireType(const WireTypeGeometry& geometry,
                       ShapeClassTable& classes);
 
+// Per-layer jog factors and via costs derived from the number of additional
+// tracks blocked by a k-pitch jog vs. an equal-span 2-via bridge (Ahrens et
+// al., arXiv:2111.06169, Sec. 5.1).
+struct BlockedTrackCosts
+{
+  // Wrong-way jog cost multiplier per wiring layer z (unscaled, wire_unit = 1).
+  std::vector<int64_t> jog_factor;
+  // Base via cost between wiring layers z and z + 1 (DBU, wire_unit = 1).
+  std::vector<int64_t> via_cost;
+  // Smallest k >= 1 where a 2-via bridge from z via z+1 (up) or from z+1 via z
+  // (down) blocks strictly less pitch-weighted track width than a same-layer
+  // k-pitch jog.
+  std::vector<int> bridge_crossover_up;
+  std::vector<int> bridge_crossover_down;
+  // Tracks blocked on layer z / z+1 by a bridge's via pad + preferred wire.
+  std::vector<int> bridge_tracks_lower;
+  std::vector<int> bridge_tracks_upper;
+};
+
+// Derives per-layer jog_factor[z] (`wrong_way_factor`, default 10) and
+// via_cost[z] from `classes`, the default `wire_type`, per-layer track
+// `pitches`, and whether jogs are allowed on each layer (`jogs_allowed`).
+// A 2-via bridge of span k * pitch[z] is strictly cheaper than a k-pitch jog on
+// layer z iff the bridge blocks strictly less additional pitch-weighted track
+// width than the jog.
+BlockedTrackCosts computeBlockedTrackCosts(
+    const ShapeClassTable& classes,
+    const WireType& wire_type,
+    const std::vector<Coord>& pitches,
+    const std::vector<bool>& jogs_allowed,
+    int64_t wrong_way_factor = 10);
+
 }  // namespace drt::br

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -808,6 +809,302 @@ WireType makeWireType(const WireTypeGeometry& geometry,
     }
   }
   return t;
+}
+
+namespace {
+
+int floorDivCoord(const int64_t a, const int64_t b)
+{
+  return static_cast<int>(a >= 0 ? a / b : -((-a + b - 1) / b));
+}
+
+int ceilDivCoord(const int64_t a, const int64_t b)
+{
+  return static_cast<int>(a >= 0 ? (a + b - 1) / b : -((-a) / b));
+}
+
+// Sorted, unique track indices on wiring layer `z` (pitch `pitch`) whose
+// passing preferred-direction wire of `wire_type` violates diff-net rules with
+// at least one shape in `obstacles`.
+std::vector<int> blockedTrackIndices(const ShapeClassTable& classes,
+                                     const WireType& wire_type,
+                                     const int z,
+                                     const Coord pitch,
+                                     const std::vector<PlacedShape>& obstacles)
+{
+  std::vector<int> blocked;
+  if (obstacles.empty() || z < 0
+      || z >= static_cast<int>(wire_type.preferred.size())
+      || !wire_type.preferred[z].valid) {
+    return blocked;
+  }
+  const int g = wiringGridLayer(z);
+  if (g >= classes.numLayers()) {
+    return blocked;
+  }
+  const bool horizontal = classes.layer(g).horizontal;
+  const WireModel& pm = wire_type.preferred[z];
+  const Coord reach = classes.ruleReach(g);
+  const Coord pad = reach + std::max(pm.rect.dx(), pm.rect.dy()) + pitch;
+
+  int64_t c_lo = std::numeric_limits<int64_t>::max();
+  int64_t c_hi = std::numeric_limits<int64_t>::min();
+  int64_t a_lo = std::numeric_limits<int64_t>::max();
+  int64_t a_hi = std::numeric_limits<int64_t>::min();
+  for (const PlacedShape& obs : obstacles) {
+    c_lo = std::min<int64_t>(c_lo, horizontal ? obs.rect.ylo : obs.rect.xlo);
+    c_hi = std::max<int64_t>(c_hi, horizontal ? obs.rect.yhi : obs.rect.xhi);
+    a_lo = std::min<int64_t>(a_lo, horizontal ? obs.rect.xlo : obs.rect.ylo);
+    a_hi = std::max<int64_t>(a_hi, horizontal ? obs.rect.xhi : obs.rect.yhi);
+  }
+  const int t0 = floorDivCoord(c_lo - pad, pitch);
+  const int t1 = ceilDivCoord(c_hi + pad, pitch);
+  const Coord wire_a_lo = static_cast<Coord>(a_lo - reach - pitch);
+  const Coord wire_a_hi = static_cast<Coord>(a_hi + reach + pitch);
+  const uint8_t wire_ends
+      = horizontal
+            ? static_cast<uint8_t>(cutSideBit(kSideXlo) | cutSideBit(kSideXhi))
+            : static_cast<uint8_t>(cutSideBit(kSideYlo) | cutSideBit(kSideYhi));
+
+  for (int t = t0; t <= t1; t++) {
+    const Coord c = static_cast<Coord>(static_cast<int64_t>(t) * pitch);
+    const Rect wrect
+        = horizontal
+              ? Rect{wire_a_lo, c + pm.rect.ylo, wire_a_hi, c + pm.rect.yhi}
+              : Rect{c + pm.rect.xlo, wire_a_lo, c + pm.rect.xhi, wire_a_hi};
+    const PlacedShape wire{wrect, pm.cls, wire_ends};
+    for (const PlacedShape& obs : obstacles) {
+      if (shapesViolate(classes, wire, obs)) {
+        blocked.push_back(t);
+        break;
+      }
+    }
+  }
+  return blocked;
+}
+
+int countExtraTracks(const std::vector<int>& tracks,
+                     const std::vector<int>& base)
+{
+  int extra = 0;
+  for (const int t : tracks) {
+    if (!std::ranges::binary_search(base, t)) {
+      extra++;
+    }
+  }
+  return extra;
+}
+
+struct BridgeDirectionBound
+{
+  int crossover_k = 3;
+  int64_t lo = 0;  // inclusive: 2 * c >= (beta - 1) * (k - 1) * p_src
+  int64_t hi = 1;  // exclusive: 2 * c <  (beta - 1) * k * p_src
+  int dst_tracks = 1;
+};
+
+BridgeDirectionBound bridgeDirectionBound(const ShapeClassTable& classes,
+                                          const WireType& wire_type,
+                                          const int src_z,
+                                          const int dst_z,
+                                          const WireModel& pad_src,
+                                          const WireModel& pad_dst,
+                                          const Coord p_src,
+                                          const Coord p_dst,
+                                          const int64_t beta)
+{
+  BridgeDirectionBound out;
+  const int g_src = wiringGridLayer(src_z);
+  const int g_dst = wiringGridLayer(dst_z);
+  const bool h_src = classes.layer(g_src).horizontal;
+  const bool h_dst = classes.layer(g_dst).horizontal;
+  const WireModel& pref_src = wire_type.preferred[src_z];
+  const WireModel& jog_src = wire_type.non_preferred[src_z];
+  const WireModel& pref_dst = wire_type.preferred[dst_z];
+
+  // Tracks blocked on dst_z by the bridge's preferred wire + via pad at track 0
+  // of dst_z (independent of span k).
+  const Coord dst_len = std::max(p_src, p_dst) + classes.ruleReach(g_dst);
+  const Rect dst_wire_rect = h_dst ? Rect{pref_dst.rect.xlo,
+                                          pref_dst.rect.ylo,
+                                          dst_len + pref_dst.rect.xhi,
+                                          pref_dst.rect.yhi}
+                                   : Rect{pref_dst.rect.xlo,
+                                          pref_dst.rect.ylo,
+                                          pref_dst.rect.xhi,
+                                          dst_len + pref_dst.rect.yhi};
+  const uint8_t dst_wire_ends
+      = h_dst
+            ? static_cast<uint8_t>(cutSideBit(kSideXlo) | cutSideBit(kSideXhi))
+            : static_cast<uint8_t>(cutSideBit(kSideYlo) | cutSideBit(kSideYhi));
+  const std::vector<PlacedShape> dst_shapes{
+      PlacedShape{dst_wire_rect, pref_dst.cls, dst_wire_ends},
+      PlacedShape{pad_dst.rect, pad_dst.cls, 3}};
+  const std::vector<int> dst_blocked
+      = blockedTrackIndices(classes, wire_type, dst_z, p_dst, dst_shapes);
+  out.dst_tracks = std::max(1, static_cast<int>(dst_blocked.size()));
+
+  const Coord src_base_len = std::max(p_src, p_dst) + classes.ruleReach(g_src);
+  const uint8_t src_pref_ends
+      = h_src
+            ? static_cast<uint8_t>(cutSideBit(kSideXlo) | cutSideBit(kSideXhi))
+            : static_cast<uint8_t>(cutSideBit(kSideYlo) | cutSideBit(kSideYhi));
+  const uint8_t src_jog_ends
+      = h_src
+            ? static_cast<uint8_t>(cutSideBit(kSideYlo) | cutSideBit(kSideYhi))
+            : static_cast<uint8_t>(cutSideBit(kSideXlo) | cutSideBit(kSideXhi));
+
+  auto base_wire_at = [&](const Coord c) {
+    const Rect r = h_src ? Rect{-src_base_len + pref_src.rect.xlo,
+                                c + pref_src.rect.ylo,
+                                src_base_len + pref_src.rect.xhi,
+                                c + pref_src.rect.yhi}
+                         : Rect{c + pref_src.rect.xlo,
+                                -src_base_len + pref_src.rect.ylo,
+                                c + pref_src.rect.xhi,
+                                src_base_len + pref_src.rect.yhi};
+    return PlacedShape{r, pref_src.cls, src_pref_ends};
+  };
+
+  constexpr int kMaxSpanPitches = 64;
+  out.crossover_k = kMaxSpanPitches;
+  for (int k = 1; k <= kMaxSpanPitches; k++) {
+    const Coord span = static_cast<Coord>(static_cast<int64_t>(k) * p_src);
+    // Tracks already occupied by entering/exiting preferred wires at 0 and k.
+    const std::vector<int> base_tracks
+        = blockedTrackIndices(classes,
+                              wire_type,
+                              src_z,
+                              p_src,
+                              {base_wire_at(0), base_wire_at(span)});
+
+    // Same-layer k-pitch jog on src_z.
+    const Rect jog_rect = h_src ? Rect{jog_src.rect.xlo,
+                                       jog_src.rect.ylo,
+                                       jog_src.rect.xhi,
+                                       span + jog_src.rect.yhi}
+                                : Rect{jog_src.rect.xlo,
+                                       jog_src.rect.ylo,
+                                       span + jog_src.rect.xhi,
+                                       jog_src.rect.yhi};
+    const std::vector<int> jog_tracks = blockedTrackIndices(
+        classes,
+        wire_type,
+        src_z,
+        p_src,
+        {PlacedShape{jog_rect, jog_src.cls, src_jog_ends}});
+    const int extra_jog = countExtraTracks(jog_tracks, base_tracks);
+    const int64_t jog_blocked_width = static_cast<int64_t>(extra_jog) * p_src;
+
+    // 2-via bridge on src_z -> dst_z -> src_z: two via pads on src_z at 0 and k
+    // plus `dst_tracks` tracks on dst_z.
+    const Point shift = h_src ? Point{0, span} : Point{span, 0};
+    const std::vector<int> pad_tracks = blockedTrackIndices(
+        classes,
+        wire_type,
+        src_z,
+        p_src,
+        {PlacedShape{pad_src.rect, pad_src.cls, 3},
+         PlacedShape{pad_src.rect.translated(shift), pad_src.cls, 3}});
+    const int extra_bridge_src = countExtraTracks(pad_tracks, base_tracks);
+    const int extra_bridge_tracks = extra_bridge_src + out.dst_tracks;
+    const int64_t bridge_blocked_width
+        = static_cast<int64_t>(extra_bridge_src) * p_src
+          + static_cast<int64_t>(out.dst_tracks) * p_dst;
+
+    if (extra_bridge_tracks < extra_jog
+        && bridge_blocked_width < jog_blocked_width) {
+      out.crossover_k = k;
+      break;
+    }
+  }
+
+  // Bridge is strictly cheaper than jog at span k* * p_src, and not cheaper at
+  // (k* - 1) * p_src:
+  //   2 * via_cost >= (beta - 1) * (k* - 1) * p_src
+  //   2 * via_cost <  (beta - 1) * k* * p_src.
+  const int64_t factor = std::max<int64_t>(1, beta - 1);
+  out.lo = (factor * static_cast<int64_t>(out.crossover_k - 1) * p_src + 1) / 2;
+  out.hi = (factor * static_cast<int64_t>(out.crossover_k) * p_src + 1) / 2;
+  if (out.hi <= out.lo) {
+    out.hi = out.lo + 1;
+  }
+  return out;
+}
+
+}  // namespace
+
+BlockedTrackCosts computeBlockedTrackCosts(
+    const ShapeClassTable& classes,
+    const WireType& wire_type,
+    const std::vector<Coord>& pitches,
+    const std::vector<bool>& jogs_allowed,
+    const int64_t wrong_way_factor)
+{
+  BlockedTrackCosts result;
+  const int num_z = static_cast<int>(pitches.size());
+  const int64_t beta = std::max<int64_t>(2, wrong_way_factor);
+  result.jog_factor.assign(num_z, beta);
+  if (num_z < 2) {
+    return result;
+  }
+  result.via_cost.resize(num_z - 1, 0);
+  result.bridge_crossover_up.resize(num_z - 1, 0);
+  result.bridge_crossover_down.resize(num_z - 1, 0);
+  result.bridge_tracks_lower.resize(num_z - 1, 1);
+  result.bridge_tracks_upper.resize(num_z - 1, 1);
+
+  constexpr int64_t kMaxViaCost = int64_t{1} << 24;
+  for (int z = 0; z + 1 < num_z; z++) {
+    const Coord p0 = std::max<Coord>(1, pitches[z]);
+    const Coord p1 = std::max<Coord>(1, pitches[z + 1]);
+    const bool valid_models
+        = z < static_cast<int>(wire_type.via.size()) && wire_type.via[z].valid
+          && z + 1 < static_cast<int>(wire_type.preferred.size())
+          && wire_type.preferred[z].valid && wire_type.preferred[z + 1].valid
+          && z + 1 < static_cast<int>(wire_type.non_preferred.size())
+          && wire_type.non_preferred[z].valid
+          && wire_type.non_preferred[z + 1].valid
+          && wiringGridLayer(z + 1) < classes.numLayers();
+    if (!valid_models) {
+      result.via_cost[z] = std::clamp<int64_t>(
+          (beta - 1) * (static_cast<int64_t>(p0) + p1) / 2, 1, kMaxViaCost);
+      continue;
+    }
+    const ViaModel& via = wire_type.via[z];
+    const BridgeDirectionBound up = bridgeDirectionBound(
+        classes, wire_type, z, z + 1, via.bottom, via.top, p0, p1, beta);
+    const BridgeDirectionBound down = bridgeDirectionBound(
+        classes, wire_type, z + 1, z, via.top, via.bottom, p1, p0, beta);
+    result.bridge_crossover_up[z] = up.crossover_k;
+    result.bridge_crossover_down[z] = down.crossover_k;
+    result.bridge_tracks_lower[z] = down.dst_tracks;
+    result.bridge_tracks_upper[z] = up.dst_tracks;
+
+    const bool jog0
+        = z < static_cast<int>(jogs_allowed.size()) ? jogs_allowed[z] : true;
+    const bool jog1 = z + 1 < static_cast<int>(jogs_allowed.size())
+                          ? jogs_allowed[z + 1]
+                          : true;
+    int64_t cost = 0;
+    if (jog0 && !jog1) {
+      cost = up.lo + (up.hi - up.lo) / 2;
+    } else if (!jog0 && jog1) {
+      cost = down.lo + (down.hi - down.lo) / 2;
+    } else {
+      const int64_t lo = std::max(up.lo, down.lo);
+      const int64_t hi = std::min(up.hi, down.hi);
+      if (lo < hi) {
+        cost = lo + (hi - lo) / 2;
+      } else {
+        const int64_t mid_up = up.lo + (up.hi - up.lo) / 2;
+        const int64_t mid_down = down.lo + (down.hi - down.lo) / 2;
+        cost = (mid_up + mid_down) / 2;
+      }
+    }
+    result.via_cost[z] = std::clamp<int64_t>(cost, 1, kMaxViaCost);
+  }
+  return result;
 }
 
 }  // namespace drt::br

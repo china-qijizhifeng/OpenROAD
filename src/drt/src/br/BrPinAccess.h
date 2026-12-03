@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -192,5 +193,22 @@ struct ContactPin
 // access point always brings it along.
 int64_t pinContactViolations(const std::vector<RouteNode>& contacts,
                              const std::vector<ContactPin>& pins);
+
+// Partitions inclusive tile footprints {xlo, ylo, xhi, yhi} into sequential
+// rounds of spatial bins whose boxes are pairwise disjoint within each round.
+// Running all bins of a round in parallel (processing each bin's items in
+// increasing index order) is deterministic and independent of thread count.
+struct CheckerboardPlan
+{
+  // rounds[r][b]: item indices in bin b of round r (sorted increasing).
+  std::vector<std::vector<std::vector<int>>> rounds;
+  // Items whose footprint does not fit in a single block across the 4 half-
+  // block shifts (run serially after the parallel rounds).
+  std::vector<int> remainder;
+};
+
+CheckerboardPlan buildCheckerboardPlan(
+    const std::vector<std::array<int, 4>>& tile_boxes,
+    int block_size);
 
 }  // namespace drt::br
