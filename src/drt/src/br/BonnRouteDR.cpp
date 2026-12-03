@@ -1325,7 +1325,8 @@ void BonnRouteDR::changeShape(const RShape& shape,
                               const int owner,
                               const bool insert,
                               Worker* local,
-                              br::FastGridBuilder::PendingRemovals* pending)
+                              br::FastGridBuilder::PendingRemovals* pending,
+                              const bool update_fast_grid)
 {
   const int g = gridLayer(shape.layer);
   if (g < 0) {
@@ -1348,7 +1349,7 @@ void BonnRouteDR::changeShape(const RShape& shape,
     }
     // Sec. 3.6: the fast grid follows every change of the shape grid of
     // the track layers and their cuts, incrementally.
-    if (layer < track_grid_layers_) {
+    if (update_fast_grid && layer < track_grid_layers_) {
       const br::PlacedShape placed{r, cls, 3};
       const br::RipupLevel level = shape_grid_.level(type, owner);
       if (insert) {
@@ -1574,6 +1575,7 @@ void BonnRouteDR::buildFixed()
     }
   }
   setup_phases_.fixed_insert = timer.elapsed();
+  shape_grid_.freezeFixedWide();
   rebuildFastGrid();
   setup_phases_.fast_grid_rebuild
       = timer.elapsed() - setup_phases_.fixed_insert;
@@ -2016,7 +2018,8 @@ class BonnRouteDR::Legality final : public br::DiffNetLegality
                                      window.ylo + m.ylo - reach,
                                      window.xhi + m.xhi + reach,
                                      window.yhi + m.yhi + reach},
-                            pieces);
+                            pieces,
+                            /*need_known_rows=*/false);
     auto push = [&](const br::Rect& r, const br::Coord s) {
       out.push_back({r.xlo - s - m.xhi,
                      r.ylo - s - m.yhi,
@@ -3014,7 +3017,8 @@ bool BonnRouteDR::routedConflicts(const RShape& shape, const int net) const
   const br::Coord reach = classes.reach(g);
   const br::Rect r = brRect(shape.rect);
   thread_local br::GridWindow pieces;
-  shape_grid_.collect(g, r.bloated(reach, reach), pieces);
+  shape_grid_.collect(
+      g, r.bloated(reach, reach), pieces, /*need_known_rows=*/false);
   const br::PlacedShape placed{r, shapeClass(shape, g), 3};
   for (const br::GridPiece& p : pieces.pieces) {
     if (p.type == br::ShapeType::kBlockage || p.type == br::ShapeType::kPin
@@ -6682,6 +6686,7 @@ int64_t BonnRouteDR::collapseBridges()
           const odb::Rect t(a, b);
           return s.intersects(t);
         };
+  const bool update_fast_grid = record_fixed_ || incremental_active_;
   int64_t collapsed = 0;
   for (NetData& net : nets_) {
     if (!net.routed || net.vias.size() < 2) {
@@ -6797,21 +6802,33 @@ int64_t BonnRouteDR::collapseBridges()
             }
             const OutWire jog{jogl, A, B, false, net.wire_type};
             const RShape jog_shape = wireShape(jog);
-            if (shapeConflicts(jog_shape, net.id, nullptr)) {
-              stats.illegal++;
-              // Blocked only by routed shapes (rip-up could free the jog) or
-              // by fixed shapes (pins, blockages, power).
-              const int g = gridLayer(jogl);
-              const br::RipupLevel level
-                  = g < 0 ? br::kNotRemovable
-                          : checker_.shapeLevel(g,
-                                                brRect(jog_shape.rect),
-                                                shapeClass(jog_shape, g),
-                                                3,
-                                                net.id);
-              (level == br::kNotRemovable ? stats.illegal_fixed
-                                          : stats.illegal_routed)++;
-              continue;
+            const int g = gridLayer(jogl);
+            if (g >= 0) {
+              const br::Rect jog_rect = brRect(jog_shape.rect);
+              const br::RipupLevel level = checker_.shapeLevel(
+                  g, jog_rect, shapeClass(jog_shape, g), 3, net.id);
+              bool conflict = level != br::kLegal;
+              if (!conflict) {
+                const int above = projectionLayer(g);
+                if (above >= 0) {
+                  RShape projection = jog_shape;
+                  projection.role = br::ShapeRole::kCutProjection;
+                  conflict = checker_.shapeLevel(above,
+                                                 jog_rect,
+                                                 shapeClass(projection, above),
+                                                 3,
+                                                 net.id)
+                             != br::kLegal;
+                }
+              }
+              if (conflict) {
+                stats.illegal++;
+                // Blocked only by routed shapes (rip-up could free the jog) or
+                // by fixed shapes (pins, blockages, power).
+                (level == br::kNotRemovable ? stats.illegal_fixed
+                                            : stats.illegal_routed)++;
+                continue;
+              }
             }
             // Remove the bridge from the routing space, insert the jog.
             std::vector<RShape> old;
@@ -6820,12 +6837,24 @@ int64_t BonnRouteDR::collapseBridges()
             viaShapes(vb, old);
             br::FastGridBuilder::PendingRemovals pending;
             for (const RShape& s : old) {
-              changeShape(
-                  s, routedType(s.role), net.id, false, nullptr, &pending);
+              changeShape(s,
+                          routedType(s.role),
+                          net.id,
+                          false,
+                          nullptr,
+                          update_fast_grid ? &pending : nullptr,
+                          update_fast_grid);
             }
-            fast_builder_.flush(pending);
-            changeShape(
-                jog_shape, routedType(jog_shape.role), net.id, true, nullptr);
+            if (update_fast_grid) {
+              fast_builder_.flush(pending);
+            }
+            changeShape(jog_shape,
+                        routedType(jog_shape.role),
+                        net.id,
+                        true,
+                        nullptr,
+                        nullptr,
+                        update_fast_grid);
             net.wires.erase(net.wires.begin() + bridge);
             net.wires.push_back(jog);
             net.vias.erase(net.vias.begin() + ib);
@@ -9235,7 +9264,8 @@ int BonnRouteDR::blockerKinds(const RShape& shape, const int net) const
     const br::Coord reach = shape_classes_.reach(g);
     const br::Rect r = brRect(s.rect);
     br::GridWindow pieces;
-    shape_grid_.collect(g, r.bloated(reach, reach), pieces);
+    shape_grid_.collect(
+        g, r.bloated(reach, reach), pieces, /*need_known_rows=*/false);
     const br::PlacedShape placed{r, shapeClass(s, g), 3};
     for (const br::GridPiece& p : pieces.pieces) {
       if (p.owner == net && net >= 0 && br::isOwned(p.type)) {
@@ -9419,6 +9449,82 @@ void BonnRouteDR::reportLeftNets() const
       by_outcome[kRipupVictimLevel],
       by_outcome[kRipupVictimOutside]);
 }
+
+struct BonnRouteDR::NotchFillIndex
+{
+  int tiles_x = 1;
+  int tiles_y = 1;
+  frCoord x0 = 0;
+  frCoord y0 = 0;
+  frCoord dx = 1;
+  frCoord dy = 1;
+  std::vector<std::vector<std::vector<odb::Rect>>> buckets;
+
+  int tileX(const int64_t x) const
+  {
+    return static_cast<int>(
+        std::clamp<int64_t>(br::floorDivide(x - x0, dx), 0, tiles_x - 1));
+  }
+  int tileY(const int64_t y) const
+  {
+    return static_cast<int>(
+        std::clamp<int64_t>(br::floorDivide(y - y0, dy), 0, tiles_y - 1));
+  }
+  void init(const size_t num_layers,
+            const frCoord x0_in,
+            const frCoord dx_in,
+            const int tx,
+            const frCoord y0_in,
+            const frCoord dy_in,
+            const int ty)
+  {
+    tiles_x = std::max(1, tx);
+    tiles_y = std::max(1, ty);
+    x0 = x0_in;
+    y0 = y0_in;
+    dx = std::max<frCoord>(1, dx_in);
+    dy = std::max<frCoord>(1, dy_in);
+    buckets.assign(num_layers,
+                   std::vector<std::vector<odb::Rect>>(
+                       static_cast<size_t>(tiles_x) * tiles_y));
+  }
+  void insert(const int z, const odb::Rect& rect)
+  {
+    const int xlo = tileX(rect.xMin());
+    const int xhi = tileX(rect.xMax());
+    const int ylo = tileY(rect.yMin());
+    const int yhi = tileY(rect.yMax());
+    auto& layer_buckets = buckets[z];
+    for (int ty = ylo; ty <= yhi; ty++) {
+      for (int tx = xlo; tx <= xhi; tx++) {
+        layer_buckets[static_cast<size_t>(ty) * tiles_x + tx].push_back(rect);
+      }
+    }
+  }
+  bool conflicts(const int z, const odb::Rect& fill, const frCoord need) const
+  {
+    const int xlo = tileX(static_cast<int64_t>(fill.xMin()) - need);
+    const int xhi = tileX(static_cast<int64_t>(fill.xMax()) + need);
+    const int ylo = tileY(static_cast<int64_t>(fill.yMin()) - need);
+    const int yhi = tileY(static_cast<int64_t>(fill.yMax()) + need);
+    const auto& layer_buckets = buckets[z];
+    for (int ty = ylo; ty <= yhi; ty++) {
+      for (int tx = xlo; tx <= xhi; tx++) {
+        for (const odb::Rect& o :
+             layer_buckets[static_cast<size_t>(ty) * tiles_x + tx]) {
+          const int ddx
+              = std::max(o.xMin() - fill.xMax(), fill.xMin() - o.xMax());
+          const int ddy
+              = std::max(o.yMin() - fill.yMax(), fill.yMin() - o.yMax());
+          if (std::max(ddx, ddy) < need) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+};
 
 void BonnRouteDR::writeNets()
 {
@@ -9639,15 +9745,21 @@ void BonnRouteDR::writeNets()
   // FlexDR objects and the routing space, which the writes above leave
   // unchanged.
   if (params_.notch_fill) {
+    NotchFillIndex fill_index;
+    fill_index.init(layers_.size(),
+                    tile_x0_,
+                    tile_dx_,
+                    tiles_x_,
+                    tile_y0_,
+                    tile_dy_,
+                    tiles_y_);
     for (size_t k = 0; k < ids.size(); k++) {
       if (!written[k]) {
         continue;
       }
       const int id = ids[k];
       const size_t first_fill = notch_fill_rects.size();
-      if (params_.notch_fill) {
-        fillNotches(nets_[id].net, id, notch_fill_rects);
-      }
+      fillNotches(nets_[id].net, id, notch_fill_rects, fill_index);
       for (size_t f = first_fill; f < notch_fill_rects.size(); f++) {
         written_fills.emplace_back(id, f);
       }
@@ -9670,7 +9782,8 @@ void BonnRouteDR::writeNets()
 void BonnRouteDR::fillNotches(
     frNet* net,
     const int id,
-    std::vector<std::pair<frLayerNum, odb::Rect>>& fills)
+    std::vector<std::pair<frLayerNum, odb::Rect>>& fills,
+    NotchFillIndex& fill_index)
 {
   // drt checks the spacing between separated pieces of one net's metal on
   // a layer (same-net Metal Spacing): a via pad next to a jog of its own
@@ -9780,17 +9893,7 @@ void BonnRouteDR::fillNotches(
         continue;
       }
       const frCoord need = spacing(z, fill.minDXDY(), fill.minDXDY(), 0);
-      if (std::ranges::any_of(fills, [&](const auto& other) {
-            if (other.first != layer) {
-              return false;
-            }
-            const odb::Rect& o = other.second;
-            const int dx
-                = std::max(o.xMin() - fill.xMax(), fill.xMin() - o.xMax());
-            const int dy
-                = std::max(o.yMin() - fill.yMax(), fill.yMin() - o.yMax());
-            return std::max(dx, dy) < need;
-          })) {
+      if (fill_index.conflicts(z, fill, need)) {
         continue;
       }
       // Anchored at a via origin or a wire end of the net on this layer
@@ -9822,6 +9925,7 @@ void BonnRouteDR::fillNotches(
       net->addPatchWire(std::move(pwire));
       pieces.push_back({layer, fill, true});
       fills.emplace_back(layer, fill);
+      fill_index.insert(z, fill);
       notch_fills_++;
     }
   }

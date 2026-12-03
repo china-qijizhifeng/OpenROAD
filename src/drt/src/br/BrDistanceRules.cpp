@@ -336,48 +336,52 @@ void DistanceRuleChecker::check(const Point l,
     grid_->collect(
         layer,
         scratch.base_windows[k].bloated(options.margin_x, options.margin_y),
-        scratch.windows[k]);
+        scratch.windows[k],
+        options.intervals);
     result.intervals += scratch.windows[k].intervals;
   }
   // Locations whose windows lie in the known area (as shifts of l).
-  int64_t kx_lo = -kFar;
-  int64_t kx_hi = kFar;
-  int64_t ky_lo = -kFar;
-  int64_t ky_hi = kFar;
-  for (size_t k = 0; k < num_layers; k++) {
-    const Rect& w = scratch.base_windows[k];
-    const GridWindow& gw = scratch.windows[k];
-    if (gw.rows.empty()) {
-      continue;
-    }
-    // Rows run along `along` (x for a horizontal layer).
-    const Coord w_along_lo = gw.horizontal ? w.xlo : w.ylo;
-    const Coord w_along_hi = gw.horizontal ? w.xhi : w.yhi;
-    const Coord w_cross_lo = gw.horizontal ? w.ylo : w.xlo;
-    const Coord w_cross_hi = gw.horizontal ? w.yhi : w.xhi;
-    int64_t along_lo = -kFar;
-    int64_t along_hi = kFar;
-    for (const KnownRow& row : gw.rows) {
-      if (row.cross_lo > w_cross_hi || row.cross_hi <= w_cross_lo) {
+  int64_t kx_lo = options.intervals ? -kFar : 0;
+  int64_t kx_hi = options.intervals ? kFar : 0;
+  int64_t ky_lo = options.intervals ? -kFar : 0;
+  int64_t ky_hi = options.intervals ? kFar : 0;
+  if (options.intervals) {
+    for (size_t k = 0; k < num_layers; k++) {
+      const Rect& w = scratch.base_windows[k];
+      const GridWindow& gw = scratch.windows[k];
+      if (gw.rows.empty()) {
         continue;
       }
-      along_lo
-          = std::max<int64_t>(along_lo, int64_t{row.along_lo} - w_along_lo);
-      along_hi
-          = std::min<int64_t>(along_hi, int64_t{row.along_hi} - 1 - w_along_hi);
-    }
-    const int64_t cross_lo = int64_t{gw.rows.front().cross_lo} - w_cross_lo;
-    const int64_t cross_hi = int64_t{gw.rows.back().cross_hi} - 1 - w_cross_hi;
-    if (gw.horizontal) {
-      kx_lo = std::max(kx_lo, along_lo);
-      kx_hi = std::min(kx_hi, along_hi);
-      ky_lo = std::max(ky_lo, cross_lo);
-      ky_hi = std::min(ky_hi, cross_hi);
-    } else {
-      ky_lo = std::max(ky_lo, along_lo);
-      ky_hi = std::min(ky_hi, along_hi);
-      kx_lo = std::max(kx_lo, cross_lo);
-      kx_hi = std::min(kx_hi, cross_hi);
+      // Rows run along `along` (x for a horizontal layer).
+      const Coord w_along_lo = gw.horizontal ? w.xlo : w.ylo;
+      const Coord w_along_hi = gw.horizontal ? w.xhi : w.yhi;
+      const Coord w_cross_lo = gw.horizontal ? w.ylo : w.xlo;
+      const Coord w_cross_hi = gw.horizontal ? w.yhi : w.xhi;
+      int64_t along_lo = -kFar;
+      int64_t along_hi = kFar;
+      for (const KnownRow& row : gw.rows) {
+        if (row.cross_lo > w_cross_hi || row.cross_hi <= w_cross_lo) {
+          continue;
+        }
+        along_lo
+            = std::max<int64_t>(along_lo, int64_t{row.along_lo} - w_along_lo);
+        along_hi = std::min<int64_t>(along_hi,
+                                     int64_t{row.along_hi} - 1 - w_along_hi);
+      }
+      const int64_t cross_lo = int64_t{gw.rows.front().cross_lo} - w_cross_lo;
+      const int64_t cross_hi
+          = int64_t{gw.rows.back().cross_hi} - 1 - w_cross_hi;
+      if (gw.horizontal) {
+        kx_lo = std::max(kx_lo, along_lo);
+        kx_hi = std::min(kx_hi, along_hi);
+        ky_lo = std::max(ky_lo, cross_lo);
+        ky_hi = std::min(ky_hi, cross_hi);
+      } else {
+        ky_lo = std::max(ky_lo, along_lo);
+        ky_hi = std::min(ky_hi, along_hi);
+        kx_lo = std::max(kx_lo, cross_lo);
+        kx_hi = std::min(kx_hi, cross_hi);
+      }
     }
   }
   kx_lo = std::min<int64_t>(kx_lo, 0);
@@ -657,7 +661,8 @@ RipupLevel DistanceRuleChecker::shapeLevel(const int layer,
   thread_local GridWindow window;
   const ShapeClassTable& classes = grid_->classes();
   const Coord reach = classes.reachOf(cls);
-  grid_->collect(layer, rect.bloated(reach, reach), window);
+  grid_->collect(
+      layer, rect.bloated(reach, reach), window, /*need_known_rows=*/false);
   const PlacedShape shape{rect, cls, line_end_ends};
   RipupLevel level = 0;
   if (nets != nullptr) {

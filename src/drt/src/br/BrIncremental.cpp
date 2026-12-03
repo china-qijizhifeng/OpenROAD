@@ -1742,7 +1742,9 @@ void BonnRouteDR::routeIncremental(std::vector<odb::Rect>& regions)
   const int potential = params_.potential;
   params_.potential = params_.incremental_potential;
   SyncStats stats;
+  shape_grid_.unfreezeFixedWide();
   syncInstances(stats);
+  shape_grid_.freezeFixedWide();
   syncNets(stats);
   if (params_.incremental_check > 0) {
     int64_t bad_nets = 0;
