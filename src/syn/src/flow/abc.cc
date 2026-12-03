@@ -6,7 +6,6 @@
 
 #include <cassert>
 #include <cstdint>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -93,6 +92,9 @@ void abcRoundtrip(Graph& g,
   }
 
   std::vector<int> net2lit(g.tableSize(), -1);
+  // 0 = non-AIG / not in AIG, 1 = AIG net not yet exported as PO,
+  // 2 = AIG net already exported as PO.
+  std::vector<uint8_t> poState(g.tableSize(), 0);
   std::vector<Net> ci2net;  // CI index → original Net
   std::vector<Net> co2net;  // CO index → PO net to replace
 
@@ -117,6 +119,8 @@ void abcRoundtrip(Graph& g,
     }
   });
 
+  ci2net.reserve(nCi);
+
   abc::Gia_Man_t* pGia = abc::Gia_ManStart(1 + nCi + nAnd + nCi);
   char name[] = "syn";  // Abc_UtilStrsav mistakenly uses char* not const char*
   pGia->pName = abc::Abc_UtilStrsav(name);
@@ -138,25 +142,30 @@ void abcRoundtrip(Graph& g,
       int litB = net2lit[Graph::netId(op->b()[offset])];
       assert(litA >= 0 && litB >= 0);
       net2lit[id] = abc::Gia_ManHashAnd(pGia, litA, litB);
+      poState[id] = 1;
     } else if (auto* op = inst->try_as<Andnot>()) {
       int litA = net2lit[Graph::netId(op->a()[offset])];
       int litB = net2lit[Graph::netId(op->b()[offset])];
       assert(litA >= 0 && litB >= 0);
       net2lit[id] = abc::Gia_ManHashAnd(pGia, litA, litB ^ 1);
+      poState[id] = 1;
     } else if (auto* op = inst->try_as<Or>()) {
       int litA = net2lit[Graph::netId(op->a()[offset])];
       int litB = net2lit[Graph::netId(op->b()[offset])];
       assert(litA >= 0 && litB >= 0);
       // Or(a,b) = ~(~a & ~b)
       net2lit[id] = abc::Gia_ManHashAnd(pGia, litA ^ 1, litB ^ 1) ^ 1;
+      poState[id] = 1;
     } else if (auto* op = inst->try_as<Not>()) {
       int litA = net2lit[Graph::netId(op->a()[offset])];
       assert(litA >= 0);
       net2lit[id] = litA ^ 1;
+      poState[id] = 1;
     } else if (auto* op = inst->try_as<Buffer>()) {
       int litA = net2lit[Graph::netId(op->a()[offset])];
       assert(litA >= 0);
       net2lit[id] = litA;
+      poState[id] = 1;
     } else {
       // PI boundary: create a CI
       int lit = abc::Gia_ManAppendCi(pGia);
@@ -165,15 +174,12 @@ void abcRoundtrip(Graph& g,
     }
   });
 
-  // Collect POs: nets consumed by non-AIG instances
-  // Use a set to avoid duplicates
-  std::set<uint32_t> poSet;
+  // Collect POs: nets produced by AIG gates and consumed by non-AIG instances.
   g.forEachInstance([&](const Instance* inst) {
     if (isAig(inst)) {
       return;
     }
-    if (inst->is<TieLow>() || inst->is<TieHigh>() || inst->is<TieX>()
-        || inst->is<Not>()) {
+    if (inst->is<TieLow>() || inst->is<TieHigh>() || inst->is<TieX>()) {
       return;
     }
 
@@ -186,25 +192,18 @@ void abcRoundtrip(Graph& g,
       if (fanin.isConst()) {
         return;
       }
-      uint32_t fid = Graph::netId(fanin);
-      if (net2lit[fid] < 0) {
-        return;  // not in the AIG
+      const uint32_t fid = Graph::netId(fanin);
+      if (poState[fid] != 1) {
+        return;  // not produced by an AIG gate, or already exported as PO
       }
 
-      if (tentative_name && fanout[Graph::netId(fanin)] < naming_threshold) {
+      if (tentative_name && fanout[fid] < naming_threshold) {
         return;
       }
 
-      // Only add if this net is produced by an AIG gate, or is
-      // the complement of such
-      auto [producer, off] = g.resolve(fanin);
-      if (!isAig(producer)) {
-        return;
-      }
-      if (poSet.insert(fid).second) {
-        abc::Gia_ManAppendCo(pGia, net2lit[fid]);
-        co2net.push_back(fanin);
-      }
+      poState[fid] = 2;
+      abc::Gia_ManAppendCo(pGia, net2lit[fid]);
+      co2net.push_back(fanin);
     });
   });
 

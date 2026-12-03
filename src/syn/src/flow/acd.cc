@@ -286,10 +286,11 @@ std::optional<CellMatch> MatchCache::match(Truth6 tt, int arity)
   NPN to_canonical;
   const Truth6 canonical = npnSemiclass(tt, arity, to_canonical);
 
-  const auto bucket_it = index_.classes.find({arity, canonical});
+  const cm::TargetIndex::FastRange range
+      = index_.findClassRange(arity, canonical);
   std::optional<CellMatch> best;
-  if (bucket_it != index_.classes.end()) {
-    for (const auto& target : bucket_it->second) {
+  if (range) {
+    for (const auto& target : index_.targetsAt(range)) {
       const NPN residual = (target.via * to_canonical).inv();
       if (residual.isPermutation()) {
         const Cost area = (Cost) target.cell->area();
@@ -510,23 +511,6 @@ struct Round
 
   Cost cost = 0;
 };
-
-Truth6 swapVars6(Truth6 t, int i, int j)
-{
-  if (i == j) {
-    return t;
-  }
-  if (i > j) {
-    std::swap(i, j);
-  }
-  const Truth6 mi = cofactor_masks[i];
-  const Truth6 mj = cofactor_masks[j];
-  const Truth6 stay = t & ~(mi ^ mj);  // x_i == x_j
-  const Truth6 i1j0 = t & mi & ~mj;    // x_i=1, x_j=0
-  const Truth6 i0j1 = t & ~mi & mj;    // x_i=0, x_j=1
-  const int d = (1 << j) - (1 << i);
-  return stay | (i1j0 << d) | (i0j1 >> d);
-}
 
 // Partition the inputs of `f` into symmetry classes: positions in the same
 // class are mutually interchangeable. Returns a class id per position
@@ -1142,7 +1126,7 @@ std::unique_ptr<Round> Search::recurse(TruthTable f,
     std::unique_ptr<Round> s0, s1;
     debugPrint(logger_, utl::SYN, "acd", 3, "{:{}s} splitting", "", depth * 2);
 
-    static std::array output0 = {0};
+    std::array<int, 1> output0 = {0};
     if ((s0 = recurse(f0,
                       output0,
                       depth + 1,
@@ -1152,7 +1136,7 @@ std::unique_ptr<Round> Search::recurse(TruthTable f,
                                 * slackUpperBound(f.variables(), 1),
                       prior_si))
         != nullptr) {
-      static std::array output1 = {1};
+      std::array<int, 1> output1 = {1};
       if ((s1 = recurse(f1,
                         output1,
                         depth + 1,
@@ -1274,32 +1258,25 @@ std::unique_ptr<Round> Search::tryBoundChoice(const TruthTable& g,
 
       // Shrink the decoder to its support over the bn bound vars, then look
       // up a P-only library cell for it.
-      std::vector<int> bound_var_indices;
+      int bound_var_indices[kMaxBoundVars];
+      int arity = 0;
       for (int v = 0; v < bn; ++v) {
         const Truth6 mv = cofactor_masks[v];
         if ((decoder & ~mv) != ((decoder & mv) >> (1 << v))) {
-          bound_var_indices.push_back(v);
+          bound_var_indices[arity++] = v;
         }
       }
-      const int arity = (int) bound_var_indices.size();
       if (arity == 0) {
         continue;  // constant decoder: not a useful round
       }
       if (lateral && arity < 2) {
         continue;
       }
-      Truth6 shrunk = 0;
-      for (int b = 0; b < (1 << bn); ++b) {
-        if (!(decoder & (Truth6) 1 << b)) {
-          continue;
+      Truth6 shrunk = decoder;
+      for (int k = 0; k < arity; ++k) {
+        if (bound_var_indices[k] != k) {
+          shrunk = swapVars6(shrunk, k, bound_var_indices[k]);
         }
-        int nb = 0;
-        for (int k = 0; k < arity; ++k) {
-          if (b & (1 << bound_var_indices[k])) {
-            nb |= 1 << k;
-          }
-        }
-        shrunk |= (Truth6) 1 << nb;
       }
       shrunk &= mask6(arity);
 

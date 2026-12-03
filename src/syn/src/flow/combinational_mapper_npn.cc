@@ -22,14 +22,6 @@ const Truth6 cofactor_masks[6] = {
     0xffffffff00000000,
 };
 
-Truth6 mask6(const int size)
-{
-  if (size == 6) {
-    return 0xffffffffffffffff;
-  }
-  return ((Truth6) 1 << (1 << size)) - 1;
-}
-
 // Returns a canonical representative of m's NPN-equivalence class — the
 // set of functions reachable from m by input permutation, input inversion,
 // and output inversion — and fills `npn` with the transform mapping m to
@@ -98,23 +90,7 @@ Truth6 npnSemiclass(Truth6 m, const int ninputs, NPN& npn)
     order[j] = i;
   }
 
-  Truth6 sc = 0;
-
-  for (int idx1 = 0; idx1 < nbits; idx1++) {
-    if (!(m & (Truth6) 1 << idx1)) {
-      continue;
-    }
-
-    int idx2 = 0;
-    for (int j = 0; j < ninputs; j++) {
-      const int pj = order[j];
-      if ((!!(idx1 & 1 << pj)) ^ compls[pj]) {
-        idx2 |= 1 << j;
-      }
-    }
-
-    sc |= (Truth6) 1 << idx2;
-  }
+  const Truth6 sc = applyVarTransform6(m, ninputs, compls, order);
 
   for (int i = 0; i < ninputs; i++) {
     npn.input_complement[i] = compls[i];
@@ -207,32 +183,20 @@ repolarize:
   }
 
   for (int ambi = 0; ambi < nbits; ambi = ((ambi | ambimask) + 1) & ~ambimask) {
-  next_round:
-    {
-      Truth6 sc = 0;
-      for (int idx1 = 0; idx1 < nbits; idx1++) {
-        if (!(m & (Truth6) 1 << idx1)) {
-          continue;
-        }
-
-        int idx2 = 0;
-        for (int j = 0; j < ninputs; j++) {
-          int pj = order[j];
-          if ((!!(idx1 & 1 << pj)) ^ compls[pj] ^ !!(ambi & 1 << pj)) {
-            idx2 |= 1 << j;
-          }
-        }
-
-        sc |= (Truth6) 1 << idx2;
-      }
-
-      for (int i = 0; i < ninputs; i++) {
-        npn.input_complement[i] = compls[i] ^ !!(ambi & 1 << i);
-        npn.permutation[order[i]] = i;
-      }
-
-      cb(sc, npn);
+    bool eff_compls[6] = {};
+    for (int i = 0; i < ninputs; i++) {
+      eff_compls[i] = compls[i] ^ !!(ambi & (1 << i));
     }
+  next_round: {
+    const Truth6 sc = applyVarTransform6(m, ninputs, eff_compls, order);
+
+    for (int i = 0; i < ninputs; i++) {
+      npn.input_complement[i] = eff_compls[i];
+      npn.permutation[order[i]] = i;
+    }
+
+    cb(sc, npn);
+  }
 
     for (int j = ninputs - 2; j >= 0; j--) {
       if (tied[j]) {

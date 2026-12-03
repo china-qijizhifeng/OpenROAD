@@ -2,6 +2,11 @@
 // Copyright (c) 2026, The OpenROAD Authors
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <set>
 #include <string>
@@ -43,8 +48,285 @@ struct PinIdLess
   }
 };
 
-// The drivers a cut is built out of
+// The drivers a cut is built out of (used for commit() over the whole design)
 using ConePins = std::set<const sta::Pin*, PinIdLess>;
+
+// Inline-storage small containers for per-cut enumeration state. Cuts hold at
+// most max_cells (~20) drivers and max_intermediate_leaves (~8) leaves, so
+// inline stack buffers eliminate tens of millions of heap allocations per run
+// while preserving exact PinIdLess deterministic ordering.
+class SmallPinVec
+{
+ public:
+  static constexpr size_t kInline = 16;
+
+  SmallPinVec() = default;
+  SmallPinVec(std::initializer_list<const sta::Pin*> init)
+  {
+    for (const sta::Pin* p : init) {
+      push_back(p);
+    }
+  }
+  SmallPinVec(const SmallPinVec& other) : size_(other.size_)
+  {
+    if (other.overflow_.empty()) {
+      std::copy_n(other.inline_.data(), size_, inline_.data());
+    } else {
+      overflow_ = other.overflow_;
+    }
+  }
+  SmallPinVec& operator=(const SmallPinVec& other)
+  {
+    if (this != &other) {
+      size_ = other.size_;
+      if (other.overflow_.empty()) {
+        overflow_.clear();
+        std::copy_n(other.inline_.data(), size_, inline_.data());
+      } else {
+        overflow_ = other.overflow_;
+      }
+    }
+    return *this;
+  }
+
+  size_t size() const { return size_; }
+  const sta::Pin* operator[](const size_t i) const { return data()[i]; }
+  const sta::Pin* const* data() const
+  {
+    return overflow_.empty() ? inline_.data() : overflow_.data();
+  }
+  const sta::Pin** data()
+  {
+    return overflow_.empty() ? inline_.data() : overflow_.data();
+  }
+  const sta::Pin* const* begin() const { return data(); }
+  const sta::Pin* const* end() const { return data() + size_; }
+
+  void push_back(const sta::Pin* p)
+  {
+    if (overflow_.empty()) {
+      if (size_ < kInline) {
+        inline_[size_++] = p;
+        return;
+      }
+      overflow_.assign(inline_.begin(), inline_.end());
+    }
+    overflow_.push_back(p);
+    size_++;
+  }
+
+  void eraseAt(const size_t idx)
+  {
+    assert(idx < size_);
+    const sta::Pin** ptr = data();
+    for (size_t i = idx + 1; i < size_; i++) {
+      ptr[i - 1] = ptr[i];
+    }
+    size_--;
+    if (!overflow_.empty()) {
+      overflow_.pop_back();
+    }
+  }
+
+  void eraseValue(const sta::Pin* p)
+  {
+    const sta::Pin* const* ptr = data();
+    for (size_t i = 0; i < size_; i++) {
+      if (ptr[i] == p) {
+        eraseAt(i);
+        return;
+      }
+    }
+  }
+
+  std::vector<const sta::Pin*> toVector() const
+  {
+    return std::vector<const sta::Pin*>(begin(), end());
+  }
+
+ private:
+  std::array<const sta::Pin*, kInline> inline_{};
+  std::vector<const sta::Pin*> overflow_;
+  size_t size_ = 0;
+};
+
+class SmallPinSet
+{
+ public:
+  static constexpr size_t kInline = 32;
+  struct Entry
+  {
+    uint32_t id = 0;
+    const sta::Pin* pin = nullptr;
+  };
+
+  SmallPinSet() = default;
+  SmallPinSet(const SmallPinSet& other) : size_(other.size_)
+  {
+    if (other.overflow_.empty()) {
+      std::copy_n(other.inline_.data(), size_, inline_.data());
+    } else {
+      overflow_ = other.overflow_;
+    }
+  }
+  SmallPinSet& operator=(const SmallPinSet& other)
+  {
+    if (this != &other) {
+      size_ = other.size_;
+      if (other.overflow_.empty()) {
+        overflow_.clear();
+        std::copy_n(other.inline_.data(), size_, inline_.data());
+      } else {
+        overflow_ = other.overflow_;
+      }
+    }
+    return *this;
+  }
+
+  bool count(const sta::Pin* pin) const
+  {
+    const Entry* ptr = data();
+    for (size_t i = 0; i < size_; i++) {
+      if (ptr[i].pin == pin) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void insert(const sta::Pin* pin, const uint32_t id)
+  {
+    Entry* ptr = data();
+    size_t pos = 0;
+    while (pos < size_ && ptr[pos].id < id) {
+      pos++;
+    }
+    if (pos < size_ && ptr[pos].id == id) {
+      return;
+    }
+    if (overflow_.empty()) {
+      if (size_ < kInline) {
+        for (size_t i = size_; i > pos; i--) {
+          inline_[i] = inline_[i - 1];
+        }
+        inline_[pos] = Entry{.id = id, .pin = pin};
+        size_++;
+        return;
+      }
+      overflow_.assign(inline_.begin(), inline_.end());
+    }
+    overflow_.insert(overflow_.begin() + pos, Entry{.id = id, .pin = pin});
+    size_++;
+  }
+
+  const Entry* data() const
+  {
+    return overflow_.empty() ? inline_.data() : overflow_.data();
+  }
+  Entry* data()
+  {
+    return overflow_.empty() ? inline_.data() : overflow_.data();
+  }
+  const Entry* begin() const { return data(); }
+  const Entry* end() const { return data() + size_; }
+
+ private:
+  std::array<Entry, kInline> inline_{};
+  std::vector<Entry> overflow_;
+  size_t size_ = 0;
+};
+
+class SmallPinIntMap
+{
+ public:
+  static constexpr size_t kInline = 32;
+  struct Entry
+  {
+    const sta::Pin* pin = nullptr;
+    int val = 0;
+  };
+
+  SmallPinIntMap() = default;
+  SmallPinIntMap(const SmallPinIntMap& other) : size_(other.size_)
+  {
+    if (other.overflow_.empty()) {
+      std::copy_n(other.inline_.data(), size_, inline_.data());
+    } else {
+      overflow_ = other.overflow_;
+    }
+  }
+  SmallPinIntMap& operator=(const SmallPinIntMap& other)
+  {
+    if (this != &other) {
+      size_ = other.size_;
+      if (other.overflow_.empty()) {
+        overflow_.clear();
+        std::copy_n(other.inline_.data(), size_, inline_.data());
+      } else {
+        overflow_ = other.overflow_;
+      }
+    }
+    return *this;
+  }
+
+  const int* find(const sta::Pin* pin) const
+  {
+    const Entry* ptr = data();
+    for (size_t i = 0; i < size_; i++) {
+      if (ptr[i].pin == pin) {
+        return &ptr[i].val;
+      }
+    }
+    return nullptr;
+  }
+
+  int at(const sta::Pin* pin) const
+  {
+    const int* p = find(pin);
+    assert(p != nullptr);
+    return *p;
+  }
+
+  int getOrZero(const sta::Pin* pin) const
+  {
+    const int* p = find(pin);
+    return p ? *p : 0;
+  }
+
+  int& operator[](const sta::Pin* pin)
+  {
+    Entry* ptr = data();
+    for (size_t i = 0; i < size_; i++) {
+      if (ptr[i].pin == pin) {
+        return ptr[i].val;
+      }
+    }
+    if (overflow_.empty()) {
+      if (size_ < kInline) {
+        inline_[size_] = Entry{.pin = pin, .val = 0};
+        return inline_[size_++].val;
+      }
+      overflow_.assign(inline_.begin(), inline_.end());
+    }
+    overflow_.push_back(Entry{.pin = pin, .val = 0});
+    size_++;
+    return overflow_.back().val;
+  }
+
+ private:
+  const Entry* data() const
+  {
+    return overflow_.empty() ? inline_.data() : overflow_.data();
+  }
+  Entry* data()
+  {
+    return overflow_.empty() ? inline_.data() : overflow_.data();
+  }
+
+  std::array<Entry, kInline> inline_{};
+  std::vector<Entry> overflow_;
+  size_t size_ = 0;
+};
 
 class Resynthesis : public sta::dbStaState
 {
@@ -88,64 +370,63 @@ class Resynthesis : public sta::dbStaState
   bool isMultiOutput(const sta::Pin* pin);
 
   // Is `pin` expanded into the cone with its whole fanout inside the mffc?
-  bool containedInMffc(
-      const ConePins& drivers_in_cone,
-      const std::unordered_map<const sta::Pin*, int>& mffc_users,
-      const sta::Pin* pin);
+  bool containedInMffc(const SmallPinSet& drivers_in_cone,
+                       const SmallPinIntMap& mffc_users,
+                       const sta::Pin* pin);
 
   // Would `pin`'s gate be left dead behind by the cut?
-  bool entersMffc(const ConePins& drivers_in_cone,
-                  const std::unordered_map<const sta::Pin*, int>& mffc_users,
+  bool entersMffc(const SmallPinSet& drivers_in_cone,
+                  const SmallPinIntMap& mffc_users,
                   const sta::Pin* pin);
 
   // Pull `pin`'s gate into the mffc, and recursively any of its fanins which
   // are only kept alive by it.
-  void refMffc(const ConePins& drivers_in_cone,
+  void refMffc(const SmallPinSet& drivers_in_cone,
                int& mffc_size,
-               std::unordered_map<const sta::Pin*, int>& mffc_users,
+               SmallPinIntMap& mffc_users,
                const sta::Pin* pin);
 
   bool expandableDriver(odb::dbITerm* driver);
 
   // Take in gates below the cut for as long as that brings its output count
   // down.  Grows the cone; leaves and outputs move with it.
-  void expandForward(std::vector<const sta::Pin*>& leaves,
-                     ConePins& drivers_in_cone,
-                     std::unordered_map<const sta::Pin*, int>& cut_users,
+  void expandForward(SmallPinVec& leaves,
+                     SmallPinSet& drivers_in_cone,
+                     SmallPinIntMap& cut_users,
                      int& ngates,
                      int& nouterfans);
-  bool takeInOneGate(std::vector<const sta::Pin*>& leaves,
-                     ConePins& drivers_in_cone,
-                     std::unordered_map<const sta::Pin*, int>& cut_users,
+  bool takeInOneGate(SmallPinVec& leaves,
+                     SmallPinSet& drivers_in_cone,
+                     SmallPinIntMap& cut_users,
                      int& ngates,
                      int& nouterfans);
 
   // Take `g` in if it accounts for two or more of the cut's outputs.
   bool takeInGate(odb::dbInst* g,
-                  std::vector<const sta::Pin*>& leaves,
-                  ConePins& drivers_in_cone,
-                  std::unordered_map<const sta::Pin*, int>& cut_users,
+                  SmallPinVec& leaves,
+                  SmallPinSet& drivers_in_cone,
+                  SmallPinIntMap& cut_users,
                   int& ngates,
                   int& nouterfans);
 
   // Recover the cone instances in a deterministic order, pick out the drivers
   // which are outputs of the cut, and describe the cut as a `GateNetwork` over
   // `leaves`.
-  void collectCone(const std::vector<const sta::Pin*>& leaves,
-                   const ConePins& drivers_in_cone,
-                   const std::unordered_map<const sta::Pin*, int>& cut_users,
+  void collectCone(const SmallPinVec& leaves,
+                   const SmallPinSet& drivers_in_cone,
+                   const SmallPinIntMap& cut_users,
                    std::vector<odb::dbInst*>& cone,
                    std::vector<const sta::Pin*>& roots,
                    GateNetwork& net);
 
   void expandCut(int wedge,
-                 std::vector<const sta::Pin*> leaves,
+                 SmallPinVec leaves,
                  int ngates,
                  int mffc_size,
                  int nouterfans,
-                 ConePins drivers_in_cone,
-                 std::unordered_map<const sta::Pin*, int> cut_users,
-                 std::unordered_map<const sta::Pin*, int> mffc_users);
+                 SmallPinSet drivers_in_cone,
+                 SmallPinIntMap cut_users,
+                 SmallPinIntMap mffc_users);
 
   // Total cell area `net` is built from.
   float networkArea(const GateNetwork& net);
@@ -168,10 +449,27 @@ class Resynthesis : public sta::dbStaState
     float gain;
   };
 
+  struct CutTask
+  {
+    size_t head_idx = 0;
+    std::vector<const sta::Pin*> leaves;
+    GateNetwork orig_net;
+    SynthesisProblem problem;
+    float orig_slack = 0.0f;
+    int mffc_size = 0;
+    size_t cone_size = 0;
+  };
+
+  void flushPendingCuts();
+
   // Build `s.replacement` into the netlist and note the drivers it obsoletes.
   bool applySubstitution(const Substitution& s, ConePins& obsoleted);
-  // Best over the cuts enumerated for the pin in hand
-  std::optional<Substitution> pin_best_;
+  // Per-head best substitutions indexed by `active_heads_` position
+  std::vector<const sta::Pin*> active_heads_;
+  std::vector<std::optional<Substitution>> head_best_;
+  size_t current_head_idx_ = 0;
+  std::vector<CutTask> pending_cuts_;
+  static constexpr size_t kCutBatchSize = 512;
   // One per pin that had anything worth doing, over the whole run
   std::vector<Substitution> substitutions_;
 
@@ -190,6 +488,8 @@ class Resynthesis : public sta::dbStaState
   cm::TargetIndex index_;
   // Kept across `synthesize` calls: the matches carry over between cuts
   std::optional<MatchCache> match_cache_;
+  std::vector<MatchCache> thread_caches_;
+  int num_threads_ = 1;
   DelayEstimationParameters dparams_;
   // Slack has to improve by at least this much to be worth anything
   float epsilon_ = 0.0f;

@@ -5,13 +5,14 @@
 // standard cells from a liberty library using cut-based technology
 // mapping with NPN canonicalization.
 
+#include <omp.h>
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <map>
 #include <memory>
 #include <set>
 #include <span>
@@ -86,28 +87,98 @@ static Truth6 recode6(const Truth6 t1,
                       const Net* vars2,
                       const int nvars2)
 {
-  Truth6 t2 = 0;
-  for (int i2 = 0; i2 < (1 << nvars2); i2++) {
-    int i1 = 0;
-    int var2i = 0;
-    for (int var1i = 0; var1i < nvars1; var1i++) {
-      while (var2i < nvars2
-             && Graph::netId(vars2[var2i]) < Graph::netId(vars1[var1i])) {
-        var2i++;
-      }
-      if (var2i == nvars2) {
-        break;
-      }
-      if (i2 & 1 << var2i) {
-        i1 |= 1 << var1i;
-      }
-    }
-    if (t1 & (Truth6) 1 << i1) {
-      t2 |= (Truth6) 1 << i2;
-    }
+  uint32_t ids1[kCutMaximum];
+  uint32_t ids2[kCutMaximum];
+  for (int i = 0; i < nvars1; i++) {
+    ids1[i] = Graph::netId(vars1[i]);
   }
-  return t2;
+  for (int i = 0; i < nvars2; i++) {
+    ids2[i] = Graph::netId(vars2[i]);
+  }
+  return syn::recode6(t1, ids1, nvars1, ids2, nvars2);
 }
+
+// Reusable open-addressed 64-bit hash set with O(1) generation-stamped clear.
+// Eliminates per-node heap allocations during cut deduplication.
+class FlatHashSet64
+{
+ public:
+  explicit FlatHashSet64(const size_t min_capacity = 256)
+  {
+    size_t cap = 64;
+    while (cap < min_capacity) {
+      cap <<= 1;
+    }
+    keys_.assign(cap, 0);
+    stamps_.assign(cap, 0);
+    mask_ = cap - 1;
+  }
+
+  void clear()
+  {
+    if (++epoch_ == 0) {
+      std::fill(stamps_.begin(), stamps_.end(), 0);
+      epoch_ = 1;
+    }
+    size_ = 0;
+  }
+
+  // Returns true if `key` was newly inserted, false if already present.
+  bool insert(const uint64_t key)
+  {
+    if ((size_ + 1) * 2 > keys_.size()) {
+      grow();
+    }
+    size_t idx = mix(key) & mask_;
+    while (stamps_[idx] == epoch_) {
+      if (keys_[idx] == key) {
+        return false;
+      }
+      idx = (idx + 1) & mask_;
+    }
+    keys_[idx] = key;
+    stamps_[idx] = epoch_;
+    size_++;
+    return true;
+  }
+
+ private:
+  static size_t mix(uint64_t k)
+  {
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33;
+    return static_cast<size_t>(k);
+  }
+
+  void grow()
+  {
+    const size_t new_cap = keys_.size() * 2;
+    const size_t new_mask = new_cap - 1;
+    std::vector<uint64_t> new_keys(new_cap, 0);
+    std::vector<uint32_t> new_stamps(new_cap, 0);
+    for (size_t i = 0; i < keys_.size(); i++) {
+      if (stamps_[i] == epoch_) {
+        size_t idx = mix(keys_[i]) & new_mask;
+        while (new_stamps[idx] == 1) {
+          idx = (idx + 1) & new_mask;
+        }
+        new_keys[idx] = keys_[i];
+        new_stamps[idx] = 1;
+      }
+    }
+    keys_ = std::move(new_keys);
+    stamps_ = std::move(new_stamps);
+    mask_ = new_mask;
+    epoch_ = 1;
+  }
+
+  std::vector<uint64_t> keys_;
+  std::vector<uint32_t> stamps_;
+  size_t mask_ = 0;
+  size_t size_ = 0;
+  uint32_t epoch_ = 1;
+};
 
 static bool checkSupport6(const Truth6 t, const int var_idx)
 {
@@ -119,6 +190,7 @@ struct ClassMatch
 {
   Truth6 semiclass = 0;
   NPN npn;
+  TargetIndex::FastRange target_range;
   Net cut[kCutMaximum] = {Net::sentinel(),
                           Net::sentinel(),
                           Net::sentinel(),
@@ -132,7 +204,7 @@ struct NodePolarity
   int map_fouts = 0;
   float flow_fouts = 1.0f;
   float farea = 0.0f;
-  std::pair<ClassMatch*, MapTarget*> selected;
+  std::pair<ClassMatch*, const MapTarget*> selected;
 };
 
 struct Node
@@ -169,10 +241,6 @@ class Mapping
 
   Mapping(utl::Logger* logger, const Subject& subject);
 
-  ClassMatch* reserveMatches(int n);
-
-  ClassMatch* allocMatches(int n);
-
   Node* node(Net net) { return &nodes_[Graph::netId(net)]; }
 
   bool isMappable(const Instance* inst);
@@ -183,7 +251,10 @@ class Mapping
 
   void computeFanouts();
 
-  void prepareMatches(int npriority_cuts, int nmatches_max, int max_cut_len);
+  void prepareMatches(int npriority_cuts,
+                      int nmatches_max,
+                      int max_cut_len,
+                      int num_threads);
 
   float refCut(const Literal& lit);
 
@@ -210,7 +281,6 @@ class Mapping
 
   // Match arena
   std::vector<std::unique_ptr<ClassMatch[]>> match_arena_;
-  int arena_slot_ = 0;
   static constexpr int kArenaChunk = 2048;
 };
 
@@ -229,26 +299,6 @@ bool Mapping::isMappable(Net net)
 {
   auto [inst, offset] = subject_.graph.resolve(net);
   return isMappable(inst);
-}
-
-ClassMatch* Mapping::reserveMatches(const int n)
-{
-  assert(n <= kArenaChunk);
-  if (arena_slot_ + n > kArenaChunk || match_arena_.empty()) {
-    match_arena_.push_back(std::make_unique<ClassMatch[]>(kArenaChunk));
-    arena_slot_ = 0;
-  }
-  ClassMatch* ret = &match_arena_.back()[arena_slot_];
-  // We are reserving but not allocating: do not increment arena_slot_
-  return ret;
-}
-
-ClassMatch* Mapping::allocMatches(const int n)
-{
-  assert(n <= kArenaChunk);
-  ClassMatch* ret = reserveMatches(n);
-  arena_slot_ += n;
-  return ret;
 }
 
 void Mapping::collectPrimaryOutputs()
@@ -313,7 +363,8 @@ void Mapping::computeFanouts()
 
 void Mapping::prepareMatches(const int npriority_cuts,
                              const int nmatches_max,
-                             const int max_cut_len)
+                             const int max_cut_len,
+                             const int num_threads)
 {
   assert(max_cut_len >= 3 && max_cut_len <= kCutMaximum);
   debugPrint(logger_, utl::SYN, "cm", 1, "collecting matches");
@@ -332,148 +383,193 @@ void Mapping::prepareMatches(const int npriority_cuts,
   struct NodeCache
   {
     std::span<PriorityCut> ps;
-    Net mark = Net::sentinel();
+  };
+  struct MappableNodeInfo
+  {
+    Net net = Net::sentinel();
+    Net fanin1 = Net::sentinel();
+    Net fanin2 = Net::sentinel();
+    bool in1_compl = false;
+    bool in2_compl = false;
+    bool out_compl = false;
+  };
+  struct ThreadArena
+  {
+    std::vector<std::unique_ptr<ClassMatch[]>> chunks;
+    int slot = 0;
+
+    ClassMatch* reserve(const int n)
+    {
+      assert(n <= kArenaChunk);
+      if (chunks.empty() || slot + n > kArenaChunk) {
+        chunks.push_back(std::make_unique<ClassMatch[]>(kArenaChunk));
+        slot = 0;
+      }
+      return &chunks.back()[slot];
+    }
+
+    void commit(const int n)
+    {
+      assert(slot + n <= kArenaChunk);
+      slot += n;
+    }
   };
 
-  // Frontier computation: assign recyclable slot IDs
-  // Walk reverse topological order
-  int frontierSize = 1;  // slot 0 unused
-  std::vector<uint32_t> freeSlots;
+  // Single forward pass in topological order: collect mappable gates,
+  // compute topological level and last-use level for level-safe slot reuse.
+  std::vector<int> level(nodes_.size(), 0);
+  std::vector<int> last_use_level(nodes_.size(), 0);
+  std::vector<MappableNodeInfo> mappable_nodes;
+  int max_level = 0;
 
-  auto assignFid = [&](Node& nd) {
-    if (nd.fid == 0) {
-      if (!freeSlots.empty()) {
-        nd.fid = freeSlots.back();
-        freeSlots.pop_back();
+  subject_.graph.forEachNet(
+      [&](Net net, const Instance* inst, const uint32_t offset) {
+        if (!isMappable(inst)) {
+          return;
+        }
+        MappableNodeInfo info;
+        info.net = net;
+        if (auto* op = inst->try_as<And>()) {
+          info.fanin1 = op->a()[offset];
+          info.fanin2 = op->b()[offset];
+        } else if (auto* op = inst->try_as<Andnot>()) {
+          info.fanin1 = op->a()[offset];
+          info.fanin2 = op->b()[offset];
+          info.in2_compl = true;
+        } else if (auto* op = inst->try_as<Or>()) {
+          info.fanin1 = op->a()[offset];
+          info.fanin2 = op->b()[offset];
+          info.in1_compl = true;
+          info.in2_compl = true;
+          info.out_compl = true;
+        } else {
+          std::abort();
+        }
+
+        const uint32_t id = Graph::netId(net);
+        const uint32_t id1 = Graph::netId(info.fanin1);
+        const uint32_t id2 = Graph::netId(info.fanin2);
+        const int lvl = 1 + std::max(level[id1], level[id2]);
+        level[id] = lvl;
+        if (level[id1] > 0) {
+          last_use_level[id1] = std::max(last_use_level[id1], lvl);
+        }
+        if (level[id2] > 0) {
+          last_use_level[id2] = std::max(last_use_level[id2], lvl);
+        }
+        max_level = std::max(max_level, lvl);
+        mappable_nodes.push_back(info);
+      });
+
+  if (mappable_nodes.empty()) {
+    debugPrint(logger_, utl::SYN, "cm", 1, "matches total = 0");
+    return;
+  }
+
+  // Group mappable nodes by topological level and track when frontier slots
+  // can be safely recycled across level barriers.
+  std::vector<std::vector<uint32_t>> levels(max_level + 1);
+  std::vector<std::vector<uint32_t>> free_at_level(max_level + 1);
+  for (uint32_t idx = 0; idx < static_cast<uint32_t>(mappable_nodes.size());
+       idx++) {
+    const uint32_t id = Graph::netId(mappable_nodes[idx].net);
+    levels[level[id]].push_back(idx);
+    if (last_use_level[id] > 0) {
+      free_at_level[last_use_level[id]].push_back(id);
+    }
+  }
+
+  // Slot 0 is reserved as an empty cut list for non-mappable nets and for
+  // mappable nodes with no mappable consumers.
+  uint32_t frontier_size = 1;
+  std::vector<uint32_t> free_slots;
+  for (int lvl = 1; lvl <= max_level; lvl++) {
+    for (const uint32_t idx : levels[lvl]) {
+      const uint32_t id = Graph::netId(mappable_nodes[idx].net);
+      if (last_use_level[id] == 0) {
+        nodes_[id].fid = 0;
+        continue;
+      }
+      if (!free_slots.empty()) {
+        nodes_[id].fid = free_slots.back();
+        free_slots.pop_back();
       } else {
-        nd.fid = frontierSize++;
+        nodes_[id].fid = frontier_size++;
       }
     }
-  };
-
-  subject_.graph.forEachInstanceReversed([&](const Instance* inst) {
-    if (isMappable(inst)) {
-      for (uint32_t i = inst->outputWidth() - 1;; i--) {
-        Net onet = subject_.graph.output(inst)[i];
-        inst->visitSlice(i, [&](Net fanin) { assignFid(*node(fanin)); });
-        auto* cur = node(onet);
-        assignFid(*cur);
-        if (cur->fid != 0) {
-          freeSlots.push_back(cur->fid);
-        }
-        if (i == 0) {
-          break;
-        }
-      }
-    } else if (inst->outputWidth() > 0) {
-      for (uint32_t i = inst->outputWidth() - 1;; i--) {
-        Net onet = subject_.graph.output(inst)[i];
-        auto* cur = node(onet);
-        assignFid(*cur);
-        if (cur->fid != 0) {
-          freeSlots.push_back(cur->fid);
-        }
-        if (i == 0) {
-          break;
-        }
-      }
+    for (const uint32_t dead_id : free_at_level[lvl]) {
+      assert(nodes_[dead_id].fid != 0);
+      free_slots.push_back(nodes_[dead_id].fid);
     }
-  });
+  }
 
-  size_t matchesTotal = 0;
-  // Allocate priority cut storage
   std::vector<PriorityCut> pcuts(
-      static_cast<size_t>(frontierSize) * npriority_cuts, PriorityCut{});
-  std::vector<NodeCache> cache(frontierSize, NodeCache{});
+      static_cast<size_t>(frontier_size) * npriority_cuts, PriorityCut{});
+  std::vector<NodeCache> cache(frontier_size, NodeCache{});
+  const TargetIndex& target_index = *subject_.target_index;
 
-  subject_.graph.forEachNet([&](Net net, const Instance*, uint32_t) {
-    Node* cur = node(net);
-    NodeCache* lcache = &cache[cur->fid];
-    lcache->ps = std::span<PriorityCut>(
-        &pcuts[static_cast<size_t>(cur->fid) * npriority_cuts], 0);
-    lcache->mark = net;
-
-    if (!isMappable(net)) {
-      return;
-    }
-
-    bool in1Compl = false, in2Compl = false, outCompl = false;
-    Net fanin1 = Net::sentinel(), fanin2 = Net::sentinel();
-
-    auto [inst, offset] = subject_.graph.resolve(net);
-    if (auto* op = inst->try_as<And>()) {
-      fanin1 = op->a()[offset];
-      fanin2 = op->b()[offset];
-    } else if (auto* op = inst->try_as<Andnot>()) {
-      fanin1 = op->a()[offset];
-      fanin2 = op->b()[offset];
-      in2Compl = true;
-    } else if (auto* op = inst->try_as<Or>()) {
-      fanin1 = op->a()[offset];
-      fanin2 = op->b()[offset];
-      in1Compl = true;
-      in2Compl = true;
-      outCompl = true;
-    } else {
-      std::abort();
-    }
-
-    Node *n1 = node(fanin1), *n2 = node(fanin2);
+  auto processNode = [&](const MappableNodeInfo& info,
+                         ThreadArena& arena,
+                         FlatHashSet64& seen_cuts,
+                         size_t& local_matches) {
+    Node* cur = node(info.net);
+    const Node* n1 = node(info.fanin1);
+    const Node* n2 = node(info.fanin2);
     assert(n1 && n2);
-    assert(cache[n1->fid].mark == fanin1);
-    assert(cache[n2->fid].mark == fanin2);
 
-    Net t1[kCutMaximum] = {fanin1,
-                           Net::sentinel(),
-                           Net::sentinel(),
-                           Net::sentinel(),
-                           Net::sentinel(),
-                           Net::sentinel()};
-    Net t2[kCutMaximum] = {fanin2,
-                           Net::sentinel(),
-                           Net::sentinel(),
-                           Net::sentinel(),
-                           Net::sentinel(),
-                           Net::sentinel()};
+    const std::span<PriorityCut> n1_ps = cache[n1->fid].ps;
+    const std::span<PriorityCut> n2_ps = cache[n2->fid].ps;
 
-    auto cutLen = [](const Net* cut) {
-      for (int i = 0; i < kCutMaximum; i++) {
-        if (cut[i] == Net::sentinel()) {
-          return i;
-        }
+    const Net t1[kCutMaximum] = {info.fanin1,
+                                 Net::sentinel(),
+                                 Net::sentinel(),
+                                 Net::sentinel(),
+                                 Net::sentinel(),
+                                 Net::sentinel()};
+    const Net t2[kCutMaximum] = {info.fanin2,
+                                 Net::sentinel(),
+                                 Net::sentinel(),
+                                 Net::sentinel(),
+                                 Net::sentinel(),
+                                 Net::sentinel()};
+
+    seen_cuts.clear();
+
+    const bool need_pcuts = (cur->fid != 0);
+    int match_slot = 0;
+    int ps_slot = 0;
+    ClassMatch* match_buf = arena.reserve(nmatches_max);
+    PriorityCut* cur_pcuts
+        = need_pcuts ? &pcuts[static_cast<size_t>(cur->fid) * npriority_cuts]
+                     : nullptr;
+
+    const int n1_size = static_cast<int>(n1_ps.size());
+    const int n2_size = static_cast<int>(n2_ps.size());
+    bool done = false;
+
+    for (int i = -1; i < n1_size && !done; i++) {
+      const Net* n1_cut = (i == -1) ? t1 : n1_ps[i].cut;
+      const int n1_cut_len = (i == -1) ? 1 : n1_ps[i].ncut;
+      Truth6 n1_func = (i == -1) ? Truth6{2} : n1_ps[i].function;
+      if (info.in1_compl) {
+        n1_func ^= mask6(n1_cut_len);
       }
-      return kCutMaximum;
-    };
 
-    std::set<uint64_t> seenCuts;
-
-    int matchSlot = 0;
-    int psSlot = 0;
-
-    // Conservatively reserve a buffer for the maximal number of matches.
-    // Later we will call `allocMatches` to allocate the used portion of
-    // the buffer. This way we don't overallocate and waste slots.
-    ClassMatch* matchBuf = reserveMatches(nmatches_max);
-
-    for (int i = -1; i < (int) cache[n1->fid].ps.size(); i++) {
-      for (int j = -1; j < (int) cache[n2->fid].ps.size(); j++) {
-        Net* n1Cut = ((i == -1) ? t1 : cache[n1->fid].ps[i].cut);
-        Net* n2Cut = ((j == -1) ? t2 : cache[n2->fid].ps[j].cut);
-        int n1CutLen = (i == -1) ? 1 : cutLen(n1Cut);
-        int n2CutLen = (j == -1) ? 1 : cutLen(n2Cut);
-
-        Truth6 n1Func
-            = ((i == -1) ? (Truth6) 2 : cache[n1->fid].ps[i].function);
-        if (in1Compl) {
-          n1Func ^= mask6(n1CutLen);
-        }
-        Truth6 n2Func
-            = ((j == -1) ? (Truth6) 2 : cache[n2->fid].ps[j].function);
-        if (in2Compl) {
-          n2Func ^= mask6(n2CutLen);
+      for (int j = -1; j < n2_size; j++) {
+        if (match_slot >= nmatches_max
+            && (!need_pcuts || ps_slot >= npriority_cuts)) {
+          done = true;
+          break;
         }
 
-        Net workingCut[kCutMaximum] = {
+        const Net* n2_cut = (j == -1) ? t2 : n2_ps[j].cut;
+        const int n2_cut_len = (j == -1) ? 1 : n2_ps[j].ncut;
+        Truth6 n2_func = (j == -1) ? Truth6{2} : n2_ps[j].function;
+        if (info.in2_compl) {
+          n2_func ^= mask6(n2_cut_len);
+        }
+
+        Net working_cut[kCutMaximum] = {
             Net::sentinel(),
             Net::sentinel(),
             Net::sentinel(),
@@ -481,20 +577,20 @@ void Mapping::prepareMatches(const int npriority_cuts,
             Net::sentinel(),
             Net::sentinel(),
         };
-        int workingLen = 0;
-        if (!cutUnion(workingCut, workingLen, max_cut_len, n1Cut, n2Cut)) {
+        int working_len = 0;
+        if (!cutUnion(working_cut, working_len, max_cut_len, n1_cut, n2_cut)) {
           continue;
         }
 
-        Truth6 cutFunction
-            = recode6(n1Func, n1Cut, n1CutLen, workingCut, workingLen)
-              & recode6(n2Func, n2Cut, n2CutLen, workingCut, workingLen);
-        if (outCompl) {
-          cutFunction ^= mask6(workingLen);
+        Truth6 cut_function
+            = recode6(n1_func, n1_cut, n1_cut_len, working_cut, working_len)
+              & recode6(n2_func, n2_cut, n2_cut_len, working_cut, working_len);
+        if (info.out_compl) {
+          cut_function ^= mask6(working_len);
         }
 
         // Remove unsupported variables
-        Net reducedCut[kCutMaximum] = {
+        Net reduced_cut[kCutMaximum] = {
             Net::sentinel(),
             Net::sentinel(),
             Net::sentinel(),
@@ -502,75 +598,131 @@ void Mapping::prepareMatches(const int npriority_cuts,
             Net::sentinel(),
             Net::sentinel(),
         };
-        int reducedLen = 0;
-        for (int idx = 0; idx < workingLen; idx++) {
-          if (checkSupport6(cutFunction, idx)) {
-            reducedCut[reducedLen++] = workingCut[idx];
+        int reduced_len = 0;
+        for (int idx = 0; idx < working_len; idx++) {
+          if (checkSupport6(cut_function, idx)) {
+            reduced_cut[reduced_len++] = working_cut[idx];
           }
         }
 
-        if (reducedLen < workingLen) {
-          cutFunction = recode6(
-              cutFunction, workingCut, workingLen, reducedCut, reducedLen);
+        if (reduced_len < working_len) {
+          cut_function = recode6(
+              cut_function, working_cut, working_len, reduced_cut, reduced_len);
         }
 
         // Dedup cuts
-        uint64_t cutHash = reducedLen;
-        for (int k = 0; k < reducedLen; k++) {
-          cutHash
-              = cutHash * 6364136223846793005ULL + Graph::netId(reducedCut[k]);
+        uint64_t cut_hash = reduced_len;
+        for (int k = 0; k < reduced_len; k++) {
+          cut_hash = cut_hash * 6364136223846793005ULL
+                     + Graph::netId(reduced_cut[k]);
         }
-        if (seenCuts.contains(cutHash)) {
+        if (!seen_cuts.insert(cut_hash)) {
           continue;
         }
-        seenCuts.insert(cutHash);
 
         // Try to match against library
-        NPN npn;
-        Truth6 sc = npnSemiclass(cutFunction, reducedLen, npn);
-        if (subject_.target_index->classes.contains({reducedLen, sc})) {
-          if (matchSlot < nmatches_max) {
-            ClassMatch& m = matchBuf[matchSlot];
+        if (match_slot < nmatches_max) {
+          NPN npn;
+          const Truth6 sc = npnSemiclass(cut_function, reduced_len, npn);
+          const TargetIndex::FastRange range
+              = target_index.findClassRange(reduced_len, sc);
+          if (range) {
+            ClassMatch& m = match_buf[match_slot];
             m.semiclass = sc;
             m.npn = npn;
-            for (int k = 0; k < reducedLen; k++) {
-              m.cut[k] = reducedCut[k];
+            m.target_range = range;
+            for (int k = 0; k < reduced_len; k++) {
+              m.cut[k] = reduced_cut[k];
             }
-            for (int k = reducedLen; k < kCutMaximum; k++) {
+            for (int k = reduced_len; k < kCutMaximum; k++) {
               m.cut[k] = Net::undef();
             }
-            matchSlot++;
-            matchesTotal++;
+            match_slot++;
+            local_matches++;
           }
         }
 
         // Store in priority cut cache
-        if (psSlot < npriority_cuts) {
-          auto& pc = pcuts[cur->fid * npriority_cuts + psSlot];
-          pc.ncut = reducedLen;
-          for (int k = 0; k < reducedLen; k++) {
-            pc.cut[k] = reducedCut[k];
+        if (need_pcuts && ps_slot < npriority_cuts) {
+          PriorityCut& pc = cur_pcuts[ps_slot];
+          pc.ncut = reduced_len;
+          for (int k = 0; k < reduced_len; k++) {
+            pc.cut[k] = reduced_cut[k];
           }
-          for (int k = reducedLen; k < kCutMaximum; k++) {
+          for (int k = reduced_len; k < kCutMaximum; k++) {
             pc.cut[k] = Net::sentinel();
           }
-          pc.function = cutFunction;
-          psSlot++;
+          pc.function = cut_function;
+          ps_slot++;
         }
       }
     }
 
-    lcache->ps = std::span<PriorityCut>(
-        &pcuts[static_cast<size_t>(cur->fid) * npriority_cuts], psSlot);
-    lcache->mark = net;
-    ClassMatch* allocatedBuf = allocMatches(matchSlot);
-    (void) allocatedBuf;
-    assert(allocatedBuf == matchBuf);
-    cur->matches = matchBuf;
-    cur->nmatches = matchSlot;
-  });
+    if (need_pcuts) {
+      cache[cur->fid].ps = std::span<PriorityCut>(cur_pcuts, ps_slot);
+    }
+    arena.commit(match_slot);
+    cur->matches = match_buf;
+    cur->nmatches = match_slot;
+  };
 
-  debugPrint(logger_, utl::SYN, "cm", 1, "matches total = {}", matchesTotal);
+  size_t matches_total = 0;
+  const int threads = std::max(1, num_threads);
+  const bool use_parallel = (threads > 1 && mappable_nodes.size() >= 256);
+
+  if (!use_parallel) {
+    ThreadArena arena;
+    FlatHashSet64 seen_cuts;
+    for (int lvl = 1; lvl <= max_level; lvl++) {
+      for (const uint32_t idx : levels[lvl]) {
+        processNode(mappable_nodes[idx], arena, seen_cuts, matches_total);
+      }
+    }
+    for (auto& chunk : arena.chunks) {
+      match_arena_.push_back(std::move(chunk));
+    }
+  } else {
+#pragma omp parallel num_threads(threads)
+    {
+      ThreadArena arena;
+      FlatHashSet64 seen_cuts;
+      size_t local_matches = 0;
+
+      for (int lvl = 1; lvl <= max_level; lvl++) {
+        const auto& level_nodes = levels[lvl];
+        const size_t n = level_nodes.size();
+        if (n < 32) {
+#pragma omp single
+          {
+            for (size_t k = 0; k < n; k++) {
+              processNode(mappable_nodes[level_nodes[k]],
+                          arena,
+                          seen_cuts,
+                          local_matches);
+            }
+          }
+        } else {
+#pragma omp for schedule(dynamic, 16)
+          for (size_t k = 0; k < n; k++) {
+            processNode(mappable_nodes[level_nodes[k]],
+                        arena,
+                        seen_cuts,
+                        local_matches);
+          }
+        }
+      }
+
+#pragma omp critical
+      {
+        matches_total += local_matches;
+        for (auto& chunk : arena.chunks) {
+          match_arena_.push_back(std::move(chunk));
+        }
+      }
+    }
+  }
+
+  debugPrint(logger_, utl::SYN, "cm", 1, "matches total = {}", matches_total);
 }
 
 float Mapping::refCut(const Literal& lit)
@@ -713,17 +865,16 @@ void Mapping::areaFlowRound(const float refs_blend, const bool initial)
     for (int C = 0; C < 2; C++) {
       float bestArea = 1.0e30f;
       ClassMatch* bestMatch = nullptr;
-      MapTarget* bestTarget = nullptr;
+      const MapTarget* bestTarget = nullptr;
 
       for (int mi = 0; mi < nd->nmatches; mi++) {
         ClassMatch& m = nd->matches[mi];
-        auto it = subject_.target_index->classes.find(
-            {m.npn.ninputs(), m.semiclass});
-        if (it == subject_.target_index->classes.end()) {
+        if (!m.target_range) {
           continue;
         }
 
-        for (auto& target : it->second) {
+        for (const auto& target :
+             subject_.target_index->targetsAt(m.target_range)) {
           NPN localMap = target.via * m.npn;
           if (localMap.output_complement != (C != 0)) {
             continue;
@@ -800,17 +951,16 @@ void Mapping::exactRound()
 
       float bestArea = 1.0e30f;
       ClassMatch* bestMatch = nullptr;
-      MapTarget* bestTarget = nullptr;
+      const MapTarget* bestTarget = nullptr;
 
       for (int mi = 0; mi < nd->nmatches; mi++) {
         ClassMatch& m = nd->matches[mi];
-        const auto it = subject_.target_index->classes.find(
-            {m.npn.ninputs(), m.semiclass});
-        if (it == subject_.target_index->classes.end()) {
+        if (!m.target_range) {
           continue;
         }
 
-        for (auto& target : it->second) {
+        for (const auto& target :
+             subject_.target_index->targetsAt(m.target_range)) {
           const NPN localMap = target.via * m.npn;
           if (localMap.output_complement != (C != 0)) {
             continue;
@@ -858,13 +1008,13 @@ void Mapping::exactRound()
 
 void Mapping::integrate()
 {
-  std::map<Net, Net> complements;
+  std::vector<Net> complements(nodes_.size(), Net::sentinel());
   auto& index = subject_.target_index;
   auto& g = subject_.graph;
 
-  complements.insert_or_assign(Net::zero(), Net::one());
-  complements.insert_or_assign(Net::undef(), Net::one());
-  complements.insert_or_assign(Net::one(), Net::zero());
+  complements[Graph::netId(Net::zero())] = Net::one();
+  complements[Graph::netId(Net::undef())] = Net::one();
+  complements[Graph::netId(Net::one())] = Net::zero();
 
   subject_.graph.forEachNet([&](Net net, const Instance*, uint32_t) {
     if (net.isConst()) {
@@ -876,7 +1026,7 @@ void Mapping::integrate()
       auto& inv = node(net)->pol[1];
       if (inv.map_fouts) {
         Bundle inv_out = g.add<Target>(index->inverter, Bundle(net));
-        complements.insert_or_assign(net, inv_out[0]);
+        complements[Graph::netId(net)] = inv_out[0];
       }
       return;
     }
@@ -898,9 +1048,9 @@ void Mapping::integrate()
       for (int i = 0; i < ninputs; i++) {
         Net inet = match->cut[localMap.permutation[i]];
         if (localMap.input_complement[i]) {
-          auto cit = complements.find(inet);
-          assert(cit != complements.end());
-          inet = cit->second;
+          Net cnet = complements[Graph::netId(inet)];
+          assert(cnet != Net::sentinel());
+          inet = cnet;
         }
         inputNets.push_back(inet);
       }
@@ -910,14 +1060,16 @@ void Mapping::integrate()
       if (C == 0) {
         g.forceReplace(BundleView(net), BundleView(out[0]));
       } else {
-        complements.insert_or_assign(net, out[0]);
+        complements[Graph::netId(net)] = out[0];
       }
     }
 
     // If the signal only exists inverted in the mapping, add an inverter back
     // for the sake of naming
     if (node(net)->pol[1].map_fouts && !node(net)->pol[0].map_fouts) {
-      g.forceReplace(net, g.add<Not>(complements.at(net)));
+      Net cnet = complements[Graph::netId(net)];
+      assert(cnet != Net::sentinel());
+      g.forceReplace(net, g.add<Not>(cnet));
     }
   });
 
@@ -931,10 +1083,9 @@ void Mapping::integrate()
     assert(node(underlying.net())->pol[!underlying.isPositive()].map_fouts
            != 0);  // `underlying` exists in the mapping
     if (underlying.isNegative()) {
-      auto cit = complements.find(underlying.net());
-      assert(cit != complements.end());
-      subject_.graph.forceReplace(BundleView(original),
-                                  BundleView(cit->second));
+      Net cnet = complements[Graph::netId(underlying.net())];
+      assert(cnet != Net::sentinel());
+      subject_.graph.forceReplace(BundleView(original), BundleView(cnet));
     } else {
       subject_.graph.forceReplace(BundleView(original),
                                   BundleView(underlying.net()));
@@ -998,7 +1149,8 @@ void mapCombinationals(Graph& g,
   state.computeFanouts();
   state.prepareMatches(/*npriority_cuts=*/64,
                        /*nmatches_max=*/16,
-                       /*max_cut_len=*/6);
+                       /*max_cut_len=*/6,
+                       syn.threadCount());
 
   state.areaFlowRound(1.0f, /*initial=*/true);
   state.areaFlowRound(0.5f);

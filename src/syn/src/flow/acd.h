@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -167,7 +168,7 @@ class SynthesisProblem
   }
 
  private:
-  const TruthTable function_;
+  TruthTable function_;
   std::vector<PrimaryInput> inputs_;
   std::vector<PrimaryOutput> outputs_;
 };
@@ -213,13 +214,23 @@ class MatchCache
   sta::LibertyCell* nand2() const { return nand2_; }
 
  private:
+  struct KeyHash
+  {
+    size_t operator()(const std::pair<Truth6, int>& k) const noexcept
+    {
+      return cm::TargetIndex::hashTruth6(
+          k.first ^ (static_cast<Truth6>(k.second) * 0x9e3779b97f4a7c15ULL));
+    }
+  };
+
   // Max don't-care bits the DC-aware cell matcher will enumerate fills for
   // (2^n).
   static const int kMaxDcFill = 8;
 
   sta::LibertyCell* nand2_;
   const cm::TargetIndex& index_;
-  std::map<std::pair<Truth6, int>, std::optional<CellMatch>> cache_;
+  std::unordered_map<std::pair<Truth6, int>, std::optional<CellMatch>, KeyHash>
+      cache_;
 
   // Area lower bound among cells of given arity
   std::vector<Cost> min_area_for_width_;

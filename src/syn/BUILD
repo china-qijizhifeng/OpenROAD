@@ -43,6 +43,7 @@ cc_library(
         "src/flow/import.h",
         "src/flow/target_index.h",
     ],
+    copts = ["-fopenmp"],
     includes = [
         "include",
         "src",
@@ -57,6 +58,7 @@ cc_library(
         "//src/syn/src/ir",
         "//src/utl",
         "@abc",
+        "@openmp",
     ],
 )
 
