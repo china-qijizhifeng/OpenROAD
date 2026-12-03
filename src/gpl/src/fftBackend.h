@@ -49,7 +49,9 @@ class FftBackend
   virtual void solve(BinGridSpan density,
                      BinGridSpan phi,
                      BinGridSpan field_x,
-                     BinGridSpan field_y) = 0;
+                     BinGridSpan field_y,
+                     bool compute_phi = true)
+      = 0;
 
   virtual void setNumThreads(int /*threads*/) {}
 

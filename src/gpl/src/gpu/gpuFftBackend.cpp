@@ -93,7 +93,8 @@ GpuFftBackend::~GpuFftBackend() = default;
 void GpuFftBackend::solve(BinGridSpan density,
                           BinGridSpan phi,
                           BinGridSpan field_x,
-                          BinGridSpan field_y)
+                          BinGridSpan field_y,
+                          bool compute_phi)
 {
   ensureKokkosInitialized();
   auto& impl = *impl_;
@@ -115,17 +116,26 @@ void GpuFftBackend::solve(BinGridSpan density,
   if (use_field) {
     KokkosRegionDensityField& rdf = impl.region_field->kokkos();
     Kokkos::deep_copy(rdf.d_bin_density, impl.h_density);
-    impl.solver.solvePoisson(
-        rdf.d_bin_density, rdf.d_bin_phi, rdf.d_bin_elec_x, rdf.d_bin_elec_y);
+    if (compute_phi) {
+      impl.solver.solvePoisson(
+          rdf.d_bin_density, rdf.d_bin_phi, rdf.d_bin_elec_x, rdf.d_bin_elec_y);
+    } else {
+      impl.solver.solvePoissonField(
+          rdf.d_bin_density, rdf.d_bin_elec_x, rdf.d_bin_elec_y);
+    }
     Kokkos::fence();
-    Kokkos::deep_copy(rdf.h_bin_phi, rdf.d_bin_phi);
+    if (compute_phi) {
+      Kokkos::deep_copy(rdf.h_bin_phi, rdf.d_bin_phi);
+    }
     Kokkos::deep_copy(rdf.h_bin_elec_x, rdf.d_bin_elec_x);
     Kokkos::deep_copy(rdf.h_bin_elec_y, rdf.d_bin_elec_y);
 
     for (int x = 0; x < impl.bin_cnt_x; x++) {
       for (int y = 0; y < impl.bin_cnt_y; y++) {
         const size_t k = static_cast<size_t>(x) * impl.bin_cnt_y + y;
-        phi(x, y) = rdf.h_bin_phi(k);
+        if (compute_phi) {
+          phi(x, y) = rdf.h_bin_phi(k);
+        }
         const GplField f
             = solverToGplField(rdf.h_bin_elec_x(k), rdf.h_bin_elec_y(k));
         field_x(x, y) = f.x;
@@ -134,17 +144,26 @@ void GpuFftBackend::solve(BinGridSpan density,
     }
   } else {
     Kokkos::deep_copy(impl.d_density, impl.h_density);
-    impl.solver.solvePoisson(
-        impl.d_density, impl.d_phi, impl.d_elec_x, impl.d_elec_y);
+    if (compute_phi) {
+      impl.solver.solvePoisson(
+          impl.d_density, impl.d_phi, impl.d_elec_x, impl.d_elec_y);
+    } else {
+      impl.solver.solvePoissonField(
+          impl.d_density, impl.d_elec_x, impl.d_elec_y);
+    }
     Kokkos::fence();
-    Kokkos::deep_copy(impl.h_phi, impl.d_phi);
+    if (compute_phi) {
+      Kokkos::deep_copy(impl.h_phi, impl.d_phi);
+    }
     Kokkos::deep_copy(impl.h_elec_x, impl.d_elec_x);
     Kokkos::deep_copy(impl.h_elec_y, impl.d_elec_y);
 
     for (int x = 0; x < impl.bin_cnt_x; x++) {
       for (int y = 0; y < impl.bin_cnt_y; y++) {
         const size_t k = static_cast<size_t>(x) * impl.bin_cnt_y + y;
-        phi(x, y) = impl.h_phi(k);
+        if (compute_phi) {
+          phi(x, y) = impl.h_phi(k);
+        }
         const GplField f = solverToGplField(impl.h_elec_x(k), impl.h_elec_y(k));
         field_x(x, y) = f.x;
         field_y(x, y) = f.y;

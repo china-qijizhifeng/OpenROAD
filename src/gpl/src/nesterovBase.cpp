@@ -3475,15 +3475,22 @@ void NesterovBase::updateDensityFieldBin()
 {
   assert(omp_get_thread_num() == 0);
   auto& columns = bg_.numericBins();
+  // sumPhi (and thus the potential) is a debug-only metric — skip the
+  // potential inverse DCT and reduction when updateNextIter debug is off.
+  const bool want_sum_phi = log_->debugCheck(GPL, "updateNextIter", 1);
   fft_->setNumThreads(nbc_->getNumThreads());
   fft_->solveColumns(columns.column<BinColumns::density>(),
                      columns.column<BinColumns::electroPhi>(),
                      columns.column<BinColumns::electroFieldX>(),
-                     columns.column<BinColumns::electroFieldY>());
+                     columns.column<BinColumns::electroFieldY>(),
+                     want_sum_phi);
 
   // update electroPhi and electroField
   // update sumPhi_ for nesterov loop
   sumPhi_ = 0;
+  if (!want_sum_phi) {
+    return;
+  }
   const int nx = getBinCntX(), ny = getBinCntY();
 #pragma omp parallel for num_threads(nbc_->getNumThreads()) \
     reduction(+ : sumPhi_)
