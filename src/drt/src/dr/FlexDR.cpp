@@ -58,6 +58,7 @@
 #include "frBaseTypes.h"
 #include "frDesign.h"
 #include "frProfileTask.h"
+#include "frRTree.h"
 #include "gc/FlexGC.h"
 #include "io/io.h"
 #include "odb/dbTypes.h"
@@ -76,6 +77,36 @@ BOOST_CLASS_EXPORT(drt::RoutingJobDescription)
 namespace drt {
 
 using utl::ThreadException;
+
+struct FlexDR::ChangedRegionIndex
+{
+  bgi::rtree<odb::Rect, bgi::quadratic<16>> tree;
+
+  explicit ChangedRegionIndex(const std::vector<odb::Rect>& regions)
+  {
+    std::vector<odb::Rect> valid;
+    valid.reserve(regions.size());
+    for (const odb::Rect& rect : regions) {
+      if (!rect.isInverted()) {
+        valid.push_back(rect);
+      }
+    }
+    tree
+        = bgi::rtree<odb::Rect, bgi::quadratic<16>>(valid.begin(), valid.end());
+  }
+
+  void insert(const odb::Rect& rect)
+  {
+    if (!rect.isInverted()) {
+      tree.insert(rect);
+    }
+  }
+
+  bool intersects(const odb::Rect& box) const
+  {
+    return tree.qbegin(bgi::intersects(box)) != tree.qend();
+  }
+};
 
 enum class SerializationType
 {
@@ -608,7 +639,9 @@ void FlexDR::init()
     logger_->info(DRT, 187, "Start routing data preparation.");
   }
   initGCell2BoundaryPin();
-  getRegionQuery()->initDRObj();  // first init in postProcess
+  if (!dr_obj_initialized_) {
+    getRegionQuery()->initDRObj();  // first init in postProcess
+  }
 
   init_halfViaEncArea();
 
@@ -621,54 +654,132 @@ void FlexDR::init()
   if (router_cfg_->VERBOSE > 0) {
     logger_->info(DRT, 194, "Start detail routing.");
   }
+  std::vector<frNet*> init_routed_nets;
   for (const auto& net : getDesign()->getTopBlock()->getNets()) {
-    if (!net->hasInitialRouting()) {
-      continue;
+    if (net->hasInitialRouting() && !net->getVias().empty()) {
+      init_routed_nets.push_back(net.get());
     }
-    for (const auto& via : net->getVias()) {
-      const odb::Rect bottomBox = via->getLayer1BBox();
-      const odb::Rect topBox = via->getLayer2BBox();
-      // A via can land on an instance pin or on an IO pin.
-      auto mark_via_connected = [&via, &bottomBox, &topBox](auto* term) {
-        if (term->getBBox().intersects(bottomBox)) {
-          std::vector<frRect> shapes;
-          term->getShapes(shapes);
-          for (const auto& shape : shapes) {
-            if (shape.getLayerNum() != via->getViaDef()->getLayer1Num()) {
-              continue;
+  }
+  if (!init_routed_nets.empty()) {
+    omp_set_num_threads(router_cfg_->MAX_THREADS);
+    ThreadException exception;
+#pragma omp parallel for schedule(dynamic)
+    for (int i = 0; i < static_cast<int>(init_routed_nets.size()); ++i) {
+      try {
+        frNet* net = init_routed_nets[i];
+        const auto& inst_terms = net->getInstTerms();
+        const auto& bterms = net->getBTerms();
+        const size_t num_inst_terms = inst_terms.size();
+        const size_t num_terms = num_inst_terms + bterms.size();
+        if (num_terms == 0) {
+          continue;
+        }
+        std::vector<frRect> shapes;
+        // A via can land on an instance pin or on an IO pin.
+        auto mark_via_connected = [&shapes](frVia* via,
+                                            const odb::Rect& bottom_box,
+                                            const odb::Rect& top_box,
+                                            const auto* term) {
+          if (term->getBBox().intersects(bottom_box)) {
+            shapes.clear();
+            term->getShapes(shapes);
+            for (const auto& shape : shapes) {
+              if (shape.getLayerNum() != via->getViaDef()->getLayer1Num()) {
+                continue;
+              }
+              if (!shape.intersects(bottom_box)) {
+                continue;
+              }
+              via->setBottomConnected(true);
+              break;
             }
-            if (!shape.intersects(bottomBox)) {
-              continue;
+          }
+          if (via->isBottomConnected()) {
+            return;
+          }
+          if (term->getBBox().intersects(top_box)) {
+            shapes.clear();
+            term->getShapes(shapes);
+            for (const auto& shape : shapes) {
+              if (shape.getLayerNum() != via->getViaDef()->getLayer2Num()) {
+                continue;
+              }
+              if (!shape.intersects(top_box)) {
+                continue;
+              }
+              via->setTopConnected(true);
+              break;
             }
-            via->setBottomConnected(true);
-            break;
+          }
+        };
+        if (num_terms > 16) {
+          std::vector<std::pair<odb::Rect, size_t>> term_boxes;
+          term_boxes.reserve(num_terms);
+          for (size_t idx = 0; idx < num_inst_terms; ++idx) {
+            const odb::Rect bbox = inst_terms[idx]->getBBox();
+            if (!bbox.isInverted()) {
+              term_boxes.emplace_back(bbox, idx);
+            }
+          }
+          for (size_t idx = 0; idx < bterms.size(); ++idx) {
+            const odb::Rect bbox = bterms[idx]->getBBox();
+            if (!bbox.isInverted()) {
+              term_boxes.emplace_back(bbox, num_inst_terms + idx);
+            }
+          }
+          const RTree<size_t> term_rtree(term_boxes.begin(), term_boxes.end());
+          std::vector<std::pair<odb::Rect, size_t>> hits;
+          for (const auto& via : net->getVias()) {
+            const odb::Rect bottom_box = via->getLayer1BBox();
+            const odb::Rect top_box = via->getLayer2BBox();
+            odb::Rect query_box = bottom_box;
+            query_box.merge(top_box);
+            hits.clear();
+            term_rtree.query(bgi::intersects(query_box),
+                             std::back_inserter(hits));
+            if (hits.size() > 1) {
+              std::ranges::sort(hits, [](const auto& lhs, const auto& rhs) {
+                return lhs.second < rhs.second;
+              });
+            }
+            for (const auto& [_, idx] : hits) {
+              if (via->isBottomConnected()) {
+                break;
+              }
+              if (idx < num_inst_terms) {
+                mark_via_connected(
+                    via.get(), bottom_box, top_box, inst_terms[idx]);
+              } else {
+                mark_via_connected(via.get(),
+                                   bottom_box,
+                                   top_box,
+                                   bterms[idx - num_inst_terms]);
+              }
+            }
+          }
+        } else {
+          for (const auto& via : net->getVias()) {
+            const odb::Rect bottom_box = via->getLayer1BBox();
+            const odb::Rect top_box = via->getLayer2BBox();
+            for (const auto* term : inst_terms) {
+              if (via->isBottomConnected()) {
+                break;
+              }
+              mark_via_connected(via.get(), bottom_box, top_box, term);
+            }
+            for (const auto* term : bterms) {
+              if (via->isBottomConnected()) {
+                break;
+              }
+              mark_via_connected(via.get(), bottom_box, top_box, term);
+            }
           }
         }
-        if (via->isBottomConnected()) {
-          return;
-        }
-        if (term->getBBox().intersects(topBox)) {
-          std::vector<frRect> shapes;
-          term->getShapes(shapes);
-          for (const auto& shape : shapes) {
-            if (shape.getLayerNum() != via->getViaDef()->getLayer2Num()) {
-              continue;
-            }
-            if (!shape.intersects(topBox)) {
-              continue;
-            }
-            via->setTopConnected(true);
-            break;
-          }
-        }
-      };
-      for (auto term : net->getInstTerms()) {
-        mark_via_connected(term);
-      }
-      for (auto term : net->getBTerms()) {
-        mark_via_connected(term);
+      } catch (...) {
+        exception.capture();
       }
     }
+    exception.rethrow();
   }
 }
 
@@ -1044,7 +1155,7 @@ void FlexDR::normalizeInitialRouting()
 }
 
 void FlexDR::endWorker(FlexDRWorker& worker,
-                       std::vector<odb::Rect>* changed_regions)
+                       ChangedRegionIndex* changed_regions)
 {
   cleanup_statistics_.workers++;
   cleanup_statistics_.workers_without_markers
@@ -1060,7 +1171,7 @@ void FlexDR::endWorker(FlexDRWorker& worker,
     num_check_only_workers_++;
   }
   if (changed_regions != nullptr && worker.hasChangedDesign()) {
-    changed_regions->push_back(worker.getExtBox());
+    changed_regions->insert(worker.getExtBox());
   }
   if (worker.isCongested()) {
     increaseClipsize_ = true;
@@ -1069,7 +1180,7 @@ void FlexDR::endWorker(FlexDRWorker& worker,
 
 void FlexDR::endWorkersBatch(
     std::vector<std::unique_ptr<FlexDRWorker>>& workers_batch,
-    std::vector<odb::Rect>* changed_regions)
+    ChangedRegionIndex* changed_regions)
 {
   ProfileTask profile("DR:end_batch");
   // single thread
@@ -1114,7 +1225,7 @@ int FlexDR::runGridWorkersAhead(std::vector<GridWorkerSlot>& slots,
                                 const SearchRepairArgs& args,
                                 IterationProgress& iter_prog,
                                 const bool skip_unaffected,
-                                std::vector<odb::Rect>* changed_regions)
+                                ChangedRegionIndex* changed_regions)
 {
   enum class State
   {
@@ -2227,10 +2338,10 @@ void FlexDR::optimizationFlow(const SearchRepairArgs& args,
       = router_ != nullptr && router_->isBonnRouteCleanup();
   const bool skip_unaffected
       = (args.ripupMode == RipUpMode::INCR || marker_cleanup) && !dist_on_
-        && incremental_changed_regions_.has_value();
+        && incremental_changed_regions_ != nullptr;
   const bool markers_only = args.ripupMode != RipUpMode::INCR;
-  std::vector<odb::Rect>* changed_regions
-      = skip_unaffected ? &incremental_changed_regions_.value() : nullptr;
+  ChangedRegionIndex* changed_regions
+      = skip_unaffected ? incremental_changed_regions_.get() : nullptr;
   const int num_workers = iter_prog.total_num_workers;
   int num_unaffected_workers = 0;
 
@@ -2377,11 +2488,7 @@ bool FlexDR::isAffectedByChanges(const FlexDRWorker& worker,
                                       gcell_patterns[1].getSpacing()));
     worker.getExtBox().bloat(margin, affected_box);
   }
-  if (!markers_only
-      && std::ranges::any_of(*incremental_changed_regions_,
-                             [&affected_box](const odb::Rect& region) {
-                               return affected_box.intersects(region);
-                             })) {
+  if (!markers_only && incremental_changed_regions_->intersects(affected_box)) {
     return true;
   }
   std::vector<frMarker*> markers;
@@ -3452,7 +3559,12 @@ int FlexDR::main()
       "detailed routing", std::min(64, router_cfg_->END_ITERATION), {});
 
   init();
-  incremental_changed_regions_ = router_->getIncrementalChangedRegions();
+  incremental_changed_regions_.reset();
+  if (const auto& regions = router_->getIncrementalChangedRegions();
+      regions.has_value()) {
+    incremental_changed_regions_
+        = std::make_unique<ChangedRegionIndex>(*regions);
+  }
   frTime t;
   // If the loaded design already carries DRC markers (read from the database in
   // io::Parser::setMarkers), resume from the configured iteration, skipping the

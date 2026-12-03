@@ -296,7 +296,7 @@ class TritonRoute : public PinAccessService
   // Some layer of the technology has an antenna rule (check_antennas /
   // repair_antennas can follow detailed routing).
   bool techHasAntennaRules() const;
-  void dr();
+  void dr(bool dr_obj_initialized = false);
   void applyUpdates(const std::vector<std::vector<drUpdate>>& updates);
   void getDRCMarkers(std::list<std::unique_ptr<frMarker>>& markers,
                      const odb::Rect& requiredDrcBox);

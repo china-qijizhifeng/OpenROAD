@@ -863,8 +863,8 @@ void TritonRoute::ta(const TrackAssignmentNets nets)
   std::unique_ptr<FlexTA> ta = std::make_unique<FlexTA>(
       getDesign(), logger_, router_cfg_.get(), distributed_);
   if (nets == TrackAssignmentNets::kLeftByBonnRoute) {
-    // The initial routing is read through the routed-object index, which
-    // FlexDR::init builds again.
+    // The initial routing is read through the routed-object index; FlexDR::init
+    // reuses it when dr_obj_initialized is set.
     getDesign()->getRegionQuery()->initDRObj();
     ta->setNetsWithoutInitialRoutingOnly(true);
   }
@@ -916,11 +916,12 @@ void TritonRoute::prepareBonnRouteFallbacks(std::vector<odb::Rect>& regions)
   }
 }
 
-void TritonRoute::dr()
+void TritonRoute::dr(const bool dr_obj_initialized)
 {
   num_drvs_ = -1;
   dr_ = std::make_unique<FlexDR>(
       this, getDesign(), logger_, db_, router_cfg_.get());
+  dr_->setDRObjInitialized(dr_obj_initialized);
   if (debug_->debugDR) {
     dr_->setDebug(graphics_factory_->makeUniqueDRGraphics());
   }
@@ -1482,14 +1483,25 @@ int TritonRoute::main()
       }
     }
   }
+  bool dr_obj_initialized = false;
   if (track_assignment_after_bonnroute) {
-    ta(TrackAssignmentNets::kLeftByBonnRoute);
+    bool has_unrouted_with_guides = false;
+    for (const auto& net : getDesign()->getTopBlock()->getNets()) {
+      if (!net->hasInitialRouting() && net->hasGuides()) {
+        has_unrouted_with_guides = true;
+        break;
+      }
+    }
+    if (has_unrouted_with_guides) {
+      ta(TrackAssignmentNets::kLeftByBonnRoute);
+      dr_obj_initialized = true;
+    }
   }
   if (distributed_) {
     asio::post(*dist_pool_,
                [this] { sendDesignUpdates("", router_cfg_->MAX_THREADS); });
   }
-  dr();
+  dr(dr_obj_initialized);
   incremental_changed_regions_.reset();
   bonnroute_cleanup_ = false;
   if (!router_cfg_->SINGLE_STEP_DR) {
