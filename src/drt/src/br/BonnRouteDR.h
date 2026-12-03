@@ -277,9 +277,19 @@ struct BonnRouteDRParams
   // model (Section 4, guide area and discounts), 4 = Gester et al. 2013,
   // Sec. 4.1: the general (blockage-aware) model only for connections
   // whose guide path detours by at least potential_detour_tiles, pi_H
-  // otherwise. Reservations or a potential select the vertex search.
-  int potential = 0;
+  // otherwise, 5 = hybrid: simple model by default, general model when the
+  // guide path detours (or a dilated fallback runs) and the search area has
+  // at least potential_general_min_tiles allowed tiles.
+  int potential = 2;
   int potential_detour_tiles = 2;
+  int potential_general_min_tiles = 400;
+  // Cluster nearby target access options per (pin, layer) into compact
+  // single-layer TargetBoxes for both pi_H and PotentialOracle.
+  bool target_box_clustering = true;
+  // Vertex search: inline zero-reduced-cost / direct-continuation preferred-
+  // direction ray fast-forward with single-unpack fast-grid words and
+  // neighbor-track spread/jog reuse. Bit-exact with the plain vertex search.
+  bool ray_fast_forward = true;
   // Debug: repeat every search that used a potential with pi_H and count
   // cost differences (a feasible potential has none).
   bool potential_check = false;
@@ -984,6 +994,7 @@ class BonnRouteDR
     int64_t path_first_found = 0;
     int64_t heap_pops = 0;
     int64_t held_pops = 0;
+    int64_t ray_inline_steps = 0;
     int64_t settled = 0;
   };
   struct RipupCandidate

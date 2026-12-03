@@ -125,6 +125,15 @@ class SearchQueue
     }
     return heapPop();
   }
+  // True if the queue is empty or every queued item is strictly greater than
+  // `item` (so pushing `item` and popping immediately would return `item`).
+  bool beatsTop(const Item& item) const
+  {
+    if (held_ && !(last_ > item)) {
+      return false;
+    }
+    return heap_.size() == kRoot || heap_[kRoot] > item;
+  }
   // Pops answered by the held item (no heap operation), since construction.
   int64_t heldPops() const { return held_pops_; }
 

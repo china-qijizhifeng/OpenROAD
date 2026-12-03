@@ -126,6 +126,68 @@ class SimplePotential
   Cost pointDistanceSweep(int target_z, int z, Cost dx, Cost dy) const;
   // Linear functions in the table (all layer pairs).
   size_t tableFunctions() const { return functions_.size(); }
+  // Exact future-cost change along a preferred-direction ray step from
+  // coordinate `prev` to `next` on layer `z` when all non-dominated functions
+  // for layer `z` share the minimum rate along that axis and both endpoints
+  // lie on the same side outside all targets.
+  bool rayDelta(const int z,
+                const bool horizontal,
+                const Coord prev,
+                const Coord next,
+                Cost& delta) const
+  {
+    if (xlo_.empty()) {
+      return false;
+    }
+    if (horizontal) {
+      if (!h_min_rate_layer_[z]) {
+        return false;
+      }
+      if (next > prev) {
+        if (next <= min_xlo_) {
+          delta = -(static_cast<Cost>(next) - prev) * min_horizontal_;
+          return true;
+        }
+        if (prev >= max_xhi_) {
+          delta = (static_cast<Cost>(next) - prev) * min_horizontal_;
+          return true;
+        }
+      } else {
+        if (next >= max_xhi_) {
+          delta = -(static_cast<Cost>(prev) - next) * min_horizontal_;
+          return true;
+        }
+        if (prev <= min_xlo_) {
+          delta = (static_cast<Cost>(prev) - next) * min_horizontal_;
+          return true;
+        }
+      }
+      return false;
+    }
+    if (!v_min_rate_layer_[z]) {
+      return false;
+    }
+    if (next > prev) {
+      if (next <= min_ylo_) {
+        delta = -(static_cast<Cost>(next) - prev) * min_vertical_;
+        return true;
+      }
+      if (prev >= max_yhi_) {
+        delta = (static_cast<Cost>(next) - prev) * min_vertical_;
+        return true;
+      }
+    } else {
+      if (next >= max_yhi_) {
+        delta = -(static_cast<Cost>(prev) - next) * min_vertical_;
+        return true;
+      }
+      if (prev <= min_ylo_) {
+        delta = (static_cast<Cost>(prev) - next) * min_vertical_;
+        return true;
+      }
+    }
+    return false;
+  }
 
  private:
   Cost viaCost(int z0, int z1) const;
@@ -139,9 +201,25 @@ class SimplePotential
     Cost horizontal;
     Cost vertical;
   };
+  struct Pair2
+  {
+    Cost c0;
+    Cost h0;
+    Cost v0;
+    Cost c1;
+    Cost h1;
+    Cost v1;
+  };
   std::vector<LinearCost> functions_;
   std::vector<int> first_;
+  // Fast lookup tables indexed by [z * num_layers_ + tz] so all target layers
+  // for a query layer z stay in one cache line.
+  std::vector<Pair2> pair2_;
+  std::vector<std::array<Cost, 4>> pair_uni_;
   bool table_valid_ = false;
+  bool all_finite_ = false;
+  bool fast_two_func_ = false;
+  bool fast_uni_ = false;
 
   int num_layers_ = 0;
   LayerCostRates rates_;
@@ -151,7 +229,21 @@ class SimplePotential
   Cost min_vertical_ = kInfCost;
   std::vector<Cost> via_prefix_;
   std::vector<int> via_forbidden_prefix_;
-  std::vector<TargetRectangle> targets_;
+  // Flat target arrays for fast cache-friendly queries.
+  std::vector<Coord> xlo_;
+  std::vector<Coord> xhi_;
+  std::vector<Coord> ylo_;
+  std::vector<Coord> yhi_;
+  std::vector<int> tz_;
+  std::vector<Cost> term_cost_;
+  // [z * num_targets + b]: viaCost(tz_[b], z) + term_cost_[b].
+  std::vector<Cost> via_bound_;
+  Coord min_xlo_ = 0;
+  Coord max_xhi_ = 0;
+  Coord min_ylo_ = 0;
+  Coord max_yhi_ = 0;
+  std::vector<uint8_t> h_min_rate_layer_;
+  std::vector<uint8_t> v_min_rate_layer_;
   mutable PotentialCounters counters_;
 };
 

@@ -26,6 +26,13 @@ cc_test(
 )
 
 cc_test(
+    name = "bonnroute_ray_and_potential_test",
+    size = "small",
+    srcs = ["BonnRouteRayAndPotentialTest.cpp"],
+    deps = ["//src/drt:bonnroute_core"],
+)
+
+cc_test(
     name = "bonnroute_wire_junctions_test",
     size = "small",
     srcs = ["BonnRouteWireJunctionsTest.cpp"],

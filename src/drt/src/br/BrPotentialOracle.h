@@ -48,14 +48,14 @@ class PotentialOracle : public FutureCostOracle
     // have one rate per layer and direction, so they take the discounted
     // rate where the request has discounted runs (arXiv:2111.06169,
     // Sec. 5.2: the l1 bound has to be multiplied by delta).
-    std::vector<char> discounted(num_layers, 0);
+    discounted_.assign(num_layers, 0);
     for (const DiscountRun& run : request.discounts) {
-      discounted[run.z] = 1;
+      discounted_[run.z] = 1;
     }
     for (int z = 0; z < num_layers; z++) {
       const TrackLayer& layer = graph.layers[z];
       Cost preferred = graph.wire_unit;
-      if (model != Model::kGeneral && discounted[z]) {
+      if (model != Model::kGeneral && discounted_[z]) {
         preferred = std::min(preferred, request.discount_rate);
       }
       // The cheapest jog rate keeps the bound feasible with jog_low_tiles.
@@ -69,11 +69,21 @@ class PotentialOracle : public FutureCostOracle
       }
     }
     targets_.clear();
-    for (const SearchRequest::Target& target : request.targets) {
-      int z, i, j;
-      graph.decode(target.vertex, z, i, j);
-      const auto [x, y] = graph.layers[z].point(i, j);
-      targets_.push_back({x, y, x, y, z, target.cost});
+    if (!request.target_boxes.empty()) {
+      for (const TargetBox& box : request.target_boxes) {
+        const Cost tc = request.exact_future_cost ? box.cost : 0;
+        for (int z = box.zlo; z <= box.zhi; z++) {
+          targets_.push_back({box.xlo, box.ylo, box.xhi, box.yhi, z, tc});
+        }
+      }
+    } else {
+      for (const SearchRequest::Target& target : request.targets) {
+        int z, i, j;
+        graph.decode(target.vertex, z, i, j);
+        const auto [x, y] = graph.layers[z].point(i, j);
+        const Cost tc = request.exact_future_cost ? target.cost : 0;
+        targets_.push_back({x, y, x, y, z, tc});
+      }
     }
     switch (model) {
       case Model::kL1:
@@ -126,6 +136,10 @@ class PotentialOracle : public FutureCostOracle
     }
     return 0;
   }
+  const SimplePotential* asSimplePotential() const override
+  {
+    return model_ == Model::kSimple ? &simple_ : nullptr;
+  }
 
   int64_t prepares(Model model) const
   {
@@ -146,6 +160,7 @@ class PotentialOracle : public FutureCostOracle
  private:
   Model model_ = Model::kL1;
   LayerCostRates rates_;
+  std::vector<char> discounted_;
   std::vector<TargetRectangle> targets_;
   std::vector<DiscountedWire> wires_;
   L1Potential l1_;

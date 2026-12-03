@@ -100,7 +100,9 @@ void BonnRouteDRParams::applyProfile(const int which)
     tail_defer_settled = 300000;
     tail_first_settled = 100000;
     tail_deferred_batch = 128;
-    potential = 0;
+    potential = 2;
+    target_box_clustering = true;
+    ray_fast_forward = true;
     spreading = true;
   }
   partitions = true;
@@ -202,7 +204,13 @@ bool BonnRouteDRParams::set(const std::string& name, const double value)
   } else if (name == "reserve_min_layer") {
     reserve_min_layer = std::max(0, v);
   } else if (name == "potential") {
-    potential = std::clamp(v, 0, 4);
+    potential = std::clamp(v, 0, 5);
+  } else if (name == "potential_general_min_tiles") {
+    potential_general_min_tiles = std::max(0, v);
+  } else if (name == "target_box_clustering") {
+    target_box_clustering = v != 0;
+  } else if (name == "ray_fast_forward") {
+    ray_fast_forward = v != 0;
   } else if (name == "exact_future_cost") {
     exact_future_cost = v != 0;
   } else if (name == "potential_check") {
@@ -6103,6 +6111,7 @@ bool BonnRouteDR::connectInRegion(
   req.jog_low_tiles = jog_low_tiles_.empty() ? nullptr : &jog_low_tiles_;
   req.corridor_cost_percent = params_.corridor_cost;
   req.use_intervals = params_.use_intervals;
+  req.ray_fast_forward = params_.ray_fast_forward;
   req.interval_via_property = params_.interval_via_property;
   req.interval_nearest_first = params_.interval_nearest_first;
   req.exact_future_cost = params_.exact_future_cost;
@@ -6213,6 +6222,164 @@ bool BonnRouteDR::connectInRegion(
         }
       }
     }
+    if (params_.target_box_clustering) {
+      if (chosen.size() <= 64) {
+        // Exact same-pin, same-layer, same-tile dominance pruning followed by
+        // tight same-cost clustering (<= 1 pitch span, identical cost tier)
+        // into compact single-layer TargetBoxes. Avoids loosening the lower
+        // bound across preferred vs non-preferred pin_cost tiers while keeping
+        // the target box count small.
+        const Cost wire_u = unit();
+        size_t idx = 0;
+        while (idx < chosen.size()) {
+          const int term = chosen[idx].first;
+          size_t end = idx;
+          while (end < chosen.size() && chosen[end].first == term) {
+            end++;
+          }
+          struct Cand
+          {
+            br::Coord x;
+            br::Coord y;
+            int z;
+            int tile_x;
+            int tile_y;
+            Cost cost;
+          };
+          std::vector<Cand> cands;
+          cands.reserve(end - idx);
+          for (size_t k = idx; k < end; k++) {
+            const size_t o = chosen[k].second;
+            const AccessOption& opt = net.terms[term].options[o];
+            req.targets.push_back(
+                {opt.vertex, opt.cost, term * 1024 + static_cast<int>(o)});
+            int z, i, j;
+            graph_.decode(opt.vertex, z, i, j);
+            const br::TrackLayer& l = graph_.layers[z];
+            const auto [x, y] = l.point(i, j);
+            const int t_tile = l.track_tile[i];
+            const int p_tile = l.pos_tile[j];
+            cands.push_back({x,
+                             y,
+                             z,
+                             l.horizontal ? p_tile : t_tile,
+                             l.horizontal ? t_tile : p_tile,
+                             opt.cost});
+          }
+          // Sort cheapest options first for exact dominance pruning.
+          std::ranges::sort(cands, [](const Cand& a, const Cand& b) {
+            return a.cost < b.cost;
+          });
+          std::vector<Cand> pruned;
+          pruned.reserve(cands.size());
+          for (const Cand& b : cands) {
+            const br::TrackLayer& l = graph_.layers[b.z];
+            bool dominated = false;
+            for (const Cand& a : pruned) {
+              if (a.z != b.z || a.tile_x != b.tile_x || a.tile_y != b.tile_y) {
+                continue;
+              }
+              const Cost dx = std::abs(b.x - a.x);
+              const Cost dy = std::abs(b.y - a.y);
+              const Cost d_pref = l.horizontal ? dx : dy;
+              const Cost d_perp = l.horizontal ? dy : dx;
+              if (d_perp > 0 && !l.jogs) {
+                continue;
+              }
+              const Cost step_cost
+                  = d_pref * wire_u + d_perp * (l.jogs ? l.jog_factor : 0);
+              if (a.cost + step_cost <= b.cost) {
+                dominated = true;
+                break;
+              }
+            }
+            if (!dominated) {
+              pruned.push_back(b);
+            }
+          }
+          // Tight same-cost merge of remaining nearby options on the same
+          // (pin, layer): <= 1 pitch span and identical access cost tier.
+          const size_t term_box_begin = req.target_boxes.size();
+          for (const Cand& c : pruned) {
+            const br::Coord span_limit = layers_[c.z].pitch;
+            bool merged = false;
+            for (size_t bi = term_box_begin; bi < req.target_boxes.size();
+                 bi++) {
+              br::TargetBox& box = req.target_boxes[bi];
+              if (box.zlo != c.z || box.zhi != c.z || c.cost != box.cost) {
+                continue;
+              }
+              const br::Coord nxlo = std::min(box.xlo, c.x);
+              const br::Coord nxhi = std::max(box.xhi, c.x);
+              const br::Coord nylo = std::min(box.ylo, c.y);
+              const br::Coord nyhi = std::max(box.yhi, c.y);
+              if (nxhi - nxlo <= span_limit && nyhi - nylo <= span_limit) {
+                box.xlo = nxlo;
+                box.xhi = nxhi;
+                box.ylo = nylo;
+                box.yhi = nyhi;
+                merged = true;
+                break;
+              }
+            }
+            if (!merged) {
+              req.target_boxes.push_back(
+                  {c.x, c.y, c.x, c.y, c.z, c.z, c.cost});
+            }
+          }
+          idx = end;
+        }
+        return !req.targets.empty();
+      }
+      // High-fanout net (chosen.size() > 64): keep one box per (pin, layer) so
+      // SimplePotential avoids expanding multi-layer boxes, falling back to one
+      // box per pin if many distinct pins remain.
+      int distinct_terms = 0;
+      int prev_term = -1;
+      for (const auto& [t, o] : chosen) {
+        if (t != prev_term) {
+          distinct_terms++;
+          prev_term = t;
+        }
+      }
+      if (distinct_terms <= 32) {
+        size_t idx = 0;
+        while (idx < chosen.size()) {
+          const int term = chosen[idx].first;
+          size_t end = idx;
+          while (end < chosen.size() && chosen[end].first == term) {
+            end++;
+          }
+          const size_t term_box_begin = req.target_boxes.size();
+          for (size_t k = idx; k < end; k++) {
+            const size_t o = chosen[k].second;
+            const AccessOption& opt = net.terms[term].options[o];
+            req.targets.push_back(
+                {opt.vertex, opt.cost, term * 1024 + static_cast<int>(o)});
+            const auto [x, y] = graph_.point(opt.vertex);
+            bool merged = false;
+            for (size_t bi = term_box_begin; bi < req.target_boxes.size();
+                 bi++) {
+              br::TargetBox& box = req.target_boxes[bi];
+              if (box.zlo == opt.z && box.zhi == opt.z) {
+                box.cost = std::min(box.cost, opt.cost);
+                box.xlo = std::min(box.xlo, x);
+                box.ylo = std::min(box.ylo, y);
+                box.xhi = std::max(box.xhi, x);
+                box.yhi = std::max(box.yhi, y);
+                merged = true;
+                break;
+              }
+            }
+            if (!merged) {
+              req.target_boxes.push_back({x, y, x, y, opt.z, opt.z, opt.cost});
+            }
+          }
+          idx = end;
+        }
+        return !req.targets.empty();
+      }
+    }
     const bool per_point = chosen.size() <= 64;
     int box_term = -1;
     for (const auto& [t, o] : chosen) {
@@ -6270,6 +6437,23 @@ bool BonnRouteDR::connectInRegion(
         }
         model = Model::kGeneral;
         break;
+      case 5: {
+        const bool detour = path_region
+                            && worker.path_detour >= std::max(
+                                   params_.potential_detour_tiles, 4);
+        const int planar_w
+            = worker.region.bx_hi >= worker.region.bx_lo
+                  ? (worker.region.bx_hi - worker.region.bx_lo + 1)
+                  : 0;
+        const int planar_h
+            = worker.region.by_hi >= worker.region.by_lo
+                  ? (worker.region.by_hi - worker.region.by_lo + 1)
+                  : 0;
+        const bool big_area
+            = planar_w * planar_h >= params_.potential_general_min_tiles;
+        model = (detour && big_area) ? Model::kGeneral : Model::kSimple;
+        break;
+      }
       default:
         return;
     }
@@ -6280,7 +6464,11 @@ bool BonnRouteDR::connectInRegion(
              return in_region(source.first);
            })) {
       worker.potential_fallbacks++;
-      return;
+      if (params_.potential == 5) {
+        model = Model::kSimple;
+      } else {
+        return;
+      }
     }
     const double prepare_start = omp_get_wtime();
     worker.potential.prepare(model,
@@ -6350,6 +6538,7 @@ bool BonnRouteDR::connectInRegion(
     worker.searches++;
     worker.heap_pops += res.heap_pops;
     worker.held_pops += res.held_pops;
+    worker.ray_inline_steps += res.ray_inline_steps;
     worker.settled += res.settled;
     worker.fast_grid_queries += res.fast_grid_queries;
     worker.checker_queries += res.checker_queries;
@@ -10617,6 +10806,7 @@ void BonnRouteDR::main()
   int64_t searches = 0;
   int64_t heap_pops = 0;
   int64_t held_pops = 0;
+  int64_t ray_inline_steps = 0;
   int64_t settled = 0;
   int64_t intervals = 0;
   int64_t labels = 0;
@@ -10642,6 +10832,7 @@ void BonnRouteDR::main()
     path_region_searches += w.path_region_searches;
     heap_pops += w.heap_pops;
     held_pops += w.held_pops;
+    ray_inline_steps += w.ray_inline_steps;
     settled += w.settled;
     if (w.interval_search) {
       intervals += w.interval_search->intervals();
@@ -10977,10 +11168,14 @@ void BonnRouteDR::main()
     if (!params_.use_intervals) {
       logger_->report(
           "BonnRoute DR vertex search queue: {} of {} heap pops answered by "
-          "the last pushed item ({:.1f}%).",
+          "the last pushed item ({:.1f}%), {} inline ray steps ({:.2f} "
+          "pops/settled, {:.2f} fast-grid/settled).",
           held_pops,
           heap_pops,
-          heap_pops > 0 ? 100.0 * held_pops / heap_pops : 0.0);
+          heap_pops > 0 ? 100.0 * held_pops / heap_pops : 0.0,
+          ray_inline_steps,
+          settled > 0 ? static_cast<double>(heap_pops) / settled : 0.0,
+          settled > 0 ? static_cast<double>(fast_grid_queries) / settled : 0.0);
     }
     if (params_.same_net_labels > 0 && !params_.use_intervals) {
       br::LabelStatistics labels;
