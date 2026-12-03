@@ -155,6 +155,12 @@ bool BonnRouteDRParams::set(const std::string& name, const double value)
     critical_ripup_level = std::clamp<int>(v, 1, br::kMaxRemovableLevel);
   } else if (name == "first_pass_ripup_level") {
     first_pass_ripup_level = std::clamp<int>(v, 1, br::kMaxRemovableLevel);
+  } else if (name == "partial_ripup") {
+    partial_ripup = std::clamp(v, 0, 2);
+  } else if (name == "ripup_regenerate_access") {
+    ripup_regenerate_access = v != 0;
+  } else if (name == "tail_regenerate_access") {
+    tail_regenerate_access = std::clamp(v, 0, 2);
   } else if (name == "region_ripup_effort") {
     region_ripup_effort = std::max(0, v);
   } else if (name == "keep_partial") {
@@ -3050,6 +3056,171 @@ bool BonnRouteDR::routedConflicts(const RShape& shape, const int net) const
   return false;
 }
 
+bool BonnRouteDR::shapeExceedsLevel(const RShape& shape,
+                                    const int net,
+                                    const br::RipupLevel max_level) const
+{
+  const int g = gridLayer(shape.layer);
+  if (g < 0) {
+    return false;
+  }
+  const br::Rect r = brRect(shape.rect);
+  if (checker_.shapeLevel(g, r, shapeClass(shape, g), 3, net) > max_level) {
+    return true;
+  }
+  const int above = projectionLayer(g);
+  if (above >= 0) {
+    RShape projection = shape;
+    projection.role = br::ShapeRole::kCutProjection;
+    if (checker_.shapeLevel(above, r, shapeClass(projection, above), 3, net)
+        > max_level) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool BonnRouteDR::routedExceedsLevel(const RShape& shape,
+                                     const int net,
+                                     const br::RipupLevel max_level) const
+{
+  const int g = gridLayer(shape.layer);
+  if (g < 0) {
+    return false;
+  }
+  const br::ShapeClassTable& classes = shape_classes_;
+  const br::Coord reach = classes.reach(g);
+  const br::Rect r = brRect(shape.rect);
+  thread_local br::GridWindow pieces;
+  shape_grid_.collect(g, r.bloated(reach, reach), pieces);
+  const br::PlacedShape placed{r, shapeClass(shape, g), 3};
+  for (const br::GridPiece& p : pieces.pieces) {
+    if (p.type == br::ShapeType::kBlockage || p.type == br::ShapeType::kPin
+        || (p.owner == net && net >= 0)) {
+      continue;
+    }
+    if (shape_grid_.level(p.type, p.owner) <= max_level) {
+      continue;
+    }
+    if (br::shapesViolate(
+            classes, placed, br::PlacedShape{p.rect, p.cls, p.line_end_ends})) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool BonnRouteDR::optionRemovable(const AccessOption& option,
+                                  const int net,
+                                  const br::RipupLevel max_level) const
+{
+  for (const OutWire& wire : option.wires) {
+    if (shapeExceedsLevel(wireShape(wire), net, max_level)) {
+      return false;
+    }
+  }
+  for (size_t k = 0; k < option.vias.size(); k++) {
+    std::vector<RShape> via;
+    viaShapes(option.vias[k], via);
+    if (option.offtrack && static_cast<int>(k) == option.pin_via) {
+      // Pin-layer pad and cut were checked against fixed shapes by pin access;
+      // still reject conflicts with reservations or protected nets > max_level.
+      if (routedExceedsLevel(via[0], net, max_level)
+          || routedExceedsLevel(via[1], net, max_level)
+          || shapeExceedsLevel(via.back(), net, max_level)) {
+        return false;
+      }
+    } else if (!option.offtrack) {
+      // Stub via: check top landing pad against max_level.
+      if (shapeExceedsLevel(via.back(), net, max_level)) {
+        return false;
+      }
+    } else {
+      for (const RShape& s : via) {
+        if (shapeExceedsLevel(s, net, max_level)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool BonnRouteDR::optionFitsAccessBox(const NetData& net,
+                                      const AccessOption& opt,
+                                      const br::TileBox& box,
+                                      const int dilation) const
+{
+  const int cur_top = netTopLayer(net);
+  const int new_top
+      = std::min(opt.z + params_.layer_dilation, graph_.numLayers() - 1);
+  if (new_top > cur_top) {
+    return false;
+  }
+  const auto [x, y] = graph_.point(opt.vertex);
+  const int tx = tileX(x);
+  const int ty = tileY(y);
+  const int margin = params_.guide_dilation + dilation + netHaloTiles(net);
+  const br::TileBox opt_box{std::max(tx - margin, 0),
+                            std::max(ty - margin, 0),
+                            std::min(tx + margin, tiles_x_ - 1),
+                            std::min(ty + margin, tiles_y_ - 1)};
+  if (!box.contains(opt_box)) {
+    return false;
+  }
+  // If the net uses narrow halos, do not admit an access option that introduces
+  // a wide shape class (which would widen the required interaction halo).
+  if (!net.wide_shapes) {
+    std::vector<RShape> shapes;
+    accessShapes(opt, shapes);
+    for (const RShape& s : shapes) {
+      const int g = gridLayer(s.layer);
+      if (g < 0) {
+        continue;
+      }
+      if (shape_classes_.wide(shapeClass(s, g))) {
+        return false;
+      }
+      const int above = projectionLayer(g);
+      if (above >= 0) {
+        RShape projection = s;
+        projection.role = br::ShapeRole::kCutProjection;
+        if (shape_classes_.wide(shapeClass(projection, above))) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+void BonnRouteDR::applyCriticalRipupLevels()
+{
+  if (params_.critical_ripup_level <= 1 || !params_.critical_nets
+      || nets_.empty()) {
+    return;
+  }
+  bool any = false;
+  for (const NetData& net : nets_) {
+    if (!net.dead && net.net != nullptr
+        && (net.net->isClock() || net.wire_type != 0)) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) {
+    return;
+  }
+  shape_grid_.setNetRipupLevel(static_cast<int32_t>(nets_.size()) - 1, 1);
+  for (const NetData& net : nets_) {
+    if (!net.dead && net.net != nullptr
+        && (net.net->isClock() || net.wire_type != 0)) {
+      shape_grid_.setNetRipupLevel(
+          net.id, static_cast<br::RipupLevel>(params_.critical_ripup_level));
+    }
+  }
+}
+
 void BonnRouteDR::offTrackCatalogue(const int net,
                                     const Term& term,
                                     const Worker* worker,
@@ -5040,6 +5211,11 @@ bool BonnRouteDR::regenerateAccess(NetData& net, const int t, Worker& worker)
     if (term.options.size() >= 1000) {
       break;
     }
+    if (worker.access_box != nullptr
+        && !optionFitsAccessBox(
+            net, opt, *worker.access_box, worker.access_box_dilation)) {
+      continue;
+    }
     const bool known
         = std::ranges::any_of(term.options, [&](const AccessOption& o) {
             return o.vertex == opt.vertex && o.route == opt.route;
@@ -5384,11 +5560,14 @@ void BonnRouteDR::buildRegion(const NetData& net,
   }
 }
 
-bool BonnRouteDR::buildPathRegion(const NetData& net,
-                                  const std::vector<char>& connected,
-                                  const std::vector<size_t>& tree,
-                                  const std::vector<std::vector<char>>& valid,
-                                  Worker& worker)
+bool BonnRouteDR::buildPathRegion(
+    const NetData& net,
+    const std::vector<char>& connected,
+    const std::vector<size_t>& tree,
+    const std::vector<std::vector<char>>& valid,
+    Worker& worker,
+    const std::vector<std::vector<size_t>>* extra_targets,
+    const std::vector<char>* extra_connected)
 {
   int xlo, ylo, xhi, yhi;
   netTileBox(net, xlo, ylo, xhi, yhi);
@@ -5446,6 +5625,21 @@ bool BonnRouteDR::buildPathRegion(const NetData& net,
         worker.tile_target[at] = epoch;
         worker.tile_guide[at] = epoch;
         any_target = true;
+      }
+    }
+  }
+  if (extra_targets != nullptr && extra_connected != nullptr) {
+    for (size_t c = 0; c < extra_targets->size(); c++) {
+      if ((*extra_connected)[c]) {
+        continue;
+      }
+      for (const size_t v : (*extra_targets)[c]) {
+        const int64_t at = tile_index(v);
+        if (at >= 0) {
+          worker.tile_target[at] = epoch;
+          worker.tile_guide[at] = epoch;
+          any_target = true;
+        }
       }
     }
   }
@@ -5828,6 +6022,35 @@ bool BonnRouteDR::connectWithoutOwnShapes(NetData& net,
   // the guide dilation. Check them once for both clean windows.
   std::vector<std::vector<char>> valid(num_terms);
   bool options_grown = false;
+  const int retry = params_.retry_dilation + extra_dilation;
+  const bool check_ripup_level = ripup && params_.critical_ripup_level > 1;
+  auto stub_plain_legal = [&](const AccessOption& opt) {
+    for (const OutWire& w : opt.wires) {
+      if (shapeConflicts(wireShape(w), net.id, &worker)) {
+        return false;
+      }
+    }
+    // Landing pad against routed shapes and other pins' reservations.
+    for (const OutVia& v : opt.vias) {
+      const frVia via(v.def, v.point);
+      if (shapeConflicts({v.def->getLayer2Num(),
+                          via.getLayer2BBox(),
+                          br::ShapeRole::kViaPad},
+                         net.id,
+                         &worker)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  auto option_plain_legal = [&](const AccessOption& opt) {
+    if (worker.reader.level(opt.vertex, br::kWire, net.wire_type)
+        != br::kLegal) {
+      return false;
+    }
+    return opt.offtrack ? optionLegal(opt, net.id, &worker)
+                        : stub_plain_legal(opt);
+  };
   auto option_valid = [&](const AccessOption& opt) {
     const br::RipupLevel level
         = worker.reader.level(opt.vertex, br::kWire, net.wire_type);
@@ -5838,22 +6061,31 @@ bool BonnRouteDR::connectWithoutOwnShapes(NetData& net,
       // violations to earlier routed nets").
       return optionLegal(opt, net.id, &worker);
     }
+    if (ok && check_ripup_level) {
+      return optionRemovable(opt, net.id, worker.max_ripup_level);
+    }
     return ok;
   };
   for (int t = 0; t < num_terms; t++) {
     const Term& term = net.terms[t];
     valid[t].assign(term.options.size(), 0);
-    // D1 S2: a joined term keeps its chosen access path.
-    if (net.partial && net.partial_state.connected[t]) {
+    // D1 S2 / partial_ripup: a term in a surviving component keeps its chosen
+    // access path.
+    if (net.partial && net.partial_state.chosen[t] >= 0) {
       valid[t][net.partial_state.chosen[t]] = 1;
       continue;
     }
     int feasible = 0;
+    int plain_feasible = 0;
     for (size_t o = 0; o < term.options.size(); o++) {
       const AccessOption& opt = term.options[o];
       if (opt.offtrack) {
         valid[t][o] = option_valid(opt);
         feasible += valid[t][o];
+        if (ripup && params_.ripup_regenerate_access && valid[t][o]
+            && option_plain_legal(opt)) {
+          plain_feasible++;
+        }
         continue;
       }
       const br::RipupLevel level
@@ -5861,36 +6093,54 @@ bool BonnRouteDR::connectWithoutOwnShapes(NetData& net,
       bool ok
           = level == br::kLegal || (ripup && level <= worker.max_ripup_level);
       if (ok && !ripup) {
-        for (const OutWire& w : opt.wires) {
-          if (shapeConflicts(wireShape(w), net.id, &worker)) {
-            ok = false;
-            break;
-          }
-        }
-        // Landing pad against routed shapes and other pins' reservations.
-        for (const OutVia& v : opt.vias) {
-          if (!ok) {
-            break;
-          }
-          const frVia via(v.def, v.point);
-          ok = !shapeConflicts({v.def->getLayer2Num(),
-                                via.getLayer2BBox(),
-                                br::ShapeRole::kViaPad},
-                               net.id,
-                               &worker);
-        }
+        ok = stub_plain_legal(opt);
+      } else if (ok && check_ripup_level) {
+        ok = optionRemovable(opt, net.id, worker.max_ripup_level);
       }
       valid[t][o] = ok;
       feasible += ok;
+      if (ripup && params_.ripup_regenerate_access && ok && level == br::kLegal
+          && stub_plain_legal(opt)) {
+        plain_feasible++;
+      }
     }
     // Sec. 4.4: "If no or only a small number of access paths remains
     // feasible, we dynamically generate new access paths."
-    if (!ripup && params_.offtrack_access && !worker.speculative
-        && feasible < params_.offtrack_regenerate) {
+    const bool regen_partition = !ripup && !worker.speculative
+                                 && feasible < params_.offtrack_regenerate;
+    const bool regen_tail
+        = !ripup && worker.speculative && params_.tail_regenerate_access > 0
+          && ((params_.tail_regenerate_access == 1
+               && feasible < params_.offtrack_regenerate)
+              || (params_.tail_regenerate_access == 2
+                  && (worker.effort_budget == 0
+                          ? feasible < params_.offtrack_regenerate
+                          : feasible == 0)));
+    const bool regen_ripup
+        = ripup && params_.ripup_regenerate_access
+          && (feasible < params_.offtrack_regenerate
+              || plain_feasible < params_.offtrack_regenerate)
+          && (worker.limit == nullptr
+              || worker.limit->contains(netAreaTileBox(net, retry)));
+    if (params_.offtrack_access
+        && (regen_partition || regen_tail || regen_ripup)) {
       const size_t before = net.terms[t].options.size();
+      const br::TileBox* const saved_access_box = worker.access_box;
+      const int saved_access_dilation = worker.access_box_dilation;
+      if (regen_ripup && worker.limit != nullptr) {
+        worker.access_box = worker.limit;
+        worker.access_box_dilation = retry;
+      }
       worker.footprint.setStep(kStepRegenerate);
       const bool regenerated = regenerateAccess(net, t, worker);
       worker.footprint.setStep(kStepAccess);
+      worker.access_box = saved_access_box;
+      worker.access_box_dilation = saved_access_dilation;
+      if (regen_ripup) {
+        worker.ripup_regenerations++;
+      } else if (regen_tail) {
+        worker.tail_regenerations++;
+      }
       if (regenerated) {
         options_grown = true;
         const Term& grown = net.terms[t];
@@ -5921,7 +6171,6 @@ bool BonnRouteDR::connectWithoutOwnShapes(NetData& net,
     }
     worker.footprint.widen(box);
   }
-  const int retry = params_.retry_dilation + extra_dilation;
   worker.footprint.setStep(kStepSearch);
   if (ripup) {
     // A region's rip-up sequence searches only inside the region.
@@ -5945,7 +6194,7 @@ bool BonnRouteDR::connectWithoutOwnShapes(NetData& net,
             continue;
           }
           const AccessOption& opt = term.options[o];
-          if (net.partial && net.partial_state.connected[t]) {
+          if (net.partial && net.partial_state.chosen[t] >= 0) {
             plain_valid[t][o] = 1;
             continue;
           }
@@ -6181,6 +6430,13 @@ bool BonnRouteDR::connectInRegion(
   connected[0] = 1;
   // Terms whose access path is part of a post-processed connection.
   std::vector<char> consumed(num_terms, 0);
+  // partial_ripup: additional surviving multi-terminal components beyond
+  // component 0 (in `tree`), tracked separately so they connect directly via
+  // their surviving track vertices.
+  const bool has_extra = resume && !state->extra_components.empty();
+  std::vector<char> extra_connected(
+      has_extra ? state->extra_components.size() : 0, 0);
+  std::vector<int> term_extra_comp(num_terms, -1);
   if (resume) {
     connected = state->connected;
     consumed = state->consumed;
@@ -6188,6 +6444,13 @@ bool BonnRouteDR::connectInRegion(
       if (in_tree.insert(v).second) {
         tree.push_back(v);
         sources.emplace_back(v, 0);
+      }
+    }
+    if (has_extra) {
+      for (size_t c = 0; c < state->extra_component_terms.size(); c++) {
+        for (const int t : state->extra_component_terms[c]) {
+          term_extra_comp[t] = static_cast<int>(c);
+        }
       }
     }
   } else {
@@ -6211,8 +6474,8 @@ bool BonnRouteDR::connectInRegion(
     req.targets.clear();
     req.target_boxes.clear();
     std::vector<std::pair<int, size_t>> chosen;
-    for (int t = 1; t < num_terms; t++) {
-      if (connected[t]) {
+    for (int t = 0; t < num_terms; t++) {
+      if (connected[t] || term_extra_comp[t] >= 0) {
         continue;
       }
       for (size_t o = 0; o < net.terms[t].options.size(); o++) {
@@ -6405,6 +6668,36 @@ bool BonnRouteDR::connectInRegion(
       box.zlo = std::min(box.zlo, opt.z);
       box.zhi = std::max(box.zhi, opt.z);
     }
+    if (has_extra) {
+      for (size_t c = 0; c < state->extra_components.size(); c++) {
+        if (extra_connected[c]) {
+          continue;
+        }
+        bool added_box = false;
+        const int target_id = -(static_cast<int>(c) + 1);
+        for (const size_t v : state->extra_components[c]) {
+          if (restrict && !in_region(v)) {
+            continue;
+          }
+          int z, i, j;
+          graph_.decode(v, z, i, j);
+          const auto [x, y] = graph_.layers[z].point(i, j);
+          req.targets.push_back({v, 0, target_id});
+          if (!added_box) {
+            req.target_boxes.push_back({x, y, x, y, z, z, 0});
+            added_box = true;
+          } else {
+            br::TargetBox& box = req.target_boxes.back();
+            box.xlo = std::min(box.xlo, x);
+            box.ylo = std::min(box.ylo, y);
+            box.xhi = std::max(box.xhi, x);
+            box.yhi = std::max(box.yhi, y);
+            box.zlo = std::min(box.zlo, z);
+            box.zhi = std::max(box.zhi, z);
+          }
+        }
+      }
+    }
     return !req.targets.empty();
   };
   // Future cost of one search (Sec. 4.1 / arXiv:2111.06169 Table 3).
@@ -6547,8 +6840,13 @@ bool BonnRouteDR::connectInRegion(
     return res;
   };
   bool full_region = false;
-  int remaining = static_cast<int>(
-      std::ranges::count(connected, static_cast<char>(0)));
+  int remaining = 0;
+  for (int t = 0; t < num_terms; t++) {
+    if (!connected[t] && term_extra_comp[t] < 0) {
+      remaining++;
+    }
+  }
+  remaining += static_cast<int>(extra_connected.size());
   // D1 S2: on failure the progress of this call (connections closed so
   // far) is kept for the caller.
   bool succeeded = false;
@@ -6558,7 +6856,7 @@ bool BonnRouteDR::connectInRegion(
     ~OnExit() { f(); }
   };
   const OnExit keep_progress{[&]() {
-    if (succeeded || !params_.keep_partial) {
+    if (succeeded || !params_.keep_partial || has_extra) {
       return;
     }
     PartialState& p = worker.progress;
@@ -6568,6 +6866,8 @@ bool BonnRouteDR::connectInRegion(
     p.connected = connected;
     p.consumed = consumed;
     p.tree = tree;
+    p.extra_components.clear();
+    p.extra_component_terms.clear();
     p.chosen.clear();
     for (const Term& term : net.terms) {
       p.chosen.push_back(term.chosen);
@@ -6593,7 +6893,13 @@ bool BonnRouteDR::connectInRegion(
         = !ripup ? &valid : plain_valid;
     if (params_.component_regions && (dilation == 0 || path_first)
         && path_valid != nullptr
-        && buildPathRegion(net, connected, tree, *path_valid, worker)) {
+        && buildPathRegion(net,
+                           connected,
+                           tree,
+                           *path_valid,
+                           worker,
+                           has_extra ? &state->extra_components : nullptr,
+                           has_extra ? &extra_connected : nullptr)) {
       full_region = false;
       req.sources.clear();
       if (ripup && tree.empty()) {
@@ -6649,13 +6955,22 @@ bool BonnRouteDR::connectInRegion(
       net.left_step = res.aborted ? kLeftSearchBudget : kLeftNoPath;
       return false;
     }
-    const int t = res.target_id / 1024;
-    const int o = res.target_id % 1024;
-    net.terms[t].chosen = o;
-    connected[t] = 1;
+    const bool hit_extra = res.target_id < 0;
+    const int hit_comp = hit_extra ? -(res.target_id + 1) : -1;
+    const int t = hit_extra ? -1 : res.target_id / 1024;
+    const int o = hit_extra ? -1 : res.target_id % 1024;
+    if (hit_extra) {
+      extra_connected[hit_comp] = 1;
+      for (const int member : state->extra_component_terms[hit_comp]) {
+        connected[member] = 1;
+      }
+    } else {
+      net.terms[t].chosen = o;
+      connected[t] = 1;
+    }
     remaining--;
-    const bool first_connection = net.terms[0].chosen < 0;
-    if (net.terms[0].chosen < 0) {
+    const bool first_connection = !resume && net.terms[0].chosen < 0;
+    if (first_connection) {
       const size_t s = res.path.back();
       br::Cost best = br::kInfCost;
       // The options the search of this connection started from.
@@ -6670,6 +6985,17 @@ bool BonnRouteDR::connectInRegion(
       }
       sources.clear();
     }
+    auto merge_extra_vertices = [&]() {
+      if (!hit_extra) {
+        return;
+      }
+      for (const size_t v : state->extra_components[hit_comp]) {
+        if (in_tree.insert(v).second) {
+          tree.push_back(v);
+          sources.emplace_back(v, 0);
+        }
+      }
+    };
     // NDR nets: on-track paths with the wire type, access paths of the
     // default rule (tapered at the pins, as drt does); the same-net
     // post-processing models the default rule only.
@@ -6681,15 +7007,18 @@ bool BonnRouteDR::connectInRegion(
           sources.emplace_back(v, 0);
         }
       }
+      merge_extra_vertices();
       continue;
     }
     // Sec. 4.4: combine the on-track path with the off-track paths at its
     // ends and post-process the result for same-net rules.
     std::vector<br::RouteNode> chain;
     std::vector<OutVia> hints;
-    const AccessOption& target = net.terms[t].options[o];
-    chain = target.route;
-    hints = target.vias;
+    if (!hit_extra) {
+      const AccessOption& target = net.terms[t].options[o];
+      chain = target.route;
+      hints = target.vias;
+    }
     for (size_t k = 0; k < res.path.size(); k++) {
       int z, i, j;
       graph_.decode(res.path[k], z, i, j);
@@ -6699,7 +7028,9 @@ bool BonnRouteDR::connectInRegion(
         chain.push_back(node);
       }
     }
-    consumed[t] = 1;
+    if (!hit_extra) {
+      consumed[t] = 1;
+    }
     if (first_connection && net.terms[0].chosen >= 0) {
       const AccessOption& source = net.terms[0].options[net.terms[0].chosen];
       for (auto it = source.route.rbegin(); it != source.route.rend(); ++it) {
@@ -6742,6 +7073,7 @@ bool BonnRouteDR::connectInRegion(
         sources.emplace_back(v, 0);
       }
     }
+    merge_extra_vertices();
   }
   for (Term& term : net.terms) {
     if (term.chosen < 0) {
@@ -7108,6 +7440,335 @@ void BonnRouteDR::ripupNet(NetData& net, Worker* local)
   net.partial_state = PartialState{};
 }
 
+void BonnRouteDR::componentTrackVertices(const NetData& net,
+                                         const br::PartialComponent& comp,
+                                         std::vector<size_t>& out) const
+{
+  out.clear();
+  std::unordered_set<size_t> seen;
+  auto add_vertex = [&](const size_t v) {
+    if (seen.insert(v).second) {
+      out.push_back(v);
+    }
+  };
+  auto add_point = [&](const frLayerNum layer, const odb::Point& p) {
+    if (layer < 0 || layer >= static_cast<int>(z_of_fr_.size())) {
+      return;
+    }
+    const int z = z_of_fr_[layer];
+    if (z < 0) {
+      return;
+    }
+    const br::TrackLayer& lg = graph_.layers[z];
+    const br::Coord cross = lg.horizontal ? p.y() : p.x();
+    const br::Coord along = lg.horizontal ? p.x() : p.y();
+    const auto ti = std::ranges::lower_bound(lg.tracks, cross);
+    if (ti == lg.tracks.end() || *ti != cross) {
+      return;
+    }
+    const auto pj = std::ranges::lower_bound(lg.positions, along);
+    if (pj == lg.positions.end() || *pj != along) {
+      return;
+    }
+    add_vertex(graph_.vertex(z,
+                             static_cast<int>(ti - lg.tracks.begin()),
+                             static_cast<int>(pj - lg.positions.begin())));
+  };
+
+  for (const int wi : comp.wires) {
+    const OutWire& w = net.wires[wi];
+    if (w.patch || w.layer < 0
+        || w.layer >= static_cast<int>(z_of_fr_.size())) {
+      continue;
+    }
+    const int z = z_of_fr_[w.layer];
+    if (z < 0) {
+      continue;
+    }
+    const br::TrackLayer& lg = graph_.layers[z];
+    const bool horiz = w.begin.y() == w.end.y();
+    const bool vert = w.begin.x() == w.end.x();
+    if (!horiz && !vert) {
+      continue;
+    }
+    if ((horiz && lg.horizontal) || (vert && !lg.horizontal)) {
+      const br::Coord cross = lg.horizontal ? w.begin.y() : w.begin.x();
+      const br::Coord lo = lg.horizontal ? std::min(w.begin.x(), w.end.x())
+                                         : std::min(w.begin.y(), w.end.y());
+      const br::Coord hi = lg.horizontal ? std::max(w.begin.x(), w.end.x())
+                                         : std::max(w.begin.y(), w.end.y());
+      const auto ti = std::ranges::lower_bound(lg.tracks, cross);
+      if (ti == lg.tracks.end() || *ti != cross) {
+        continue;
+      }
+      const int i = static_cast<int>(ti - lg.tracks.begin());
+      auto pj = std::ranges::lower_bound(lg.positions, lo);
+      for (; pj != lg.positions.end() && *pj <= hi; ++pj) {
+        add_vertex(
+            graph_.vertex(z, i, static_cast<int>(pj - lg.positions.begin())));
+      }
+    } else {
+      const br::Coord along = lg.horizontal ? w.begin.x() : w.begin.y();
+      const br::Coord lo = lg.horizontal ? std::min(w.begin.y(), w.end.y())
+                                         : std::min(w.begin.x(), w.end.x());
+      const br::Coord hi = lg.horizontal ? std::max(w.begin.y(), w.end.y())
+                                         : std::max(w.begin.x(), w.end.x());
+      const auto pj = std::ranges::lower_bound(lg.positions, along);
+      if (pj == lg.positions.end() || *pj != along) {
+        continue;
+      }
+      const int j = static_cast<int>(pj - lg.positions.begin());
+      auto ti = std::ranges::lower_bound(lg.tracks, lo);
+      for (; ti != lg.tracks.end() && *ti <= hi; ++ti) {
+        add_vertex(
+            graph_.vertex(z, static_cast<int>(ti - lg.tracks.begin()), j));
+      }
+    }
+  }
+  for (const int vi : comp.vias) {
+    const OutVia& v = net.vias[vi];
+    add_point(v.def->getLayer1Num(), v.point);
+    add_point(v.def->getLayer2Num(), v.point);
+  }
+}
+
+bool BonnRouteDR::partialRipupVictim(
+    NetData& victim,
+    const std::vector<RShape>& aggressor_shapes,
+    Worker* local,
+    RipupState& state)
+{
+  if (!victim.routed || victim.input_present || victim.partial
+      || victim.terms.size() < 2 || aggressor_shapes.empty()) {
+    return false;
+  }
+  // Prepare aggressor shapes by grid layer (including cut projections) for
+  // exact pairwise violation checks against individual victim wires/vias.
+  struct AggPlaced
+  {
+    int grid_layer;
+    br::PlacedShape placed;
+    odb::Rect bloated;
+  };
+  std::vector<AggPlaced> agg;
+  agg.reserve(aggressor_shapes.size() * 2);
+  odb::Rect agg_bbox;
+  agg_bbox.mergeInit();
+  auto add_agg = [&](const RShape& s, const int g) {
+    const br::Coord reach = shape_classes_.reach(g);
+    const br::ClassId cls = shapeClass(s, g);
+    odb::Rect b = s.rect;
+    b.bloat(static_cast<int>(reach), b);
+    agg.push_back({g, br::PlacedShape{brRect(s.rect), cls, 3}, b});
+    agg_bbox.merge(b);
+  };
+  for (const RShape& s : aggressor_shapes) {
+    const int g = gridLayer(s.layer);
+    if (g < 0) {
+      continue;
+    }
+    add_agg(s, g);
+    const int above = projectionLayer(g);
+    if (above >= 0) {
+      RShape proj = s;
+      proj.role = br::ShapeRole::kCutProjection;
+      add_agg(proj, above);
+    }
+  }
+  if (agg.empty() || agg_bbox.isInverted()) {
+    return false;
+  }
+  auto shape_conflicts_agg = [&](const RShape& s) {
+    if (!agg_bbox.intersects(s.rect)) {
+      return false;
+    }
+    auto check_layer = [&](const RShape& sh, const int g) {
+      const br::PlacedShape placed{brRect(sh.rect), shapeClass(sh, g), 3};
+      for (const AggPlaced& a : agg) {
+        if (a.grid_layer == g && a.bloated.intersects(sh.rect)
+            && br::shapesViolate(shape_classes_, placed, a.placed)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const int g = gridLayer(s.layer);
+    if (g < 0) {
+      return false;
+    }
+    if (check_layer(s, g)) {
+      return true;
+    }
+    const int above = projectionLayer(g);
+    if (above >= 0) {
+      RShape proj = s;
+      proj.role = br::ShapeRole::kCutProjection;
+      if (check_layer(proj, above)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  std::vector<br::PartialWire> pwires;
+  pwires.reserve(victim.wires.size());
+  for (const OutWire& w : victim.wires) {
+    const bool hit = shape_conflicts_agg(wireShape(w));
+    pwires.push_back({w.layer,
+                      w.begin.x(),
+                      w.begin.y(),
+                      w.end.x(),
+                      w.end.y(),
+                      w.patch,
+                      hit});
+  }
+  std::vector<br::PartialVia> pvias;
+  pvias.reserve(victim.vias.size());
+  std::vector<RShape> vshapes;
+  for (const OutVia& v : victim.vias) {
+    vshapes.clear();
+    viaShapes(v, vshapes);
+    bool hit = false;
+    for (const RShape& s : vshapes) {
+      if (shape_conflicts_agg(s)) {
+        hit = true;
+        break;
+      }
+    }
+    pvias.push_back({v.def->getLayer1Num(),
+                     v.def->getLayer2Num(),
+                     v.point.x(),
+                     v.point.y(),
+                     hit});
+  }
+  std::vector<br::PartialTerm> pterms;
+  pterms.reserve(victim.terms.size());
+  for (const Term& term : victim.terms) {
+    if (term.chosen < 0
+        || term.chosen >= static_cast<int>(term.options.size())) {
+      return false;
+    }
+    const AccessOption& opt = term.options[term.chosen];
+    if (!opt.route.empty()) {
+      pterms.push_back({opt.route.front().layer,
+                        opt.route.front().p.x,
+                        opt.route.front().p.y,
+                        true});
+    } else if (opt.planar) {
+      pterms.push_back({opt.ap_layer, opt.ap.x(), opt.ap.y(), true});
+    } else if (!opt.vias.empty()) {
+      pterms.push_back({opt.vias.front().def->getLayer1Num(),
+                        opt.vias.front().point.x(),
+                        opt.vias.front().point.y(),
+                        true});
+    } else {
+      return false;
+    }
+  }
+
+  const br::PartialRipupResult res
+      = br::computePartialRipup(pwires, pvias, pterms);
+  if (!res.usable) {
+    return false;
+  }
+
+  // If reconnection is needed, every surviving multi-terminal component must
+  // expose at least one on-track vertex for the reconnection search.
+  std::vector<std::vector<size_t>> comp_vertices;
+  if (!res.still_connected) {
+    comp_vertices.resize(res.components.size());
+    for (size_t c = 0; c < res.components.size(); c++) {
+      componentTrackVertices(victim, res.components[c], comp_vertices[c]);
+      if (comp_vertices[c].empty()) {
+        return false;
+      }
+    }
+  }
+
+  // Remove only the removed wires and vias from the routing space (the
+  // surviving shapes stay untouched in shape_grid_ and grid_).
+  br::FastGridBuilder::PendingRemovals pending;
+  int64_t removed_shapes = 0;
+  std::vector<OutWire> kept_wires;
+  std::vector<OutVia> kept_vias;
+  kept_wires.reserve(victim.wires.size());
+  kept_vias.reserve(victim.vias.size());
+  for (size_t i = 0; i < victim.wires.size(); i++) {
+    if (res.keep_wire[i]) {
+      kept_wires.push_back(victim.wires[i]);
+    } else {
+      const RShape s = wireShape(victim.wires[i]);
+      changeShape(s, routedType(s.role), victim.id, false, local, &pending);
+      removed_shapes++;
+    }
+  }
+  for (size_t j = 0; j < victim.vias.size(); j++) {
+    if (res.keep_via[j]) {
+      kept_vias.push_back(victim.vias[j]);
+    } else {
+      vshapes.clear();
+      viaShapes(victim.vias[j], vshapes);
+      for (const RShape& s : vshapes) {
+        changeShape(s, routedType(s.role), victim.id, false, local, &pending);
+        removed_shapes++;
+      }
+    }
+  }
+  fast_builder_.flush(pending);
+
+  state.partial_victims++;
+  state.partial_shapes_removed += removed_shapes;
+
+  if (res.still_connected) {
+    victim.wires = std::move(kept_wires);
+    victim.vias = std::move(kept_vias);
+    shapesOf(victim, victim.shapes);
+    state.partial_shapes_kept += static_cast<int64_t>(victim.shapes.size());
+    state.partial_no_reconnect++;
+    victim.routed = true;
+    victim.partial = false;
+    victim.partial_state = PartialState{};
+    return true;
+  }
+
+  // Populate PartialState for multi-component reconnection.
+  PartialState partial;
+  partial.valid = true;
+  partial.net = victim.id;
+  partial.connected.assign(victim.terms.size(), 0);
+  partial.consumed.assign(victim.terms.size(), 0);
+  partial.chosen.assign(victim.terms.size(), -1);
+  for (const int t : res.components[0].terms) {
+    partial.connected[t] = 1;
+    partial.consumed[t] = 1;
+    partial.chosen[t] = victim.terms[t].chosen;
+  }
+  partial.joined = static_cast<int>(res.components[0].terms.size());
+  partial.tree = std::move(comp_vertices[0]);
+  for (size_t c = 1; c < res.components.size(); c++) {
+    for (const int t : res.components[c].terms) {
+      partial.consumed[t] = 1;
+      partial.chosen[t] = victim.terms[t].chosen;
+    }
+    partial.extra_components.push_back(std::move(comp_vertices[c]));
+    partial.extra_component_terms.push_back(res.components[c].terms);
+  }
+  partial.wires = std::move(kept_wires);
+  partial.vias = std::move(kept_vias);
+
+  victim.wires = partial.wires;
+  victim.vias = partial.vias;
+  shapesOf(victim, victim.shapes);
+  state.partial_shapes_kept += static_cast<int64_t>(victim.shapes.size());
+  victim.wires.clear();
+  victim.vias.clear();
+  victim.pin_points.clear();
+  victim.routed = false;
+  victim.partial = true;
+  victim.partial_state = std::move(partial);
+  return true;
+}
+
 void BonnRouteDR::collectVictims(const NetData& net,
                                  std::vector<int>& victims) const
 {
@@ -7255,6 +7916,29 @@ br::TileBox BonnRouteDR::netClippedTileBox(const NetData& net) const
   box.ylo = std::max(box.ylo, 0);
   box.xhi = std::min(box.xhi, tiles_x_ - 1);
   box.yhi = std::min(box.yhi, tiles_y_ - 1);
+  return box;
+}
+
+br::TileBox BonnRouteDR::speculativeTileBox(const NetData& net) const
+{
+  br::TileBox box = netClippedTileBox(net);
+  if (params_.tail_regenerate_access == 0 || !params_.offtrack_access) {
+    return box;
+  }
+  const int64_t tile = std::max<int64_t>(1, std::min(tile_dx_, tile_dy_));
+  const int access_top = netAccessTopLayer(net);
+  const frCoord pitch
+      = layers_[std::min(access_top, static_cast<int>(layers_.size()) - 1)]
+            .pitch;
+  // Dynamic regeneration searches 2 pitches farther than offtrack_radius.
+  const int64_t extra_dist = static_cast<int64_t>(params_.offtrack_radius + 2)
+                             * std::max<frCoord>(1, pitch);
+  const int extra_tiles
+      = static_cast<int>(std::max<int64_t>(1, (extra_dist + tile - 1) / tile));
+  box.xlo = std::max(box.xlo - extra_tiles, 0);
+  box.ylo = std::max(box.ylo - extra_tiles, 0);
+  box.xhi = std::min(box.xhi + extra_tiles, tiles_x_ - 1);
+  box.yhi = std::min(box.yhi + extra_tiles, tiles_y_ - 1);
   return box;
 }
 
@@ -7821,15 +8505,17 @@ void BonnRouteDR::routeSpeculativeBatches(const std::vector<int>& order,
       Worker& w = workers_[omp_get_thread_num()];
       const double start = omp_get_wtime();
       const int64_t settled_before = w.settled;
+      const br::TileBox tail_box = speculativeTileBox(nets_[batch[k]]);
       const br::AccessFootprintScope footprint_scope(
           params_.partition_check ? &w.footprint : nullptr);
       if (params_.partition_check) {
-        beginFootprint(w,
-                       nets_[batch[k]],
-                       kPhaseTailSearch,
-                       netClippedTileBox(nets_[batch[k]]));
+        beginFootprint(w, nets_[batch[k]], kPhaseTailSearch, tail_box);
       }
       w.speculative = true;
+      if (params_.tail_regenerate_access > 0) {
+        w.access_box = &tail_box;
+        w.access_box_dilation = params_.retry_dilation;
+      }
       w.effort_budget = budget;
       w.effort_start = w.settled;
       w.effort_exceeded = false;
@@ -7841,6 +8527,8 @@ void BonnRouteDR::routeSpeculativeBatches(const std::vector<int>& order,
       }
       w.effort_budget = 0;
       w.effort_exceeded = false;
+      w.access_box = nullptr;
+      w.access_box_dilation = 0;
       w.speculative = false;
       settled[k] = w.settled - settled_before;
       if (params_.partition_check) {
@@ -7905,7 +8593,7 @@ void BonnRouteDR::routeSpeculativeBatches(const std::vector<int>& order,
                                             : nullptr);
       if (params_.partition_check && writes) {
         beginFootprint(
-            commit_worker, net, kPhaseTailCommit, netClippedTileBox(net));
+            commit_worker, net, kPhaseTailCommit, speculativeTileBox(net));
         commit_worker.footprint.setStep(kStepCommit);
       }
       auto unrouted = [&]() {
@@ -8169,12 +8857,8 @@ void BonnRouteDR::routeSpeculativePipeline(const std::vector<int>& order,
   // disjoint partition regions are.
   std::vector<br::TailPipeline::Box> boxes(nets_.size());
   for (const int id : order) {
-    int xlo, ylo, xhi, yhi;
-    netTileBox(nets_[id], xlo, ylo, xhi, yhi);
-    boxes[id] = {std::max(xlo, 0),
-                 std::max(ylo, 0),
-                 std::min(xhi, tiles_x_ - 1),
-                 std::min(yhi, tiles_y_ - 1)};
+    const br::TileBox box = speculativeTileBox(nets_[id]);
+    boxes[id] = {box.xlo, box.ylo, box.xhi, box.yhi};
   }
   std::vector<double> search_seconds(nets_.size(), 0);
   std::vector<int64_t> settled(nets_.size(), 0);
@@ -8201,14 +8885,18 @@ void BonnRouteDR::routeSpeculativePipeline(const std::vector<int>& order,
     Worker& w = workers_[t];
     const double start = omp_get_wtime();
     const int64_t before = w.settled;
+    const auto& b = boxes[id];
+    const br::TileBox tail_box{b[0], b[1], b[2], b[3]};
     const br::AccessFootprintScope footprint_scope(
         params_.partition_check ? &w.footprint : nullptr);
     if (params_.partition_check) {
-      const auto& b = boxes[id];
-      beginFootprint(
-          w, nets_[id], kPhaseTailSearch, {b[0], b[1], b[2], b[3]});
+      beginFootprint(w, nets_[id], kPhaseTailSearch, tail_box);
     }
     w.speculative = true;
+    if (params_.tail_regenerate_access > 0) {
+      w.access_box = &tail_box;
+      w.access_box_dilation = params_.retry_dilation;
+    }
     w.effort_budget = budget;
     w.effort_start = w.settled;
     w.effort_exceeded = false;
@@ -8222,6 +8910,8 @@ void BonnRouteDR::routeSpeculativePipeline(const std::vector<int>& order,
     }
     w.effort_budget = 0;
     w.effort_exceeded = false;
+    w.access_box = nullptr;
+    w.access_box_dilation = 0;
     w.speculative = false;
     settled[id] = w.settled - before;
     if (params_.partition_check) {
@@ -8765,6 +9455,9 @@ BonnRouteDR::SavedRouting BonnRouteDR::saveRouting(const NetData& net) const
   for (const Term& term : net.terms) {
     saved.chosen.push_back(term.chosen);
     saved.reserved.push_back(term.reservation_active);
+    if (params_.ripup_regenerate_access) {
+      saved.option_counts.push_back(term.options.size());
+    }
   }
   saved.was_partial = net.partial;
   saved.partial_state = net.partial_state;
@@ -8781,6 +9474,10 @@ void BonnRouteDR::restoreRouting(const SavedRouting& saved, Worker* local)
   net.vias = saved.vias;
   net.pin_points = saved.pin_points;
   for (size_t t = 0; t < net.terms.size(); t++) {
+    if (t < saved.option_counts.size()
+        && saved.option_counts[t] < net.terms[t].options.size()) {
+      net.terms[t].options.resize(saved.option_counts[t]);
+    }
     net.terms[t].chosen = saved.chosen[t];
     setReservation(net.terms[t], net.id, saved.reserved[t] != 0, local);
   }
@@ -8878,11 +9575,21 @@ bool BonnRouteDR::ripupSequence(const int id,
       return false;
     }
   }
-  // Remove the victims, add the new route, then reconnect the victims,
-  // again possibly with rip-up (Sec. 4.4).
+  // Remove the victims (partially when partial_ripup is enabled and a
+  // multi-terminal subgraph survives), add the new route, then reconnect the
+  // victims, again possibly with rip-up (Sec. 4.4).
+  std::vector<RShape> aggressor_shapes;
+  if (params_.partial_ripup > 0 && !victims.empty()) {
+    shapesOf(net, aggressor_shapes);
+  }
   for (const int victim : victims) {
     journal.push_back(saveRouting(nets_[victim]));
-    ripupNet(nets_[victim], local);
+    const bool partial_done
+        = params_.partial_ripup > 0
+          && partialRipupVictim(nets_[victim], aggressor_shapes, local, state);
+    if (!partial_done) {
+      ripupNet(nets_[victim], local);
+    }
     nets_[victim].ripups++;
     state.events++;
     state.victims_by_level[shape_grid_.netRipupLevel(victim)]++;
@@ -8890,16 +9597,34 @@ bool BonnRouteDR::ripupSequence(const int id,
   commitNet(net, local);
   setReservations(net, false, local);
   for (const int victim : victims) {
-    if (!nets_[victim].routed
-        && !ripupSequence(victim,
-                          depth + 1,
-                          dilation,
-                          journal,
-                          true,
-                          worker,
-                          state,
-                          resident)) {
-      return false;
+    if (!nets_[victim].routed) {
+      const size_t mark = journal.size();
+      const bool was_partial = nets_[victim].partial;
+      bool ok = ripupSequence(
+          victim, depth + 1, dilation, journal, true, worker, state, resident);
+      if (!ok && was_partial && params_.partial_ripup >= 2
+          && !worker.area_deferred && state.outcome == kRipupNoPath
+          && state.outcome_depth == depth + 1) {
+        // Partial reconnection itself found no path: roll back the partial
+        // attempt and fall back to full tear-down of this victim.
+        while (journal.size() > mark) {
+          restoreRouting(journal.back(), local);
+          journal.pop_back();
+        }
+        ripupNet(nets_[victim], local);
+        state.partial_fallbacks++;
+        ok = ripupSequence(victim,
+                           depth + 1,
+                           dilation,
+                           journal,
+                           true,
+                           worker,
+                           state,
+                           resident);
+      }
+      if (!ok) {
+        return false;
+      }
     }
   }
   return true;
@@ -9319,6 +10044,11 @@ void BonnRouteDR::routeRipupBoxes(std::vector<int>& queue,
       serial_ripup_.mode_seconds += s.mode_seconds;
       serial_ripup_.victim_level_failures += s.victim_level_failures;
       serial_ripup_.victim_outside_failures += s.victim_outside_failures;
+      serial_ripup_.partial_victims += s.partial_victims;
+      serial_ripup_.partial_no_reconnect += s.partial_no_reconnect;
+      serial_ripup_.partial_fallbacks += s.partial_fallbacks;
+      serial_ripup_.partial_shapes_kept += s.partial_shapes_kept;
+      serial_ripup_.partial_shapes_removed += s.partial_shapes_removed;
       for (size_t l = 0; l < s.victims_by_level.size(); l++) {
         serial_ripup_.victims_by_level[l] += s.victims_by_level[l];
       }
@@ -10477,13 +11207,7 @@ void BonnRouteDR::main()
   }
   // Sec. 3.3: rip-up level of the critical nets, set before any of their
   // shapes is committed; the parallel phases only read the level table.
-  if (params_.critical_ripup_level > 1 && !critical.empty()) {
-    shape_grid_.setNetRipupLevel(static_cast<int32_t>(nets_.size()) - 1, 1);
-    for (const int id : critical) {
-      shape_grid_.setNetRipupLevel(
-          id, static_cast<br::RipupLevel>(params_.critical_ripup_level));
-    }
-  }
+  applyCriticalRipupLevels();
   if (!critical.empty()) {
     routePartitions(critical, failed_first, 1, "critical-net partition");
   }
@@ -10671,7 +11395,32 @@ void BonnRouteDR::main()
           params_.critical_ripup_level,
           params_.first_pass_ripup_level,
           serial_ripup_.victim_level_failures);
+      if (params_.partial_ripup > 0) {
+        logger_->report(
+            "BonnRoute DR partial rip-up: {} partial victims ({} still "
+            "connected without search, {} fell back to full rip-up); {} "
+            "shapes kept, {} shapes removed.",
+            serial_ripup_.partial_victims,
+            serial_ripup_.partial_no_reconnect,
+            serial_ripup_.partial_fallbacks,
+            serial_ripup_.partial_shapes_kept,
+            serial_ripup_.partial_shapes_removed);
+      }
     }
+  }
+  if ((params_.ripup_regenerate_access || params_.tail_regenerate_access > 0)
+      && params_.verbose) {
+    int64_t ripup_regens = 0;
+    int64_t tail_regens = 0;
+    for (const Worker& w : workers_) {
+      ripup_regens += w.ripup_regenerations;
+      tail_regens += w.tail_regenerations;
+    }
+    logger_->report(
+        "BonnRoute DR dynamic pin access (tail/rip-up): {} tail "
+        "regenerations, {} rip-up regenerations.",
+        tail_regens,
+        ripup_regens);
   }
   if (params_.keep_partial) {
     int64_t commits = 0;

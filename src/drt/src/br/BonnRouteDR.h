@@ -28,6 +28,7 @@
 #include "br/BrFastGrid.h"
 #include "br/BrGeometry.h"
 #include "br/BrOrderedBoxSchedule.h"
+#include "br/BrPartialRipup.h"
 #include "br/BrPathCleanup.h"
 #include "br/BrPinAccess.h"
 #include "br/BrPotentialOracle.h"
@@ -81,6 +82,23 @@ struct BonnRouteDRParams
   // Defaults 1 and 1: every routed shape is removable in every pass.
   int critical_ripup_level = 1;
   int first_pass_ripup_level = 1;
+  // Sec. 3.4 / 4.4: component-level partial rip-up. On conflict, remove only
+  // the victim shapes conflicting with the new route (plus coupled patches and
+  // dead-end stubs) and reconnect only the disconnected multi-terminal
+  // components and detached singletons. 0: full victim tear-down (default);
+  // 1: partial rip-up; 2: partial rip-up with fallback to full victim tear-down
+  // if partial reconnection fails.
+  int partial_ripup = 0;
+  // Sec. 4.4: dynamically generate new off-track access paths during rip-up
+  // mode when feasible or rip-up-free access options fall below
+  // offtrack_regenerate, respecting worker.limit and max_ripup_level.
+  bool ripup_regenerate_access = false;
+  // Sec. 4.4: dynamically generate new off-track access paths in speculative
+  // tail passes while keeping generated options inside each net's scheduled
+  // tile box (race-free, deterministic across thread counts, partition_check
+  // clean). 0: off (default); 1: all tail passes; 2: deferred pass plus
+  // 0-option pins in earlier tail passes.
+  int tail_regenerate_access = 0;
   // Sec. 4.4 / 5.1: a net whose connection fails inside its partition
   // region gets a rip-up sequence there (victims resident in the region, at
   // most first_pass_ripup_level); the sequences of a region settle at most
@@ -761,6 +779,12 @@ class BonnRouteDR
     int64_t victim_level_failures = 0;
     int64_t victim_outside_failures = 0;
     int64_t settled = 0;
+    // partial_ripup statistics.
+    int64_t partial_victims = 0;
+    int64_t partial_no_reconnect = 0;
+    int64_t partial_fallbacks = 0;
+    int64_t partial_shapes_kept = 0;
+    int64_t partial_shapes_removed = 0;
   };
   enum LeftGuard : uint8_t
   {
@@ -793,6 +817,11 @@ class BonnRouteDR
     std::vector<char> consumed;
     std::vector<int> chosen;
     std::vector<size_t> tree;
+    // partial_ripup: additional surviving multi-terminal components beyond
+    // component 0 (whose vertices are in `tree`), to be reconnected into one
+    // tree without tearing down healthy branches.
+    std::vector<std::vector<size_t>> extra_components;
+    std::vector<std::vector<int>> extra_component_terms;
     std::vector<OutWire> wires;
     std::vector<OutVia> vias;
   };
@@ -914,6 +943,11 @@ class BonnRouteDR
     // area_deferred, and the net continues in a later partition or the tail.
     const br::TileBox* limit = nullptr;
     bool area_deferred = false;
+    // Bound on dynamically regenerated access options (speculative tail box or
+    // region/box rip-up limit): new options whose dilated area leaves this box
+    // are discarded so scheduled tile boxes stay exact.
+    const br::TileBox* access_box = nullptr;
+    int access_box_dilation = 0;
     // Rip-up mode: shapes up to this rip-up level may be removed.
     br::RipupLevel max_ripup_level = br::kMaxRemovableLevel;
     // region_ripup_effort: the rip-up sequences of this worker's regions,
@@ -980,6 +1014,8 @@ class BonnRouteDR
     int64_t aborted_searches = 0;
     br::CleanupStats cleanup;
     int64_t regenerations = 0;
+    int64_t ripup_regenerations = 0;
+    int64_t tail_regenerations = 0;
     // connect() calls that failed because a pin had no feasible access
     // option even after dynamic generation.
     int64_t access_failures = 0;
@@ -1032,6 +1068,7 @@ class BonnRouteDR
     std::vector<std::pair<frLayerNum, odb::Point>> pin_points;
     std::vector<int> chosen;
     std::vector<char> reserved;
+    std::vector<size_t> option_counts;
     bool input_reserved;
     bool was_partial = false;
     PartialState partial_state;
@@ -1254,6 +1291,20 @@ class BonnRouteDR
   bool optionLegal(const AccessOption& option,
                    int net,
                    const Worker* worker) const;
+  bool optionRemovable(const AccessOption& option,
+                       int net,
+                       br::RipupLevel max_level) const;
+  bool shapeExceedsLevel(const RShape& shape,
+                         int net,
+                         br::RipupLevel max_level) const;
+  bool routedExceedsLevel(const RShape& shape,
+                          int net,
+                          br::RipupLevel max_level) const;
+  bool optionFitsAccessBox(const NetData& net,
+                           const AccessOption& opt,
+                           const br::TileBox& box,
+                           int dilation) const;
+  void applyCriticalRipupLevels();
   const frViaDef* viaDefAbove(frLayerNum lower) const;
   // Route nodes -> wires and vias of the net; via defs of `hints` at their
   // points take precedence over the defaults.
@@ -1332,7 +1383,10 @@ class BonnRouteDR
                        const std::vector<char>& connected,
                        const std::vector<size_t>& tree,
                        const std::vector<std::vector<char>>& valid,
-                       Worker& worker);
+                       Worker& worker,
+                       const std::vector<std::vector<size_t>>* extra_targets
+                       = nullptr,
+                       const std::vector<char>* extra_connected = nullptr);
   // Tile box of the net's guides, access options and pins.
   br::TileBox netCoreTileBox(const NetData& net) const;
   // Highest track layer of the net's routing area: guides and access
@@ -1355,6 +1409,9 @@ class BonnRouteDR
                   int& yhi) const;
   // netTileBox clipped to the tile grid.
   br::TileBox netClippedTileBox(const NetData& net) const;
+  // Tile box of a net in the speculative tail (adds margin for dynamically
+  // regenerated access options when tail_regenerate_access is enabled).
+  br::TileBox speculativeTileBox(const NetData& net) const;
   // partition_check: starts / ends recording the accesses of `net`'s unit
   // of work on `worker` (whose footprint the caller installed); `region`
   // is the partition region of the unit, if any.
@@ -1549,6 +1606,17 @@ class BonnRouteDR
                         bool shifted,
                         std::vector<std::array<int, 4>>& regions) const;
   void ripupNet(NetData& net, Worker* local = nullptr);
+  // Sec. 3.4 / 4.4: component-level partial rip-up of `victim` against
+  // `aggressor_shapes`. Returns true if partial rip-up was applied (leaving
+  // `victim` either still fully routed or in `victim.partial` with surviving
+  // multi-terminal components); false if caller should perform full ripupNet.
+  bool partialRipupVictim(NetData& victim,
+                          const std::vector<RShape>& aggressor_shapes,
+                          Worker* local,
+                          RipupState& state);
+  void componentTrackVertices(const NetData& net,
+                              const br::PartialComponent& comp,
+                              std::vector<size_t>& out) const;
   // Removes the committed shapes of `net` from the routing space.
   void uncommitShapes(NetData& net, Worker* local);
   // keep_partial: whether `progress` joined more terms than the net's

@@ -696,6 +696,7 @@ void BonnRouteDR::buildFromDesign()
   for (const auto& up : design_->getTopBlock()->getInsts()) {
     recordInstanceState(up.get(), inst_records_[up.get()]);
   }
+  applyCriticalRipupLevels();
   insertDesignRouting();
   built_design_ = design_;
   built_block_ = design_->getTopBlock();
