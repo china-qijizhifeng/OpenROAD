@@ -3957,10 +3957,12 @@ void GlobalRouter::saveGuides(const std::vector<odb::dbNet*>& nets)
     RoutePointToPinsMap point_to_pins = findRoutePtPins(net);
 
     int jumper_count = 0;
+    const bool fine_guides = use_cugr_ && cugr_->isFineGuides();
     if (!route.empty()) {
       db_net->clearGuides();
       for (GSegment& segment : route) {
-        odb::Rect box = globalRoutingToBox(segment);
+        odb::Rect raw_box = globalRoutingToBox(segment);
+        odb::Rect box = raw_box;
         box.moveDelta(offset_x, offset_y);
         if (segment.isVia()) {
           if (abs(segment.final_layer - segment.init_layer) > 1) {
@@ -3970,7 +3972,73 @@ void GlobalRouter::saveGuides(const std::vector<odb::dbNet*>& nets)
                            db_net->getConstName());
           }
 
-          if (net->isLocal() || (isCoveringPin(net, segment))) {
+          const int l_low = std::min(segment.init_layer, segment.final_layer);
+          const int l_high = std::max(segment.init_layer, segment.final_layer);
+          if (fine_guides && l_low < getMinRoutingLayer()) {
+            // Decoupled coarse GR -> fine ODB grid: pin-layer guides below
+            // min_routing_layer must stay strictly within a single fine gcell
+            // (DRT-0155), while routable-layer guides cover the projected
+            // fine-gcell union.
+            odb::dbTechLayer* layer_low = routing_layers_[l_low];
+            odb::dbTechLayer* layer_high = routing_layers_[l_high];
+            std::vector<odb::Rect> fine_cells
+                = cugr_->pinFineCellsInBox(db_net, l_low, raw_box);
+            if (fine_cells.empty()) {
+              fine_cells.push_back(
+                  cugr_->fineGCellBox(segment.init_x, segment.init_y));
+            }
+            for (odb::Rect fbox : fine_cells) {
+              fbox.moveDelta(offset_x, offset_y);
+              auto g_low = odb::dbGuide::create(
+                  db_net, layer_low, layer_high, fbox, guide_is_congested);
+              g_low->setIsConnectedToTerm(true);
+              if (l_high < getMinRoutingLayer()) {
+                auto g_high = odb::dbGuide::create(
+                    db_net, layer_high, layer_low, fbox, guide_is_congested);
+                g_high->setIsConnectedToTerm(true);
+              }
+            }
+            if (l_high >= getMinRoutingLayer()) {
+              const int net_max = getNetMaxRoutingLayer(net);
+              if (net->isLocal()) {
+                odb::Rect pin_bbox = cugr_->finePinBBox(db_net, raw_box);
+                if (pin_bbox.isInverted()) {
+                  pin_bbox = raw_box;
+                }
+                odb::Rect moved_bbox = pin_bbox;
+                moved_bbox.moveDelta(offset_x, offset_y);
+                auto g_high = odb::dbGuide::create(db_net,
+                                                   layer_high,
+                                                   layer_low,
+                                                   moved_bbox,
+                                                   guide_is_congested);
+                g_high->setIsConnectedToTerm(true);
+                if (l_high + 1 <= net_max
+                    && cugr_->fineBoxSpansPerpendicular(l_high, pin_bbox)) {
+                  odb::dbTechLayer* layer_up = routing_layers_[l_high + 1];
+                  odb::dbGuide::create(db_net,
+                                       layer_up,
+                                       layer_high,
+                                       moved_bbox,
+                                       guide_is_congested);
+                }
+              } else {
+                auto g_high = odb::dbGuide::create(
+                    db_net, layer_high, layer_low, box, guide_is_congested);
+                addPinsConnectedToGuides(
+                    point_to_pins, segment, g_high, g_high);
+                // Bridge parallel fine strips on l_high across the coarse tile
+                // via l_high + 1 so DRT never relies on sub-min pin-layer
+                // guides for perpendicular connectivity (DRT-0218).
+                if (l_high + 1 <= net_max
+                    && cugr_->fineBoxSpansPerpendicular(l_high, raw_box)) {
+                  odb::dbTechLayer* layer_up = routing_layers_[l_high + 1];
+                  odb::dbGuide::create(
+                      db_net, layer_up, layer_high, box, guide_is_congested);
+                }
+              }
+            }
+          } else if (net->isLocal() || (isCoveringPin(net, segment))) {
             int layer_idx1 = segment.init_layer;
             int layer_idx2 = segment.final_layer;
             odb::dbTechLayer* layer1 = routing_layers_[layer_idx1];

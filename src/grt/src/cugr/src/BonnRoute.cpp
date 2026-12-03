@@ -139,6 +139,24 @@ bool BonnRouteParams::set(const std::string& name, const double value)
     capacity_single_tile_layers = std::max(1, static_cast<int>(value));
   } else if (name == "capacity_single_tile_margin") {
     capacity_single_tile_margin = std::max(0.0, value);
+  } else if (name == "capacity_parallel_single_tile") {
+    capacity_parallel_single_tile = value != 0.0;
+  } else if (name == "compare_cugr_capacity") {
+    compare_cugr_capacity = value != 0.0;
+  } else if (name == "early_stop") {
+    early_stop = value != 0.0;
+  } else if (name == "min_phases") {
+    min_phases = std::max(1, static_cast<int>(value));
+  } else if (name == "stop_max_load") {
+    stop_max_load = std::max(0.0, value);
+  } else if (name == "stop_call_ratio") {
+    stop_call_ratio = std::clamp(value, 0.0, 1.0);
+  } else if (name == "stop_load_tol") {
+    stop_load_tol = std::max(0.0, value);
+  } else if (name == "stop_patience") {
+    stop_patience = std::max(1, static_cast<int>(value));
+  } else if (name == "adapt_objective") {
+    adapt_objective = value != 0.0;
   } else if (name == "goal_orientation") {
     goal_orientation = std::clamp(static_cast<int>(value), 0, 1);
   } else if (name == "landmarks") {
@@ -151,6 +169,16 @@ bool BonnRouteParams::set(const std::string& name, const double value)
     concurrent_prices = value != 0.0;
   } else if (name == "gcell_scale") {
     gcell_scale = std::clamp(static_cast<int>(value), 1, 64);
+  } else if (name == "fine_guides") {
+    fine_guides = value != 0.0;
+  } else if (name == "coarse_scale") {
+    const int scale = std::clamp(static_cast<int>(value), 1, 64);
+    gcell_scale = scale;
+    fine_guides = scale > 1;
+  } else if (name == "incremental_bonnroute") {
+    incremental_bonnroute = value != 0.0;
+  } else if (name == "incremental_phases") {
+    incremental_phases = std::max(1, static_cast<int>(value));
   } else if (name == "extra_space") {
     extra_space = value != 0.0;
   } else if (name == "extra_space_step") {
@@ -224,6 +252,10 @@ struct alignas(kCacheLine) BonnRouteGlobal::Scratch
   std::vector<int32_t> leaves;
   std::vector<int32_t> representative;
   std::vector<std::pair<int32_t, int32_t>> dfs_stack;
+  // Reusable scratch buffers for computeCandidateDemand().
+  std::vector<std::array<int, 3>> usage_wires;
+  std::vector<std::array<int, 4>> usage_spans;
+  std::vector<std::pair<uint32_t, double>> usage_buf;
 
   // n vertices; dist / parent / stamp are per (vertex, via state) node.
   void prepare(size_t n)
@@ -323,6 +355,8 @@ BonnRouteGlobal::BonnRouteGlobal(GridGraph* grid_graph,
     }
   }
   buildViaSteps();
+  detailed_timing_
+      = logger_ != nullptr && logger_->debugCheck(GRT, "bonnroute_timing", 1);
 }
 
 BonnRouteGlobal::~BonnRouteGlobal() = default;
@@ -869,8 +903,8 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
       if (!objective_only) {
         // Pad on l: lower pad of this via, or the column increment when the
         // column already came up into l.
-        const PadKind kind_l = (s == 1 && l > 0) ? PadKind::kColumnFromBelow
-                                                 : PadKind::kLower;
+        const PadKind kind_l
+            = (s == 1 && l > 0) ? PadKind::kColumnFromBelow : PadKind::kLower;
         const double factor_l = net->getNdrCost(l);
         const double factor_up = net->getNdrCost(l + 1);
         c = obj * params_.via_weight
@@ -982,10 +1016,15 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
     }
     vertices.resize(kept);
   }
-  const SteadyClock::time_point build_start = SteadyClock::now();
+  SteadyClock::time_point build_start;
+  if (detailed_timing_) {
+    build_start = SteadyClock::now();
+  }
   const bool built = buildCandidate(
       state, tree_edges, scratch, !objective_only, result.candidate);
-  scratch.build_seconds += secondsBetween(build_start, SteadyClock::now());
+  if (detailed_timing_) {
+    scratch.build_seconds += secondsBetween(build_start, SteadyClock::now());
+  }
   if (!built) {
     return result;
   }
@@ -1636,9 +1675,8 @@ bool BonnRouteGlobal::buildCandidate(
     int best = -1;
     for (size_t i = 0; i < cells.size(); i++) {
       const int32_t v = cell_vertex[cell_begin[t] + i];
-      if (single_cell
-              ? edgeIndex(cells[i][0], cells[i][1], cells[i][2]) != sole
-              : !in_forest(v)) {
+      if (single_cell ? edgeIndex(cells[i][0], cells[i][1], cells[i][2]) != sole
+                      : !in_forest(v)) {
         continue;
       }
       bool physical = false;
@@ -1695,8 +1733,7 @@ bool BonnRouteGlobal::buildCandidate(
     while (!stack.empty()) {
       const auto [node_index, vertex] = stack.back();
       stack.pop_back();
-      for (int32_t li = link_begin[vertex]; li < link_begin[vertex + 1];
-           li++) {
+      for (int32_t li = link_begin[vertex]; li < link_begin[vertex + 1]; li++) {
         const Scratch::TreeLink link = links[li];
         if (!alive[link.neighbor] || visited[link.neighbor]) {
           continue;
@@ -1762,28 +1799,16 @@ bool BonnRouteGlobal::buildCandidate(
     return true;
   }
 
-  const std::shared_ptr<GRTreeNode> tree = buildTree(candidate);
-  std::vector<std::pair<uint32_t, double>> usage;
-  grid_graph_->forEachTreeDemand(
-      tree,
-      state.net->getNdrCosts(),
-      [&](const int layer, const PointT edge, const CapacityT demand) {
-        usage.emplace_back(edgeIndex(layer, edge.x(), edge.y()),
-                           static_cast<double>(demand));
-      });
+  auto& usage = scratch.usage_buf;
+  computeCandidateDemand(state, candidate, scratch, usage);
   candidate.space.clear();
   if (params_.extra_space) {
     // Sec. 2.2: b* = (chi(T*), s) with the extra space s that minimizes
     // each edge's cost; the edge uses w(n, e) + s, power and yield their
     // gamma(s) (Fig. 1).
-    std::vector<std::array<int, 3>> wires;
-    forEachWireEdge(candidate,
-                    [&](int l, int x, int y) { wires.push_back({l, x, y}); });
-    std::ranges::sort(wires);
-    wires.erase(std::ranges::unique(wires).begin(), wires.end());
     double power = 0.0;
     double yield = 0.0;
-    for (const auto& [l, x, y] : wires) {
+    for (const auto& [l, x, y] : scratch.usage_wires) {
       double space = 0.0;
       spaceCost(l, x, y, &space);
       const uint32_t r = edgeIndex(l, x, y);
@@ -1822,9 +1847,90 @@ bool BonnRouteGlobal::buildCandidate(
   return true;
 }
 
+void BonnRouteGlobal::computeCandidateDemand(
+    const NetState& state,
+    const Candidate& candidate,
+    Scratch& scratch,
+    std::vector<std::pair<uint32_t, double>>& usage) const
+{
+  usage.clear();
+  auto& wires = scratch.usage_wires;
+  auto& spans = scratch.usage_spans;
+  wires.clear();
+  spans.clear();
+  const auto& nodes = candidate.nodes;
+  for (const NodeRec& rec : nodes) {
+    if (rec.parent < 0 || rec.pin >= 0) {
+      continue;
+    }
+    const NodeRec& up = nodes[rec.parent];
+    if (up.layer == rec.layer) {
+      const int layer = rec.layer;
+      if (layer_direction_[layer] == MetalLayer::H) {
+        const int lo = std::min<int>(rec.x, up.x);
+        const int hi = std::max<int>(rec.x, up.x);
+        for (int c = lo; c < hi; c++) {
+          wires.push_back({layer, c, rec.y});
+        }
+      } else {
+        const int lo = std::min<int>(rec.y, up.y);
+        const int hi = std::max<int>(rec.y, up.y);
+        for (int c = lo; c < hi; c++) {
+          wires.push_back({layer, rec.x, c});
+        }
+      }
+    } else {
+      const int lo = std::min<int>(rec.layer, up.layer);
+      const int hi = std::max<int>(rec.layer, up.layer);
+      spans.push_back({rec.x, rec.y, lo, hi});
+    }
+  }
+  std::ranges::sort(wires);
+  wires.erase(std::ranges::unique(wires).begin(), wires.end());
+  const GRNet* net = state.net;
+  for (const auto& [layer, x, y] : wires) {
+    usage.emplace_back(edgeIndex(layer, x, y), net->getNdrCost(layer));
+  }
+  if (!via_demand_ || spans.empty()) {
+    return;
+  }
+  std::ranges::sort(spans);
+  for (size_t i = 0; i < spans.size();) {
+    const auto [x, y, low, first_high] = spans[i];
+    int high = first_high;
+    for (i++; i < spans.size() && spans[i][0] == x && spans[i][1] == y
+              && spans[i][2] <= high;
+         i++) {
+      high = std::max(high, spans[i][3]);
+    }
+    for (int l = low; l <= high && l < num_layers_; l++) {
+      const double upper = l > low ? via_pad_upper_[l - 1] : 0.0;
+      const double lower = l < high ? via_pad_lower_[l] : 0.0;
+      const double pad = std::max(upper, lower);
+      const int dir = layer_direction_[l];
+      const PadFlank& flank = pad_flank_[l][dir == MetalLayer::H ? x : y];
+      if (flank.sum == 0) {
+        continue;
+      }
+      const double demand = (pad / flank.sum) * net->getNdrCost(l);
+      if (flank.lower) {
+        const int lx = dir == MetalLayer::H ? x - 1 : x;
+        const int ly = dir == MetalLayer::H ? y : y - 1;
+        usage.emplace_back(edgeIndex(l, lx, ly), demand);
+      }
+      if (flank.higher) {
+        usage.emplace_back(edgeIndex(l, x, y), demand);
+      }
+    }
+  }
+}
+
 std::shared_ptr<GRTreeNode> BonnRouteGlobal::buildTree(
     const Candidate& candidate) const
 {
+  if (candidate.nodes.empty()) {
+    return nullptr;
+  }
   std::vector<std::shared_ptr<GRTreeNode>> nodes;
   nodes.reserve(candidate.nodes.size());
   for (const NodeRec& rec : candidate.nodes) {
@@ -2032,6 +2138,77 @@ void BonnRouteGlobal::adaptResourceBounds(const int done)
       state.last_log_cost = -1e300;
     }
   }
+}
+
+void BonnRouteGlobal::adaptObjectiveBound(const int done,
+                                          const double initial_log_objective)
+{
+  const double scale = params_.epsilon * done;
+  if (scale <= 0.0) {
+    return;
+  }
+  const double edge_load = maxEdgeLoad(done);
+  const double reference = std::max(1.0, edge_load);
+  const double delta = log_objective_price_ - initial_log_objective;
+  const double lambda_obj = delta / scale;
+  if (lambda_obj <= 1.05 * reference) {
+    return;
+  }
+  const double factor = lambda_obj / reference;
+  objective_bound_ *= factor;
+  log_objective_price_ = initial_log_objective + delta / factor;
+  objective_weight_
+      = std::exp(log_objective_price_ - shift_) / objective_bound_;
+  bound_adaptations_++;
+  for (NetState& state : states_) {
+    state.last_log_cost = -1e300;
+  }
+  if (params_.verbose) {
+    logger_->report(
+        "BonnRoute phase {:3d}: objective bound raised by {:.3f} (load "
+        "{:.3f}, edge load {:.3f}).",
+        done,
+        factor,
+        lambda_obj,
+        edge_load);
+  }
+}
+
+bool BonnRouteGlobal::checkEarlyStop(const int done,
+                                     const int64_t phase_calls,
+                                     const int num_nets,
+                                     const double lambda_max,
+                                     double& best_lambda_max,
+                                     int& plateau_phases,
+                                     const char*& reason) const
+{
+  if (!params_.early_stop || done < params_.min_phases) {
+    best_lambda_max = std::min(best_lambda_max, lambda_max);
+    return false;
+  }
+  const double call_ratio
+      = num_nets > 0 ? static_cast<double>(phase_calls) / num_nets : 0.0;
+  if (lambda_max <= params_.stop_max_load
+      && call_ratio <= params_.stop_call_ratio) {
+    reason = "feasible convergence";
+    return true;
+  }
+  if (call_ratio <= params_.stop_call_ratio) {
+    if (lambda_max < best_lambda_max - params_.stop_load_tol) {
+      best_lambda_max = lambda_max;
+      plateau_phases = 0;
+    } else {
+      plateau_phases++;
+    }
+    if (plateau_phases >= params_.stop_patience) {
+      reason = "load plateau";
+      return true;
+    }
+  } else {
+    best_lambda_max = std::min(best_lambda_max, lambda_max);
+    plateau_phases = 0;
+  }
+  return false;
 }
 
 // After rounding and re-choosing, s is trimmed so that every edge holds it
@@ -2387,15 +2564,19 @@ bonnroute::CapacityGrid capacityGridFromCugr(const GridGraph& grid_graph)
 void BonnRouteGlobal::estimateCapacities()
 {
   utl::Timer timer;
-  cugr_capacity_.assign(static_cast<size_t>(num_layers_) * x_size_ * y_size_,
-                        0.0);
-  for (int l = 0; l < num_layers_; l++) {
-    for (int x = 0; x < x_size_; x++) {
-      for (int y = 0; y < y_size_; y++) {
-        cugr_capacity_[grid_graph_->edgeFlatIndex(l, x, y)]
-            = grid_graph_->getEdge(l, x, y).capacity;
+  if (params_.compare_cugr_capacity) {
+    cugr_capacity_.assign(static_cast<size_t>(num_layers_) * x_size_ * y_size_,
+                          0.0);
+    for (int l = 0; l < num_layers_; l++) {
+      for (int x = 0; x < x_size_; x++) {
+        for (int y = 0; y < y_size_; y++) {
+          cugr_capacity_[grid_graph_->edgeFlatIndex(l, x, y)]
+              = grid_graph_->getEdge(l, x, y).capacity;
+        }
       }
     }
+  } else {
+    cugr_capacity_.clear();
   }
   bonnroute::CapacityEstimatorOptions options;
   options.blockage_extension = params_.capacity_blockage_extension;
@@ -2404,6 +2585,8 @@ void BonnRouteGlobal::estimateCapacities()
   options.stacked_vias = params_.capacity_stacked_vias;
   options.single_tile_layers = params_.capacity_single_tile_layers;
   options.single_tile_margin = params_.capacity_single_tile_margin;
+  options.parallel_single_tile = params_.capacity_parallel_single_tile;
+  options.threads = std::max(1, params_.threads);
   estimator_ = std::make_unique<bonnroute::CapacityEstimator>(
       capacityGridFromCugr(*grid_graph_), options);
   estimator_->buildTrackGraph();
@@ -2439,7 +2622,6 @@ void BonnRouteGlobal::estimateCapacities()
     nets.push_back(std::move(en));
   }
   estimator_->addNets(nets);
-  applyCapacities(estimator_->capacities());
   estimate_time_ = timer.elapsed();
 }
 
@@ -2462,11 +2644,14 @@ void BonnRouteGlobal::reportCapacities() const
     return;
   }
   const bonnroute::CapacityTotals& totals = estimator_->totals();
+  const bool have_cugr = !cugr_capacity_.empty();
   std::vector<double> cugr_layer(num_layers_, 0.0);
-  for (int l = 0; l < num_layers_; l++) {
-    for (int x = 0; x < x_size_; x++) {
-      for (int y = 0; y < y_size_; y++) {
-        cugr_layer[l] += cugr_capacity_[grid_graph_->edgeFlatIndex(l, x, y)];
+  if (have_cugr) {
+    for (int l = 0; l < num_layers_; l++) {
+      for (int x = 0; x < x_size_; x++) {
+        for (int y = 0; y < y_size_; y++) {
+          cugr_layer[l] += cugr_capacity_[grid_graph_->edgeFlatIndex(l, x, y)];
+        }
       }
     }
   }
@@ -2476,28 +2661,53 @@ void BonnRouteGlobal::reportCapacities() const
        l++) {
     cugr += cugr_layer[l];
     estimate += totals.estimate[l];
-    logger_->report(
-        "BonnRoute capacity {}: CUGR {:.1f}, estimate {:.1f} (tracks {:.1f}, "
-        "single-tile nets -{:.1f}, intra-tile -{:.1f}, stacked vias -{:.1f}, "
-        "adjustment {:.2f}).",
-        grid_graph_->getLayerName(l),
-        cugr_layer[l],
-        totals.estimate[l],
-        totals.tracks[l],
-        totals.single_tile[l],
-        totals.intra_tile[l],
-        totals.stacked_vias[l],
-        grid_graph_->getDesign()->getLayer(l).getAdjustment());
+    if (have_cugr) {
+      logger_->report(
+          "BonnRoute capacity {}: CUGR {:.1f}, estimate {:.1f} (tracks "
+          "{:.1f}, single-tile nets -{:.1f}, intra-tile -{:.1f}, stacked vias "
+          "-{:.1f}, adjustment {:.2f}).",
+          grid_graph_->getLayerName(l),
+          cugr_layer[l],
+          totals.estimate[l],
+          totals.tracks[l],
+          totals.single_tile[l],
+          totals.intra_tile[l],
+          totals.stacked_vias[l],
+          grid_graph_->getDesign()->getLayer(l).getAdjustment());
+    } else {
+      logger_->report(
+          "BonnRoute capacity {}: estimate {:.1f} (tracks {:.1f}, single-tile "
+          "nets -{:.1f}, intra-tile -{:.1f}, stacked vias -{:.1f}, adjustment "
+          "{:.2f}).",
+          grid_graph_->getLayerName(l),
+          totals.estimate[l],
+          totals.tracks[l],
+          totals.single_tile[l],
+          totals.intra_tile[l],
+          totals.stacked_vias[l],
+          grid_graph_->getDesign()->getLayer(l).getAdjustment());
+    }
   }
-  logger_->report(
-      "BonnRoute capacity total: CUGR {:.1f}, estimate {:.1f}; single-tile "
-      "nets routed {}, unroutable {}, vertices {}; estimation {:.2f}s.",
-      cugr,
-      estimate,
-      totals.single_tile_routed,
-      totals.single_tile_failed,
-      totals.single_tile_vertices,
-      estimate_time_);
+  if (have_cugr) {
+    logger_->report(
+        "BonnRoute capacity total: CUGR {:.1f}, estimate {:.1f}; single-tile "
+        "nets routed {}, unroutable {}, vertices {}; estimation {:.2f}s.",
+        cugr,
+        estimate,
+        totals.single_tile_routed,
+        totals.single_tile_failed,
+        totals.single_tile_vertices,
+        estimate_time_);
+  } else {
+    logger_->report(
+        "BonnRoute capacity total: estimate {:.1f}; single-tile nets routed "
+        "{}, unroutable {}, vertices {}; estimation {:.2f}s.",
+        estimate,
+        totals.single_tile_routed,
+        totals.single_tile_failed,
+        totals.single_tile_vertices,
+        estimate_time_);
+  }
 }
 
 void BonnRouteGlobal::resourceSharing()
@@ -2537,16 +2747,32 @@ void BonnRouteGlobal::resourceSharing()
   log_objective_price_ = std::log(
       objective_bound_ / (typical_capacity * std::max(gcell_objective, 1e-9)));
   const double initial_log_objective = log_objective_price_;
-  shift_ = 0.0;
-  max_log_price_ = 0.0;
-  for (size_t r = 0; r < log_price_.size(); r++) {
-    weight_[r] = 1.0 / norm_capacity_[r];
+  if (!incremental_mode_) {
+    shift_ = 0.0;
+    max_log_price_ = 0.0;
+    for (size_t r = 0; r < log_price_.size(); r++) {
+      weight_[r] = 1.0 / norm_capacity_[r];
+    }
+  } else {
+    max_log_price_ = 0.0;
+    for (const double lp : log_price_) {
+      max_log_price_ = std::max(max_log_price_, lp);
+    }
+    shift_ = 0.0;
+    if (std::max(max_log_price_, log_objective_price_) > kRenormalizeAbove) {
+      shift_ = std::max(max_log_price_, log_objective_price_) - kRenormalizeTo;
+    }
+    for (size_t r = 0; r < log_price_.size(); r++) {
+      weight_[r] = std::exp(log_price_[r] - shift_) / norm_capacity_[r];
+    }
   }
   touched_.clear();
   touched_stamp_.assign(log_price_.size(), 0);
   touched_epoch_ = 1;
-  objective_weight_ = std::exp(log_objective_price_) / objective_bound_;
-  if (log_objective_price_ > kRenormalizeAbove) {
+  objective_weight_
+      = std::exp(log_objective_price_ - shift_) / objective_bound_;
+  if (std::max(max_log_price_, log_objective_price_) - shift_
+      > kRenormalizeAbove) {
     renormalize();
   }
   if (params_.verbose) {
@@ -2573,6 +2799,26 @@ void BonnRouteGlobal::resourceSharing()
   if (params_.concurrent_prices) {
     resourceSharingConcurrent(log_tolerance, initial_log_objective);
     return;
+  }
+  // Precompute per-batch LPT order (largest search region first) once so
+  // large nets start at the beginning of each batch, reducing tail lag without
+  // changing the deterministic net-order price application.
+  std::vector<int> batch_lpt(num_nets);
+  {
+    std::vector<int64_t> net_work(num_nets, 0);
+    for (int i = 0; i < num_nets; i++) {
+      const BoxT& r = states_[order_[i]].region;
+      net_work[i]
+          = static_cast<int64_t>(r.hx() - r.lx() + 1) * (r.hy() - r.ly() + 1);
+      batch_lpt[i] = i;
+    }
+    for (int b = 0; b < num_nets; b += batch) {
+      const int e = std::min(num_nets, b + batch);
+      std::stable_sort(
+          batch_lpt.begin() + b,
+          batch_lpt.begin() + e,
+          [&](const int a, const int c) { return net_work[a] > net_work[c]; });
+    }
   }
   // Wall seconds per thread: its span in the current batch (from entering the
   // parallel region to finishing its last net), and the phase's oracle time
@@ -2619,6 +2865,9 @@ void BonnRouteGlobal::resourceSharing()
   PhaseTime total_time;
   int64_t num_batches = 0;
   double report_time = 0.0;
+  double best_lambda_max = std::numeric_limits<double>::infinity();
+  int plateau_phases = 0;
+  phases_done_ = 0;
   for (int phase = 0; phase < params_.phases; phase++) {
     const SteadyClock::time_point phase_start = SteadyClock::now();
     PhaseTime phase_time;
@@ -2628,32 +2877,35 @@ void BonnRouteGlobal::resourceSharing()
       updateGoalBounds(phase % params_.landmark_refresh == 0);
     }
     phase_time.goal = secondsBetween(phase_start, SteadyClock::now());
-    for (int begin = 0; begin < num_nets; begin += batch) {
-      const int end = std::min(num_nets, begin + batch);
-      // Prices are frozen during the parallel part of the batch.
-      const double batch_log_objective = log_objective_price_;
-      const SteadyClock::time_point batch_start = SteadyClock::now();
-#pragma omp parallel num_threads(threads)
-      {
-        ThreadTime& own_time = thread_time[omp_get_thread_num()];
-        const SteadyClock::time_point thread_start = SteadyClock::now();
+
+    const double log_obj_bound_val = std::log(objective_bound_);
+    SteadyClock::time_point batch_start;
+    SteadyClock::time_point weights_start;
+    double batch_log_obj_term = log_objective_price_ - log_obj_bound_val;
+
+    // Single OpenMP parallel region per phase: reuse checks and oracle calls
+    // run in parallel in per-batch LPT order, then one single block applies
+    // the batch in deterministic net order and refreshes touched weights
+    // (only 2 barriers per batch, zero per-batch team spawns).
+#pragma omp parallel num_threads(threads) if (threads > 1 && num_nets > 1)
+    {
+      const int tid = omp_get_thread_num();
+      for (int b_begin = 0; b_begin < num_nets; b_begin += batch) {
+        const int b_end = std::min(num_nets, b_begin + batch);
+        SteadyClock::time_point thread_start;
+        if (detailed_timing_) {
+          thread_start = SteadyClock::now();
+        }
 #pragma omp for schedule(dynamic, 1) nowait
-        for (int i = begin; i < end; i++) {
+        for (int k = b_begin; k < b_end; k++) {
+          const int i = batch_lpt[k];
           const NetState& state = states_[order_[i]];
-          const int slot = i - begin;
+          const int slot = i - b_begin;
           results[slot].ok = false;
           if (state.last >= 0) {
             const double now = logCost(state.candidates[state.last]);
-            // Relative to the objective price, which every phase raises.
-            // Reuse certificate. Prices never decrease, so for the current
-            // prices y: opt_n(y) >= opt_n(y_old) >= C_old / sigma, and
-            // opt_n(y) >= y_obj * o* / U >= y_obj * o_base / (sigma U) with
-            // o_base the phase-0 congestion-free oracle objective. Reusing b
-            // when y.g(b) <= (1 + tol) * max(C_old, y_obj o_base / U) keeps
-            // it a (1 + tol) sigma approximation, the oracle's own guarantee.
-            const double log_objective_bound = batch_log_objective
-                                               - std::log(objective_bound_)
-                                               + state.log_base_objective;
+            const double log_objective_bound
+                = batch_log_obj_term + state.log_base_objective;
             const double bound
                 = std::max(state.last_log_cost, log_objective_bound);
             if (now - bound <= log_tolerance) {
@@ -2661,9 +2913,13 @@ void BonnRouteGlobal::resourceSharing()
               continue;
             }
           }
-          Scratch& s = scratch[omp_get_thread_num()];
-          const SteadyClock::time_point oracle_start = SteadyClock::now();
-          const double build_before = s.build_seconds;
+          Scratch& s = scratch[tid];
+          SteadyClock::time_point oracle_start;
+          double build_before = 0.0;
+          if (detailed_timing_) {
+            oracle_start = SteadyClock::now();
+            build_before = s.build_seconds;
+          }
           std::vector<Segment> segments;
           std::vector<Segment>* record = check ? &segments : nullptr;
           OracleResult r = oracle(state, s, false, false, record);
@@ -2673,101 +2929,116 @@ void BonnRouteGlobal::resourceSharing()
             r = oracle(state, s, false, true, record);
             whole = true;
           }
-          const SteadyClock::time_point oracle_end = SteadyClock::now();
+          SteadyClock::time_point oracle_end;
+          if (detailed_timing_) {
+            oracle_end = SteadyClock::now();
+          }
           if (check) {
-            checkGoal(state,
-                      reference[omp_get_thread_num()],
-                      false,
-                      whole,
-                      r.ok,
-                      segments);
+            checkGoal(state, reference[tid], false, whole, r.ok, segments);
           }
           if (r.ok) {
             const auto& usage = resultUsage(state, r);
-            r.log_cost
-                = std::log(std::max(linearCost(r.candidate.objective, usage),
-                                    1e-300))
-                  + shift_;
-            // Differential check of the oracle's edge costs against the
-            // committed demand: exact for a single path between single cells.
+            const double cost = linearCost(r.candidate.objective, usage);
+            r.log_cost = std::log(std::max(cost, 1e-300)) + shift_;
             if (state.terminals.size() == 2
                 && state.terminals[0].cells.size() == 1
                 && state.terminals[1].cells.size() == 1) {
-              const double exact = linearCost(r.candidate.objective, usage);
               r.checked = true;
-              r.mismatch = std::abs(exact - r.search_cost)
-                           > 1e-9 * std::max(1.0, std::abs(exact));
-              r.exact_cost = exact;
+              r.mismatch = std::abs(cost - r.search_cost)
+                           > 1e-9 * std::max(1.0, std::abs(cost));
+              r.exact_cost = cost;
             }
             kinds[slot] = Kind::kNew;
           } else {
             kinds[slot] = state.last >= 0 ? Kind::kReuse : Kind::kFail;
           }
           results[slot] = std::move(r);
-          const SteadyClock::time_point net_end = SteadyClock::now();
-          const double build = s.build_seconds - build_before;
-          own_time.search += secondsBetween(oracle_start, oracle_end) - build;
-          own_time.build += build;
-          own_time.cost += secondsBetween(oracle_end, net_end);
-        }
-        own_time.batch += secondsBetween(thread_start, SteadyClock::now());
-      }
-      const SteadyClock::time_point apply_start = SteadyClock::now();
-      phase_time.batches += secondsBetween(batch_start, apply_start);
-      double longest = 0.0;
-      for (ThreadTime& t : thread_time) {
-        longest = std::max(longest, t.batch);
-        phase_time.busy += t.batch;
-        t.batch = 0.0;
-      }
-      phase_time.longest += longest;
-      num_batches++;
-      // Apply the batch in net order: deterministic for any thread count.
-      for (int i = begin; i < end; i++) {
-        NetState& state = states_[order_[i]];
-        const int slot = i - begin;
-        if (kinds[slot] == Kind::kFail) {
-          state.oracle_failures++;
-          continue;
-        }
-        if (kinds[slot] == Kind::kNew) {
-          phase_calls++;
-          cost_checks_ += results[slot].checked;
-          cost_mismatches_ += results[slot].mismatch;
-          if (results[slot].mismatch && cost_mismatches_ <= 5) {
-            const Candidate& c = results[slot].known >= 0
-                                     ? state.candidates[results[slot].known]
-                                     : results[slot].candidate;
-            std::string nodes;
-            for (const NodeRec& n : c.nodes) {
-              nodes
-                  += fmt::format(" ({},{},{})<{}", n.layer, n.x, n.y, n.parent);
-            }
-            logger_->report(
-                "BonnRoute cost check: net {} search {:.6g} exact {:.6g} "
-                "objective {:.6g} objective weight {:.6g}; tree{}",
-                state.net->getName(),
-                results[slot].search_cost,
-                results[slot].exact_cost,
-                c.objective,
-                objective_weight_,
-                nodes);
+          if (detailed_timing_) {
+            const SteadyClock::time_point net_end = SteadyClock::now();
+            const double build = s.build_seconds - build_before;
+            ThreadTime& own_time = thread_time[tid];
+            own_time.search += secondsBetween(oracle_start, oracle_end) - build;
+            own_time.build += build;
+            own_time.cost += secondsBetween(oracle_end, net_end);
           }
-          const double log_cost = results[slot].log_cost;
-          state.last = storeResult(state, std::move(results[slot]));
-          state.last_log_cost = log_cost;
-        } else {
-          reuses_++;
-          phase_reuses++;
         }
-        Candidate& chosen = state.candidates[state.last];
-        chosen.count++;
-        applyPrices(chosen);
+        if (detailed_timing_) {
+          thread_time[tid].batch
+              += secondsBetween(thread_start, SteadyClock::now());
+        }
+#pragma omp barrier
+#pragma omp single
+        {
+          SteadyClock::time_point apply_start;
+          if (detailed_timing_) {
+            apply_start = SteadyClock::now();
+            if (b_begin > 0) {
+              phase_time.batches += secondsBetween(batch_start, apply_start);
+            }
+            double longest = 0.0;
+            for (ThreadTime& t : thread_time) {
+              longest = std::max(longest, t.batch);
+              phase_time.busy += t.batch;
+              t.batch = 0.0;
+            }
+            phase_time.longest += longest;
+          }
+          num_batches++;
+          // Apply the batch in net order: deterministic for any thread count.
+          for (int i = b_begin; i < b_end; i++) {
+            NetState& state = states_[order_[i]];
+            const int slot = i - b_begin;
+            if (kinds[slot] == Kind::kFail) {
+              state.oracle_failures++;
+              continue;
+            }
+            if (kinds[slot] == Kind::kNew) {
+              phase_calls++;
+              cost_checks_ += results[slot].checked;
+              cost_mismatches_ += results[slot].mismatch;
+              if (results[slot].mismatch && cost_mismatches_ <= 5) {
+                const Candidate& c = results[slot].known >= 0
+                                         ? state.candidates[results[slot].known]
+                                         : results[slot].candidate;
+                std::string nodes;
+                for (const NodeRec& n : c.nodes) {
+                  nodes += fmt::format(
+                      " ({},{},{})<{}", n.layer, n.x, n.y, n.parent);
+                }
+                logger_->report(
+                    "BonnRoute cost check: net {} search {:.6g} exact {:.6g} "
+                    "objective {:.6g} objective weight {:.6g}; tree{}",
+                    state.net->getName(),
+                    results[slot].search_cost,
+                    results[slot].exact_cost,
+                    c.objective,
+                    objective_weight_,
+                    nodes);
+              }
+              const double log_cost = results[slot].log_cost;
+              state.last = storeResult(state, std::move(results[slot]));
+              state.last_log_cost = log_cost;
+            } else {
+              reuses_++;
+              phase_reuses++;
+            }
+            Candidate& chosen = state.candidates[state.last];
+            chosen.count++;
+            applyPrices(chosen);
+          }
+          if (detailed_timing_) {
+            weights_start = SteadyClock::now();
+            phase_time.apply += secondsBetween(apply_start, weights_start);
+          }
+          refreshWeights();
+          batch_log_obj_term = log_objective_price_ - log_obj_bound_val;
+          if (detailed_timing_) {
+            const SteadyClock::time_point now = SteadyClock::now();
+            phase_time.weights += secondsBetween(weights_start, now);
+            batch_start = now;
+          }
+        }
       }
-      const SteadyClock::time_point weights_start = SteadyClock::now();
-      phase_time.apply += secondsBetween(apply_start, weights_start);
-      refreshWeights();
-      phase_time.weights += secondsBetween(weights_start, SteadyClock::now());
     }
     for (ThreadTime& t : thread_time) {
       phase_time.search += t.search;
@@ -2779,14 +3050,18 @@ void BonnRouteGlobal::resourceSharing()
     total_time.add(phase_time);
     oracle_calls_ += phase_calls;
     const int done = phase + 1;
-    if (done == params_.phases) {
-      for (const Scratch& sc : scratch) {
-        search_pops_ += sc.pops;
-        search_settled_ += sc.settled;
-      }
-    }
+    phases_done_ = done;
+    const double lambda_max = maxEdgeLoad(done);
+    const char* stop_reason = nullptr;
+    const bool stop_now = checkEarlyStop(done,
+                                         phase_calls,
+                                         num_nets,
+                                         lambda_max,
+                                         best_lambda_max,
+                                         plateau_phases,
+                                         stop_reason);
     const SteadyClock::time_point report_start = SteadyClock::now();
-    if (params_.verbose) {
+    if (params_.verbose && detailed_timing_) {
       logger_->report(
           "BonnRoute phase timing {:3d}: {:.4f}s, oracle calls {}, reuses {}, "
           "max edge load {:.3f}; goal bounds {:.4f}s, batches {:.4f}s "
@@ -2797,7 +3072,7 @@ void BonnRouteGlobal::resourceSharing()
           phase_time.wall,
           phase_calls,
           phase_reuses,
-          maxEdgeLoad(done),
+          lambda_max,
           phase_time.goal,
           phase_time.batches,
           phase_time.longest,
@@ -2810,8 +3085,8 @@ void BonnRouteGlobal::resourceSharing()
           phase_time.weights);
     }
     if (params_.verbose
-        && (done == 1 || done % 25 == 0 || done == params_.phases)) {
-      const double lambda_max = maxEdgeLoad(done);
+        && (done == 1 || done % 25 == 0 || done == params_.phases
+            || stop_now)) {
       const double lambda_obj = (log_objective_price_ - initial_log_objective)
                                 / (params_.epsilon * done);
       logger_->report(
@@ -2824,10 +3099,31 @@ void BonnRouteGlobal::resourceSharing()
           resourceLoads(done));
     }
     report_time += secondsBetween(report_start, SteadyClock::now());
+    if (stop_now) {
+      if (params_.verbose) {
+        logger_->report(
+            "BonnRoute early stop after phase {:3d}/{}: {} (oracle calls {}, "
+            "max edge load {:.3f}).",
+            done,
+            params_.phases,
+            stop_reason,
+            phase_calls,
+            lambda_max);
+      }
+      break;
+    }
     if (params_.extra_space && params_.resource_adapt
         && (done == 1 || done % 25 == 0) && done < params_.phases) {
       adaptResourceBounds(done);
     }
+    if (params_.adapt_objective && (done == 1 || done % 25 == 0)
+        && done < params_.phases) {
+      adaptObjectiveBound(done, initial_log_objective);
+    }
+  }
+  for (const Scratch& sc : scratch) {
+    search_pops_ += sc.pops;
+    search_settled_ += sc.settled;
   }
   if (params_.verbose) {
     logger_->report(
@@ -2835,7 +3131,7 @@ void BonnRouteGlobal::resourceSharing()
         "batches {:.3f}s in {} batches (longest thread {:.3f}s, busy {:.3f}s "
         "on {} threads: reuse {:.3f}s, search {:.3f}s, build {:.3f}s, cost "
         "{:.3f}s), apply {:.3f}s, weights {:.3f}s, phase reports {:.3f}s.",
-        params_.phases,
+        phases_done_,
         total_time.wall,
         total_time.goal,
         total_time.batches,
@@ -2858,8 +3154,14 @@ double BonnRouteGlobal::maxEdgeLoad(const int done) const
   // ln y_r = eps * (sum of normalized loads); divide by phases for the
   // average fractional load lambda_r.
   double lambda_max = 0.0;
-  for (uint32_t r = 0; r < num_edges_; r++) {
-    lambda_max = std::max(lambda_max, log_price_[r]);
+  if (initial_log_price_.empty()) {
+    for (uint32_t r = 0; r < num_edges_; r++) {
+      lambda_max = std::max(lambda_max, log_price_[r]);
+    }
+  } else {
+    for (uint32_t r = 0; r < num_edges_; r++) {
+      lambda_max = std::max(lambda_max, log_price_[r] - initial_log_price_[r]);
+    }
   }
   return lambda_max / (params_.epsilon * done);
 }
@@ -2904,6 +3206,9 @@ void BonnRouteGlobal::resourceSharingConcurrent(
   std::ranges::stable_sort(order,
                            [&](int a, int b) { return work(a) > work(b); });
   std::atomic<int64_t> reuses{0};
+  double best_lambda_max = std::numeric_limits<double>::infinity();
+  int plateau_phases = 0;
+  phases_done_ = 0;
   for (int phase = 0; phase < params_.phases; phase++) {
     const SteadyClock::time_point phase_start = SteadyClock::now();
     const int64_t reuses_before = reuses.load();
@@ -2963,7 +3268,17 @@ void BonnRouteGlobal::resourceSharingConcurrent(
       renormalize();
     }
     const int done = phase + 1;
-    if (params_.verbose) {
+    phases_done_ = done;
+    const double lambda_max = maxEdgeLoad(done);
+    const char* stop_reason = nullptr;
+    const bool stop_now = checkEarlyStop(done,
+                                         phase_calls.load(),
+                                         num_nets,
+                                         lambda_max,
+                                         best_lambda_max,
+                                         plateau_phases,
+                                         stop_reason);
+    if (params_.verbose && detailed_timing_) {
       logger_->report(
           "BonnRoute phase timing {:3d}: {:.4f}s, oracle calls {}, reuses {}, "
           "max edge load {:.3f} (concurrent prices).",
@@ -2971,11 +3286,11 @@ void BonnRouteGlobal::resourceSharingConcurrent(
           secondsBetween(phase_start, SteadyClock::now()),
           phase_calls.load(),
           reuses.load() - reuses_before,
-          maxEdgeLoad(done));
+          lambda_max);
     }
     if (params_.verbose
-        && (done == 1 || done % 25 == 0 || done == params_.phases)) {
-      const double lambda_max = maxEdgeLoad(done);
+        && (done == 1 || done % 25 == 0 || done == params_.phases
+            || stop_now)) {
       const double lambda_obj = (log_objective_price_ - initial_log_objective)
                                 / (params_.epsilon * done);
       logger_->report(
@@ -2987,9 +3302,26 @@ void BonnRouteGlobal::resourceSharingConcurrent(
           lambda_obj,
           resourceLoads(done));
     }
+    if (stop_now) {
+      if (params_.verbose) {
+        logger_->report(
+            "BonnRoute early stop after phase {:3d}/{}: {} (oracle calls {}, "
+            "max edge load {:.3f}, concurrent prices).",
+            done,
+            params_.phases,
+            stop_reason,
+            phase_calls.load(),
+            lambda_max);
+      }
+      break;
+    }
     if (params_.extra_space && params_.resource_adapt
         && (done == 1 || done % 25 == 0) && done < params_.phases) {
       adaptResourceBounds(done);
+    }
+    if (params_.adapt_objective && (done == 1 || done % 25 == 0)
+        && done < params_.phases) {
+      adaptObjectiveBound(done, initial_log_objective);
     }
   }
   reuses_ += reuses;
@@ -3223,8 +3555,8 @@ void BonnRouteGlobal::run()
     utl::Timer stack_timer;
     if (count_stacks) {
       estimator_->addStackedVias(stack_counts);
-      applyCapacities(estimator_->capacities());
     }
+    applyCapacities(estimator_->capacities());
     estimate_time_ += stack_timer.elapsed();
     reportCapacities();
   }
@@ -3257,6 +3589,7 @@ void BonnRouteGlobal::run()
     capacity_[r] = std::numeric_limits<double>::max();
     norm_capacity_[r] = 1e30;
   }
+  initial_log_price_.clear();
   if (params_.extra_space) {
     double power = 0.0;
     double yield = 0.0;
@@ -3345,6 +3678,160 @@ void BonnRouteGlobal::run()
         reuses_,
         order_.empty() ? 0.0 : static_cast<double>(candidates) / order_.size(),
         sharing_time,
+        timer.elapsed());
+  }
+}
+
+BonnRouteDualState BonnRouteGlobal::exportDualState() const
+{
+  BonnRouteDualState state;
+  state.x_size = x_size_;
+  state.y_size = y_size_;
+  state.num_layers = num_layers_;
+  state.min_layer = min_layer_;
+  state.epsilon = params_.epsilon;
+  state.phases_done = phases_done_;
+  state.log_price = log_price_;
+  state.log_objective_price = log_objective_price_;
+  state.objective_bound = objective_bound_;
+  state.shift = shift_;
+  state.valid = !log_price_.empty() && phases_done_ > 0;
+  return state;
+}
+
+void BonnRouteGlobal::runIncremental(BonnRouteDualState& dual_state)
+{
+  utl::Timer timer;
+  incremental_mode_ = true;
+  prepareNets();
+  min_layer_ = std::max(0, grid_graph_->getMinRoutingLayer());
+  for (const GRNet* net : nets_) {
+    min_layer_ = std::min(min_layer_, net->getLayerRange().min_layer);
+  }
+  // Trivial (single-gcell) nets commit their pin stack directly.
+  for (NetState& state : states_) {
+    if (!state.trivial || state.trivial_low < 0) {
+      continue;
+    }
+    const PointT& pt = state.trivial_point;
+    auto node = std::make_shared<GRTreeNode>(state.trivial_low, pt.x(), pt.y());
+    if (state.trivial_top != state.trivial_low) {
+      node->addChild(
+          std::make_shared<GRTreeNode>(state.trivial_top, pt.x(), pt.y()));
+    }
+    state.net->setRoutingTree(node);
+    grid_graph_->addTreeUsage(node, state.net->getNdrCosts());
+  }
+  if (order_.empty()) {
+    return;
+  }
+  ndr_min_.assign(num_layers_, std::numeric_limits<double>::infinity());
+  for (const int index : order_) {
+    for (int l = 0; l < num_layers_; l++) {
+      ndr_min_[l] = std::min(ndr_min_[l], states_[index].net->getNdrCost(l));
+    }
+  }
+  for (double& f : ndr_min_) {
+    if (!std::isfinite(f)) {
+      f = 1.0;
+    }
+  }
+  const BonnRouteParams saved_params = params_;
+  params_.phases
+      = std::min(params_.phases, std::max(1, params_.incremental_phases));
+  params_.early_stop = true;
+  params_.min_phases = std::min(params_.phases, 2);
+  params_.stop_max_load = std::max(params_.stop_max_load, 1.0);
+  params_.stop_call_ratio = std::max(params_.stop_call_ratio, 0.01);
+  params_.extra_space = false;
+  params_.verbose = false;
+
+  initSpaceModels();
+  pilot(nullptr);
+
+  const size_t num_resources = static_cast<size_t>(num_edges_) + 2;
+  capacity_.assign(num_resources, 0.0);
+  norm_capacity_.assign(num_resources, params_.min_capacity);
+  log_price_.assign(num_resources, 0.0);
+  weight_.assign(num_resources, 0.0);
+
+  const bool have_dual = dual_state.valid && dual_state.x_size == x_size_
+                         && dual_state.y_size == y_size_
+                         && dual_state.num_layers == num_layers_
+                         && dual_state.log_price.size() == num_resources;
+  const double dual_scale
+      = have_dual
+            ? std::max(1e-9,
+                       dual_state.epsilon * std::max(1, dual_state.phases_done))
+            : 1.0;
+  // Warm-start dual prices from the retained full-route dual state blended with
+  // live background utilization so congested and overflowed edges carry high
+  // initial prices while freed edges relax naturally.
+  constexpr double kWarmWeight = 4.0;
+  for (int l = 0; l < num_layers_; l++) {
+    for (int x = 0; x < x_size_; x++) {
+      for (int y = 0; y < y_size_; y++) {
+        const GraphEdge edge = grid_graph_->getEdge(l, x, y);
+        const uint32_t r = edgeIndex(l, x, y);
+        if (l < min_layer_) {
+          capacity_[r] = std::numeric_limits<double>::max();
+          norm_capacity_[r] = 1e30;
+          continue;
+        }
+        capacity_[r] = edge.capacity - edge.demand;
+        norm_capacity_[r] = std::max(capacity_[r], params_.min_capacity);
+        const double denom = std::max(edge.capacity, params_.min_capacity);
+        const double util_now = std::clamp(edge.demand / denom, 0.0, 4.0);
+        double lambda_init = util_now;
+        if (have_dual) {
+          const double lambda_prev
+              = std::clamp(dual_state.log_price[r] / dual_scale, 0.0, 4.0);
+          lambda_init = std::max(0.5 * lambda_prev, util_now);
+        }
+        log_price_[r] = params_.epsilon * kWarmWeight * lambda_init;
+      }
+    }
+  }
+  for (const uint32_t r : {power_resource_, yield_resource_}) {
+    capacity_[r] = std::numeric_limits<double>::max();
+    norm_capacity_[r] = 1e30;
+  }
+  initial_log_price_ = log_price_;
+
+  resourceSharing();
+  roundAndRepair();
+  commit();
+
+  // Refresh the persistent dual state on edges touched by committed incremental
+  // nets so subsequent incremental rounds see updated congestion prices.
+  if (have_dual) {
+    for (const int index : order_) {
+      const NetState& state = states_[index];
+      if (state.chosen < 0) {
+        continue;
+      }
+      for (const auto& [r, d] : state.candidates[state.chosen].usage) {
+        if (r >= num_edges_) {
+          continue;
+        }
+        const int y = static_cast<int>(r % y_size_);
+        const int x = static_cast<int>((r / y_size_) % x_size_);
+        const int l = static_cast<int>(r / y_size_ / x_size_);
+        const GraphEdge edge = grid_graph_->getEdge(l, x, y);
+        const double denom = std::max(edge.capacity, saved_params.min_capacity);
+        const double util = std::clamp(edge.demand / denom, 0.0, 4.0);
+        dual_state.log_price[r]
+            = std::max(dual_state.log_price[r] * 0.5, util * dual_scale);
+      }
+    }
+  }
+  params_ = saved_params;
+  if (params_.verbose) {
+    logger_->report(
+        "BonnRoute incremental: {} nets, {} phases, {} oracle calls, {:.3f}s.",
+        order_.size(),
+        phases_done_,
+        oracle_calls_,
         timer.elapsed());
   }
 }

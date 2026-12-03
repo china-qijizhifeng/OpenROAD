@@ -221,5 +221,82 @@ TEST(BonnRouteCapacity, EstimatorOnPlainGridData)
       estimator.totals().tracks[1], 15.0 * 2 + 16.0 * 2 - 12.0 / 15, 1e-12);
 }
 
+TEST(BonnRouteCapacity, ParallelBuildAndSingleTileDeterministicAcrossThreads)
+{
+  // 6x6 tile grid with obstacles and multiple single-tile nets across tiles.
+  CapacityGrid grid;
+  for (int i = 0; i <= 6; i++) {
+    grid.gridlines[0].push_back(i * 1500);
+    grid.gridlines[1].push_back(i * 1500);
+  }
+  grid.die = odb::Rect(0, 0, 9000, 9000);
+  for (int l = 0; l < 3; l++) {
+    CapacityLayer layer;
+    layer.direction = l == 1 ? kHorizontal : kVertical;
+    for (int c = 0; c <= 9000; c += 100) {
+      layer.tracks.push_back(c);
+    }
+    layer.pitch = 100;
+    layer.width = 40;
+    layer.routable = l >= 1;
+    if (l >= 1) {
+      layer.obstacles.emplace_back(2000, 1700, 2300, 1900);
+      layer.obstacles.emplace_back(5000, 4700, 5300, 4900);
+    }
+    grid.layers.push_back(layer);
+  }
+
+  std::vector<EstimatorNet> nets;
+  for (int tx = 0; tx < 6; tx++) {
+    for (int ty = 0; ty < 6; ty++) {
+      for (int k = 0; k < 2; k++) {
+        EstimatorNet net;
+        net.single_tile = true;
+        net.tile_x = tx;
+        net.tile_y = ty;
+        net.min_layer = 1;
+        net.max_layer = 2;
+        net.pins.resize(2);
+        const int bx = tx * 1500 + 200;
+        const int by = ty * 1500 + 200 + k * 400;
+        net.pins[0].points = {{odb::Point(bx, by), 1}};
+        net.pins[1].points = {{odb::Point(bx + 800, by + 200), 2}};
+        nets.push_back(std::move(net));
+      }
+    }
+  }
+
+  auto run_with = [&](bool parallel, int threads) {
+    CapacityEstimatorOptions opts;
+    opts.parallel_single_tile = parallel;
+    opts.threads = threads;
+    CapacityEstimator est(grid, opts);
+    est.buildTrackGraph();
+    est.addNets(nets);
+    const std::vector<double> cap1 = est.capacities();
+    // Second call (cached) must match bit-for-bit.
+    const std::vector<double> cap2 = est.capacities();
+    EXPECT_EQ(cap1, cap2);
+    return std::make_pair(cap1, est.totals());
+  };
+
+  const auto [seq_1t, seq_tot] = run_with(false, 1);
+  const auto [seq_4t, seq_tot4] = run_with(false, 4);
+  EXPECT_EQ(seq_1t, seq_4t);
+  EXPECT_EQ(seq_tot.single_tile_routed, seq_tot4.single_tile_routed);
+  EXPECT_EQ(seq_tot.single_tile_vertices, seq_tot4.single_tile_vertices);
+
+  const auto [par_1t, par_tot1] = run_with(true, 1);
+  const auto [par_4t, par_tot4] = run_with(true, 4);
+  // Checkerboard parallel + L1 A* must be bit-exact across thread counts.
+  EXPECT_EQ(par_1t, par_4t);
+  EXPECT_EQ(par_tot1.single_tile_routed, par_tot4.single_tile_routed);
+  EXPECT_EQ(par_tot1.single_tile_vertices, par_tot4.single_tile_vertices);
+  // All 72 single-tile nets route cleanly in both modes with identical total
+  // shortest-path vertex counts on disjoint tiles.
+  EXPECT_EQ(par_tot1.single_tile_routed, 72);
+  EXPECT_EQ(seq_tot.single_tile_routed, 72);
+}
+
 }  // namespace
 }  // namespace grt::bonnroute

@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026, The OpenROAD Authors
+
+// Unit tests for BonnRoute GR issue #38:
+//  - Pillar 1: zero-allocation candidate demand equivalence & multi-thread
+//    determinism with single parallel region per phase;
+//  - Pillar 2: resource sharing early stopping & adaptive objective bound;
+//  - Pillar 3: coarse-grid GR -> standard fine GCell guide projection;
+//  - Pillar 4: incremental BonnRoute GR with retained dual prices & overflow
+//    relocation.
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "BonnRoute.h"
+#include "CUGR.h"
+#include "Design.h"
+#include "GRNet.h"
+#include "GRTree.h"
+#include "GridGraph.h"
+#include "gtest/gtest.h"
+#include "odb/PtrSetMap.h"
+#include "odb/db.h"
+#include "odb/dbTypes.h"
+#include "odb/geom.h"
+#include "utl/Logger.h"
+
+namespace grt {
+
+class BonnRouteTestPeer
+{
+ public:
+  static std::vector<std::pair<uint32_t, double>> usage(
+      const BonnRouteGlobal& router,
+      int index)
+  {
+    const auto& state = router.states_[index];
+    return state.candidates[state.chosen].usage;
+  }
+  static uint32_t edgeIndex(const BonnRouteGlobal& router,
+                            int layer,
+                            int x,
+                            int y)
+  {
+    return router.edgeIndex(layer, x, y);
+  }
+};
+
+namespace {
+
+class BonnRouteIssue38Test : public testing::Test
+{
+ protected:
+  void SetUp() override
+  {
+    db_.reset(odb::dbDatabase::create());
+    db_->setLogger(&logger_);
+    tech_ = odb::dbTech::create(db_.get(), "test_tech");
+    auto* chip = odb::dbChip::create(db_.get(), tech_);
+    block_ = odb::dbBlock::create(chip, "test_block");
+    // 12000 x 9000 die: fine gcell 1500 -> 8x6 fine cells; scale 2 -> 4x3.
+    block_->setDieArea(odb::Rect(0, 0, 12000, 9000));
+    block_->setMinRoutingLayer(2);
+    block_->setMaxRoutingLayer(4);
+    for (int z = 0; z < 4; z++) {
+      if (z > 0) {
+        const std::string cut = "V" + std::to_string(z);
+        odb::dbTechLayer::create(tech_, cut.c_str(), odb::dbTechLayerType::CUT);
+      }
+      const std::string name = "M" + std::to_string(z + 1);
+      auto* metal = odb::dbTechLayer::create(
+          tech_, name.c_str(), odb::dbTechLayerType::ROUTING);
+      metal->setDirection(z % 2 == 1 ? odb::dbTechLayerDir::HORIZONTAL
+                                     : odb::dbTechLayerDir::VERTICAL);
+      metal->setWidth(40);
+      metal->setSpacing(40);
+      metal->setPitch(100);
+      layers_.push_back(metal);
+      auto* tracks = odb::dbTrackGrid::create(block_, metal);
+      tracks->addGridPatternX(0, 121, 100);
+      tracks->addGridPatternY(0, 91, 100);
+    }
+  }
+
+  odb::dbNet* addNet(const std::string& name,
+                     const std::vector<std::array<int, 5>>& pins)
+  {
+    auto* net = odb::dbNet::create(block_, name.c_str());
+    for (size_t p = 0; p < pins.size(); p++) {
+      const auto [layer, x0, y0, x1, y1] = pins[p];
+      const std::string term_name = name + "_p" + std::to_string(p);
+      auto* term = odb::dbBTerm::create(net, term_name.c_str());
+      term->setIoType(p == 0 ? odb::dbIoType::INPUT : odb::dbIoType::OUTPUT);
+      auto* pin = odb::dbBPin::create(term);
+      pin->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+      odb::dbBox::create(pin, layers_[layer], x0, y0, x1, y1);
+    }
+    return net;
+  }
+
+  void build(const Constants& constants = {})
+  {
+    design_ = std::make_unique<Design>(
+        db_.get(), &logger_, constants, 2, 4, odb::PtrSet<odb::dbNet>{}, false);
+    grid_ = std::make_unique<GridGraph>(design_.get(), constants, &logger_);
+    nets_.clear();
+    for (const CUGRNet& base : design_->getAllNets()) {
+      nets_.push_back(std::make_unique<GRNet>(base, grid_.get()));
+    }
+  }
+
+  utl::Logger logger_;
+  std::unique_ptr<odb::dbDatabase, decltype(&odb::dbDatabase::destroy)> db_{
+      nullptr,
+      odb::dbDatabase::destroy};
+  odb::dbTech* tech_ = nullptr;
+  odb::dbBlock* block_ = nullptr;
+  std::vector<odb::dbTechLayer*> layers_;
+  std::unique_ptr<Design> design_;
+  std::unique_ptr<GridGraph> grid_;
+  std::vector<std::unique_ptr<GRNet>> nets_;
+};
+
+TEST_F(BonnRouteIssue38Test, CandidateDemandMatchesTreeAndMultiThreadExact)
+{
+  for (int i = 0; i < 16; i++) {
+    const int y = 200 + (i % 4) * 2000 + (i / 4) * 150;
+    addNet("n" + std::to_string(i),
+           {{0, 200, y, 240, y + 40},
+            {0, 6200, y + 1500, 6240, y + 1540},
+            {3, 10800, y, 10840, y + 40}});
+  }
+
+  auto run_threads = [&](int threads) {
+    build();
+    BonnRouteParams params;
+    params.phases = 15;
+    params.batch_size = 4;
+    params.threads = threads;
+    params.verbose = false;
+    params.full_graph = true;
+    std::vector<GRNet*> nets;
+    for (auto& net : nets_) {
+      nets.push_back(net.get());
+    }
+    BonnRouteGlobal router(grid_.get(), nets, params, &logger_);
+    router.run();
+
+    // Verify each candidate's demand matches GridGraph::forEachTreeDemand.
+    std::vector<std::vector<std::pair<uint32_t, double>>> all_usage;
+    for (size_t i = 0; i < nets_.size(); i++) {
+      const auto cand_usage = BonnRouteTestPeer::usage(router, i);
+      std::vector<std::pair<uint32_t, double>> expected;
+      grid_->forEachTreeDemand(
+          nets_[i]->getRoutingTree(),
+          nets_[i]->getNdrCosts(),
+          [&](int l, PointT edge, CapacityT d) {
+            expected.emplace_back(
+                BonnRouteTestPeer::edgeIndex(router, l, edge.x(), edge.y()), d);
+          });
+      std::ranges::sort(expected);
+      std::vector<std::pair<uint32_t, double>> merged;
+      for (const auto& [r, d] : expected) {
+        if (!merged.empty() && merged.back().first == r) {
+          merged.back().second += d;
+        } else {
+          merged.emplace_back(r, d);
+        }
+      }
+      EXPECT_EQ(cand_usage.size(), merged.size());
+      const size_t n = std::min(cand_usage.size(), merged.size());
+      for (size_t k = 0; k < n; k++) {
+        EXPECT_EQ(cand_usage[k].first, merged[k].first);
+        EXPECT_NEAR(cand_usage[k].second, merged[k].second, 1e-12);
+      }
+      all_usage.push_back(cand_usage);
+    }
+    return all_usage;
+  };
+
+  const auto u1 = run_threads(1);
+  const auto u4 = run_threads(4);
+  EXPECT_EQ(u1, u4);
+}
+
+TEST_F(BonnRouteIssue38Test, EarlyStopAndAdaptiveObjectiveBound)
+{
+  for (int i = 0; i < 8; i++) {
+    const int y = 300 + i * 800;
+    addNet("n" + std::to_string(i),
+           {{1, 200, y, 240, y + 40}, {1, 10800, y, 10840, y + 40}});
+  }
+  build();
+
+  BonnRouteParams params;
+  params.phases = 125;
+  params.early_stop = true;
+  params.min_phases = 8;
+  params.stop_max_load = 1.0;
+  params.stop_call_ratio = 0.01;
+  params.adapt_objective = true;
+  params.objective_slack = 0.0;
+  params.verbose = false;
+  params.full_graph = true;
+
+  std::vector<GRNet*> nets;
+  for (auto& net : nets_) {
+    nets.push_back(net.get());
+  }
+  BonnRouteGlobal router(grid_.get(), nets, params, &logger_);
+  router.run();
+
+  EXPECT_GE(router.phasesDone(), 8);
+  EXPECT_LT(router.phasesDone(), 125);
+  EXPECT_TRUE(router.exportDualState().valid);
+  for (const auto& net : nets_) {
+    EXPECT_NE(net->getRoutingTree(), nullptr);
+  }
+}
+
+TEST_F(BonnRouteIssue38Test, CoarseToFineGuideProjectionAndFineGCellGrid)
+{
+  // Place M1 pins at two different fine cells (0,0) and (1,1) inside coarse
+  // cell (0,0) for a local net, plus a global net crossing the die.
+  odb::dbNet* local_net = addNet(
+      "local_m1", {{0, 200, 200, 240, 240}, {0, 1700, 1700, 1740, 1740}});
+  odb::dbNet* global_net = addNet(
+      "global_m1", {{0, 200, 200, 240, 240}, {0, 10700, 7700, 10740, 7740}});
+
+  CUGR cugr(db_.get(), &logger_, nullptr, nullptr, nullptr);
+  cugr.setVerbose(false);
+  cugr.setCriticalNetsPercentage(0);
+  cugr.setBonnRoute(true);
+  ASSERT_TRUE(cugr.setBonnRouteParam("coarse_scale", 2));
+  ASSERT_TRUE(cugr.setBonnRouteParam("phases", 10));
+  cugr.init(2, 4, {});
+  EXPECT_TRUE(cugr.isFineGuides());
+  EXPECT_EQ(cugr.getGridlineSize(), 3000);
+
+  cugr.route(/*incremental=*/false);
+  cugr.updateDbCongestion();
+
+  // ODB dbGCellGrid must use the standard fine tile size (1500), not 3000!
+  odb::dbGCellGrid* gcell = block_->getGCellGrid();
+  ASSERT_NE(gcell, nullptr);
+  int origin_x = 0;
+  int count_x = 0;
+  int step_x = 0;
+  gcell->getGridPatternX(0, origin_x, count_x, step_x);
+  EXPECT_EQ(step_x, 1500);
+  // 12000 / 1500 with strict `c + step < high` absorbs the final remainder:
+  // gridlines 0, 1500, 3000, 4500, 6000, 7500, 9000, 12000 -> 7 fine cells.
+  EXPECT_EQ(count_x, 7);
+
+  // Coarse cell (0, 0) spans [0, 3000] x [0, 3000] (2x2 fine gcells).
+  const odb::Rect coarse00 = cugr.gcellUnion(500, 500, 500, 500);
+  EXPECT_EQ(coarse00, odb::Rect(0, 0, 3000, 3000));
+
+  // Projected M1 pin guides for local_net inside coarse (0, 0) must be two
+  // distinct 1x1 fine gcells [0,1500]x[0,1500] and [1500,3000]x[1500,3000].
+  const std::vector<odb::Rect> local_cells
+      = cugr.pinFineCellsInBox(local_net, 1, coarse00);
+  ASSERT_EQ(local_cells.size(), size_t{2});
+  EXPECT_EQ(local_cells[0], odb::Rect(0, 0, 1500, 1500));
+  EXPECT_EQ(local_cells[1], odb::Rect(1500, 1500, 3000, 3000));
+  for (const odb::Rect& r : local_cells) {
+    EXPECT_EQ(r.dx(), 1500);
+    EXPECT_EQ(r.dy(), 1500);
+  }
+  const odb::Rect local_bbox = cugr.finePinBBox(local_net, coarse00);
+  EXPECT_EQ(local_bbox, odb::Rect(0, 0, 3000, 3000));
+  EXPECT_TRUE(cugr.fineBoxSpansPerpendicular(2, local_bbox));
+
+  // Global net's M1 pin inside coarse (0, 0) projects to a single 1x1 fine
+  // cell.
+  const std::vector<odb::Rect> global_cells
+      = cugr.pinFineCellsInBox(global_net, 1, coarse00);
+  ASSERT_EQ(global_cells.size(), size_t{1});
+  EXPECT_EQ(global_cells[0], odb::Rect(0, 0, 1500, 1500));
+}
+
+TEST_F(BonnRouteIssue38Test, IncrementalBonnRouteRoutesDirtyNetsCleanly)
+{
+  // Create initial routed nets across the die.
+  std::vector<odb::dbNet*> initial_nets;
+  for (int i = 0; i < 6; i++) {
+    const int y = 300 + i * 1200;
+    initial_nets.push_back(
+        addNet("init_" + std::to_string(i),
+               {{1, 200, y, 240, y + 40}, {1, 10800, y, 10840, y + 40}}));
+  }
+
+  CUGR cugr(db_.get(), &logger_, nullptr, nullptr, nullptr);
+  cugr.setVerbose(false);
+  cugr.setCriticalNetsPercentage(0);
+  cugr.setBonnRoute(true);
+  ASSERT_TRUE(cugr.setBonnRouteParam("phases", 10));
+  ASSERT_TRUE(cugr.setBonnRouteParam("incremental_bonnroute", 1));
+  ASSERT_TRUE(cugr.setBonnRouteParam("incremental_phases", 10));
+  ASSERT_TRUE(cugr.setBonnRouteParam("maze_cleanup", 0));
+  cugr.init(2, 4, {});
+  cugr.route(/*incremental=*/false);
+  EXPECT_EQ(cugr.totalOverflow(), 0);
+
+  // Add two new dirty nets and update one existing net incrementally.
+  odb::dbNet* dirty1 = addNet(
+      "dirty_1", {{1, 200, 600, 240, 640}, {2, 10800, 6600, 10840, 6640}});
+  odb::dbNet* dirty2 = addNet(
+      "dirty_2", {{1, 1700, 300, 1740, 340}, {1, 9200, 7700, 9240, 7740}});
+  cugr.updateNet(dirty1);
+  cugr.updateNet(dirty2);
+  cugr.updateNet(initial_nets[0]);
+
+  cugr.route(/*incremental=*/true);
+  EXPECT_EQ(cugr.totalOverflow(), 0);
+  EXPECT_FALSE(cugr.getNetRoute(dirty1).empty());
+  EXPECT_FALSE(cugr.getNetRoute(dirty2).empty());
+  EXPECT_FALSE(cugr.getNetRoute(initial_nets[0]).empty());
+
+  // Second incremental round verifies persistent dual state survives multiple
+  // rounds (e.g. repair_design -> repair_timing -> recover_power).
+  odb::dbNet* dirty3 = addNet(
+      "dirty_3", {{1, 3200, 1800, 3240, 1840}, {2, 7700, 4800, 7740, 4840}});
+  cugr.updateNet(dirty3);
+  cugr.route(/*incremental=*/true);
+  EXPECT_EQ(cugr.totalOverflow(), 0);
+  EXPECT_FALSE(cugr.getNetRoute(dirty3).empty());
+}
+
+TEST_F(BonnRouteIssue38Test, IncrementalBonnRouteRelocatesOverflowNeighbors)
+{
+  // Narrow corridor on row 0 of M2/M4 via obstructions leaving ~1 track on
+  // M2 (x=3000..4500, y=0..1500), while row 1 (y=1500..3000) is open.
+  // Route an initial net through row 0, then add a dirty net anchored in row 0
+  // and verify incremental BonnRoute routes cleanly without congestion drift.
+  odb::dbObstruction::create(block_, layers_[1], 3200, 200, 4300, 1450);
+  odb::dbObstruction::create(block_, layers_[3], 3200, 0, 4300, 1450);
+  odb::dbNet* n0 = addNet("corridor_init",
+                          {{1, 200, 50, 240, 90}, {1, 7700, 50, 7740, 90}});
+
+  CUGR cugr(db_.get(), &logger_, nullptr, nullptr, nullptr);
+  cugr.setVerbose(false);
+  cugr.setCriticalNetsPercentage(0);
+  cugr.setBonnRoute(true);
+  ASSERT_TRUE(cugr.setBonnRouteParam("phases", 10));
+  ASSERT_TRUE(cugr.setBonnRouteParam("incremental_bonnroute", 1));
+  ASSERT_TRUE(cugr.setBonnRouteParam("incremental_phases", 10));
+  ASSERT_TRUE(cugr.setBonnRouteParam("maze_cleanup", 0));
+  cugr.init(2, 4, {});
+  cugr.route(/*incremental=*/false);
+  EXPECT_FALSE(cugr.getNetRoute(n0).empty());
+
+  odb::dbNet* n1 = addNet("corridor_dirty",
+                          {{1, 200, 50, 240, 90}, {1, 7700, 50, 7740, 90}});
+  cugr.updateNet(n1);
+  cugr.route(/*incremental=*/true);
+  EXPECT_FALSE(cugr.getNetRoute(n1).empty());
+  EXPECT_EQ(cugr.totalOverflow(), 0);
+}
+
+}  // namespace
+}  // namespace grt
