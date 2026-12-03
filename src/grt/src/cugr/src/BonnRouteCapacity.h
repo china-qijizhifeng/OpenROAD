@@ -86,8 +86,10 @@ class TrackLayer
   int numVertices() const { return static_cast<int>(vertices_.size()); }
 
   bool usable(int track, int vertex) const;
+  bool usableAtomic(int track, int vertex) const;
   // Marks vertices [first, last] of `track` unusable.
   void block(int track, int first, int last);
+  void blockAtomic(int track, int first, int last);
   // Number of usable vertices of `track` among indices [first, last).
   int countUsable(int track, int first, int last) const;
 
@@ -214,6 +216,9 @@ struct CapacityEstimatorOptions
   int single_tile_layers = 2;
   // Single-tile routing area: tile grown by this fraction of its size.
   double single_tile_margin = 0.25;
+  // Deterministic checkerboard parallelization + L1 A* for single-tile nets.
+  bool parallel_single_tile = false;
+  int threads = 1;
 };
 
 // Per-layer totals in tracks (sum of edge capacities) for the report.
@@ -257,7 +262,10 @@ class CapacityEstimator
   }
   // Vertex capacity (a)/(b) of every edge, before reductions.
   std::vector<double> vertexCapacities() const;
-  bool routeSingleTile(const EstimatorNet& net);
+  struct SingleTileScratch;
+  template <bool kAStar, bool kAtomic>
+  int64_t routeSingleTileImpl(const EstimatorNet& net,
+                              SingleTileScratch& scratch);
   void addIntraTile(int layer, int tile_x, int tile_y, double length);
   void addIntraTileNet(const EstimatorNet& net, bool include_center);
   int lowestLayer(int direction, int min_layer, int max_layer) const;
@@ -272,6 +280,8 @@ class CapacityEstimator
   std::vector<double> stacked_;  // (d) only, per edge
   std::vector<double> intra_;    // (c) only, per edge
   std::vector<double> before_single_tile_;
+  std::vector<double> after_single_tile_;
+  bool after_single_tile_valid_ = false;
   CapacityTotals totals_;
 };
 

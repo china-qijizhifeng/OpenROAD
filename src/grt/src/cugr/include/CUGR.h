@@ -47,6 +47,7 @@ class Design;
 class GridGraph;
 class GRNet;
 class GRTreeNode;
+struct BonnRouteDualState;
 struct BonnRouteParams;
 class BoxT;
 class PointT;
@@ -91,6 +92,8 @@ struct Constants
 
   // BonnRoute gcell_scale: gcells of this many default tiles per side.
   int gcell_scale = 1;
+  // Skip CUGR's obstacle capacity deduction when BonnRoute replaces capacities.
+  bool skip_obstacle_capacity = false;
 };
 
 class CUGR
@@ -167,6 +170,22 @@ class CUGR
   int getGridlineSize() const;
   // Union of the CUGR gcells that contain (x0, y0) and (x1, y1).
   odb::Rect gcellUnion(int x0, int y0, int x1, int y1) const;
+  // True when BonnRoute runs on coarse gcells (gcell_scale > 1) while
+  // projecting guides and dbGCellGrid onto the standard fine tile grid.
+  bool isFineGuides() const;
+  // Standard fine gcell box containing (x, y).
+  odb::Rect fineGCellBox(int x, int y) const;
+  // Unique 1x1 standard fine gcell boxes inside `coarse_box` that cover a pin
+  // of `db_net` on layers <= layer_1based.
+  std::vector<odb::Rect> pinFineCellsInBox(odb::dbNet* db_net,
+                                           int layer_1based,
+                                           const odb::Rect& coarse_box) const;
+  // Union of standard fine gcells covering all pins of `db_net` inside
+  // `coarse_box` (empty inverted rect if none).
+  odb::Rect finePinBBox(odb::dbNet* db_net, const odb::Rect& coarse_box) const;
+  // True if `box` spans >= 2 standard fine gcells perpendicular to
+  // `layer_1based`'s preferred routing direction.
+  bool fineBoxSpansPerpendicular(int layer_1based, const odb::Rect& box) const;
   bool isBonnRoute() const { return bonnroute_; }
   // Returns false for an unknown parameter name.
   bool setBonnRouteParam(const std::string& name, double value);
@@ -295,6 +314,9 @@ class CUGR
 
   void patternRoute(std::vector<int>& net_indices);
   void bonnRoute(std::vector<int>& net_indices);
+  void bonnRouteIncremental(std::vector<int>& net_indices);
+  std::vector<int> relieveIncrementalOverflowBonnRoute();
+  int fineCellIndex(int dimension, int coord) const;
   void reportBonnRouteCapacityOverflow() const;
   void exportBonnRouteExtraSpace(bool incremental,
                                  const std::vector<int>& net_indices);
@@ -453,6 +475,8 @@ class CUGR
   bool bonnroute_ = false;
   int num_threads_ = 1;
   std::unique_ptr<BonnRouteParams> bonnroute_params_;
+  std::unique_ptr<BonnRouteDualState> bonnroute_dual_state_;
+  std::array<std::vector<int>, 2> fine_gridlines_;
   // CUGR's edge capacities before BonnRoute's Sec. 2.5 estimate replaced
   // them (GridGraph::edgeFlatIndex order); empty otherwise.
   std::vector<double> bonnroute_cugr_capacity_;

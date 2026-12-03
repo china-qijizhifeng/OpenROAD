@@ -139,121 +139,129 @@ GridGraph::GridGraph(const Design* design,
   }
 
   // Deduct obstacles usage for routable layers (skip any layer below
-  // min_routing_layer, whose capacity is held at 0).
-  std::vector<std::vector<BoxT>> obstacles(num_layers_);
-  design->getAllObstacles(obstacles, true);
-  for (int layer_index = std::max(1, constants_.min_routing_layer);
-       layer_index < num_layers_;
-       layer_index++) {
-    const MetalLayer& layer = design->getLayer(layer_index);
-    const int direction = layer.getDirection();
-    const int n_grids = gridlines_[1 - direction].size() - 1;
-    const int n_edges = gridlines_[direction].size() - 2;
-    int min_edge_length = std::numeric_limits<int>::max();
-    for (int edge_index = 0; edge_index < n_edges; edge_index++) {
-      min_edge_length = std::min(min_edge_length,
-                                 grid_centers_[direction][edge_index + 1]
-                                     - grid_centers_[direction][edge_index]);
-    }
-    std::vector<std::vector<std::shared_ptr<std::pair<BoxT, IntervalT>>>>
-        obstacles_in_grid(n_grids);  // obstacle indices sorted in track grids
-    // Sort obstacles in track grids
-    for (auto& obs : obstacles[layer_index]) {
-      const int width = std::min(obs.x().range(), obs.y().range());
-      const int spacing
-          = layer.getParallelSpacing(
-                width, std::min(min_edge_length, obs[direction].range()))
-            + layer.getWidth() / 2 - 1;
-      PointT margin(0, 0);
-      margin[1 - direction] = spacing;
-      const BoxT obs_box(obs.lx() - margin.x(),
-                         obs.ly() - margin.y(),
-                         obs.hx() + margin.x(),
-                         obs.hy() + margin.y());  // enlarged obstacle box
-      const IntervalT track_range
-          = layer.rangeSearchTracks(obs_box[1 - direction]);
-      const std::shared_ptr<std::pair<BoxT, IntervalT>> obstacle
-          = std::make_shared<std::pair<BoxT, IntervalT>>(obs_box, track_range);
-      // Get grid range
-      const IntervalT grid_range
-          = rangeSearchRows(1 - direction, obs_box[1 - direction]);
-      for (int grid_index = grid_range.low(); grid_index <= grid_range.high();
-           grid_index++) {
-        obstacles_in_grid[grid_index].push_back(obstacle);
-      }
-    }
-    // Handle each track grid
-    IntervalT grid_track_range;
-    for (int grid_index = 0; grid_index < n_grids; grid_index++) {
-      if (grid_index == 0) {
-        grid_track_range.set(0, grid_tracks_[layer_index][grid_index] - 1);
-      } else {
-        grid_track_range.setLow(grid_track_range.high() + 1);
-        grid_track_range.addToHigh(grid_tracks_[layer_index][grid_index]);
-      }
-      if (!grid_track_range.isValid()) {
-        continue;
-      }
-      if (obstacles_in_grid[grid_index].empty()) {
-        continue;
+  // min_routing_layer, whose capacity is held at 0). When BonnRoute's Sec. 2.5
+  // capacity estimator replaces edge capacities, this pass is skipped.
+  if (!constants_.skip_obstacle_capacity) {
+    std::vector<std::vector<BoxT>> obstacles(num_layers_);
+    design->getAllObstacles(obstacles, true);
+    for (int layer_index = std::max(1, constants_.min_routing_layer);
+         layer_index < num_layers_;
+         layer_index++) {
+      const MetalLayer& layer = design->getLayer(layer_index);
+      const int direction = layer.getDirection();
+      const int n_grids = gridlines_[1 - direction].size() - 1;
+      const int n_edges = gridlines_[direction].size() - 2;
+      int min_edge_length = std::numeric_limits<int>::max();
+      for (int edge_index = 0; edge_index < n_edges; edge_index++) {
+        min_edge_length = std::min(min_edge_length,
+                                   grid_centers_[direction][edge_index + 1]
+                                       - grid_centers_[direction][edge_index]);
       }
       std::vector<std::vector<std::shared_ptr<std::pair<BoxT, IntervalT>>>>
-          obstacles_at_edge(n_edges);
-      for (auto& obstacle : obstacles_in_grid[grid_index]) {
-        const IntervalT gridline_range
-            = rangeSearchGridlines(direction, obstacle->first[direction]);
-        const IntervalT edge_range(
-            std::max(gridline_range.low() - 2, 0),
-            std::min(gridline_range.high(), n_edges - 1));
-        for (int edge_index = edge_range.low(); edge_index <= edge_range.high();
-             edge_index++) {
-          obstacles_at_edge[edge_index].emplace_back(obstacle);
+          obstacles_in_grid(n_grids);  // obstacle indices sorted in track grids
+      // Sort obstacles in track grids
+      for (auto& obs : obstacles[layer_index]) {
+        const int width = std::min(obs.x().range(), obs.y().range());
+        const int spacing
+            = layer.getParallelSpacing(
+                  width, std::min(min_edge_length, obs[direction].range()))
+              + layer.getWidth() / 2 - 1;
+        PointT margin(0, 0);
+        margin[1 - direction] = spacing;
+        const BoxT obs_box(obs.lx() - margin.x(),
+                           obs.ly() - margin.y(),
+                           obs.hx() + margin.x(),
+                           obs.hy() + margin.y());  // enlarged obstacle box
+        const IntervalT track_range
+            = layer.rangeSearchTracks(obs_box[1 - direction]);
+        const std::shared_ptr<std::pair<BoxT, IntervalT>> obstacle
+            = std::make_shared<std::pair<BoxT, IntervalT>>(obs_box,
+                                                           track_range);
+        // Get grid range
+        const IntervalT grid_range
+            = rangeSearchRows(1 - direction, obs_box[1 - direction]);
+        for (int grid_index = grid_range.low(); grid_index <= grid_range.high();
+             grid_index++) {
+          obstacles_in_grid[grid_index].push_back(obstacle);
         }
       }
-      for (int edge_index = 0; edge_index < n_edges; edge_index++) {
-        if (obstacles_at_edge[edge_index].empty()) {
+      // Handle each track grid
+      IntervalT grid_track_range;
+      for (int grid_index = 0; grid_index < n_grids; grid_index++) {
+        if (grid_index == 0) {
+          grid_track_range.set(0, grid_tracks_[layer_index][grid_index] - 1);
+        } else {
+          grid_track_range.setLow(grid_track_range.high() + 1);
+          grid_track_range.addToHigh(grid_tracks_[layer_index][grid_index]);
+        }
+        if (!grid_track_range.isValid()) {
           continue;
         }
-        const int gridline = gridlines_[direction][edge_index + 1];
-        const IntervalT edge_interval(grid_centers_[direction][edge_index],
-                                      grid_centers_[direction][edge_index + 1]);
-        // Update cpacity
-        std::vector<IntervalT> usable_intervals(grid_track_range.range() + 1,
-                                                edge_interval);
-        for (auto& obstacle : obstacles_at_edge[edge_index]) {
-          const IntervalT affected_track_range
-              = grid_track_range.intersectWith(obstacle->second);
-          if (!affected_track_range.isValid()) {
+        if (obstacles_in_grid[grid_index].empty()) {
+          continue;
+        }
+        std::vector<std::vector<std::shared_ptr<std::pair<BoxT, IntervalT>>>>
+            obstacles_at_edge(n_edges);
+        for (auto& obstacle : obstacles_in_grid[grid_index]) {
+          const IntervalT gridline_range
+              = rangeSearchGridlines(direction, obstacle->first[direction]);
+          const IntervalT edge_range(
+              std::max(gridline_range.low() - 2, 0),
+              std::min(gridline_range.high(), n_edges - 1));
+          for (int edge_index = edge_range.low();
+               edge_index <= edge_range.high();
+               edge_index++) {
+            obstacles_at_edge[edge_index].emplace_back(obstacle);
+          }
+        }
+        for (int edge_index = 0; edge_index < n_edges; edge_index++) {
+          if (obstacles_at_edge[edge_index].empty()) {
             continue;
           }
-          for (int track_index = affected_track_range.low();
-               track_index <= affected_track_range.high();
-               track_index++) {
-            const int t_idx = track_index - grid_track_range.low();
-            if (obstacle->first[direction].low() <= gridline
-                && obstacle->first[direction].high() >= gridline) {
-              // Completely blocked
-              usable_intervals[t_idx] = {gridline, gridline};
-            } else if (obstacle->first[direction].high() < gridline) {
-              usable_intervals[t_idx].setLow(
-                  std::max(usable_intervals[t_idx].low(),
-                           obstacle->first[direction].high()));
-            } else if (obstacle->first[direction].low() > gridline) {
-              usable_intervals[t_idx].setHigh(
-                  std::min(usable_intervals[t_idx].high(),
-                           obstacle->first[direction].low()));
+          const int gridline = gridlines_[direction][edge_index + 1];
+          const IntervalT edge_interval(
+              grid_centers_[direction][edge_index],
+              grid_centers_[direction][edge_index + 1]);
+          // Update cpacity
+          std::vector<IntervalT> usable_intervals(grid_track_range.range() + 1,
+                                                  edge_interval);
+          for (auto& obstacle : obstacles_at_edge[edge_index]) {
+            const IntervalT affected_track_range
+                = grid_track_range.intersectWith(obstacle->second);
+            if (!affected_track_range.isValid()) {
+              continue;
+            }
+            for (int track_index = affected_track_range.low();
+                 track_index <= affected_track_range.high();
+                 track_index++) {
+              const int t_idx = track_index - grid_track_range.low();
+              if (obstacle->first[direction].low() <= gridline
+                  && obstacle->first[direction].high() >= gridline) {
+                // Completely blocked
+                usable_intervals[t_idx] = {gridline, gridline};
+              } else if (obstacle->first[direction].high() < gridline) {
+                usable_intervals[t_idx].setLow(
+                    std::max(usable_intervals[t_idx].low(),
+                             obstacle->first[direction].high()));
+              } else if (obstacle->first[direction].low() > gridline) {
+                usable_intervals[t_idx].setHigh(
+                    std::min(usable_intervals[t_idx].high(),
+                             obstacle->first[direction].low()));
+              }
             }
           }
-        }
-        CapacityT capacity = 0;
-        for (IntervalT& usable_interval : usable_intervals) {
-          capacity
-              += (CapacityT) usable_interval.range() / edge_interval.range();
-        }
-        if (direction == MetalLayer::V) {
-          graph_edges_[layer_index][grid_index][edge_index].capacity = capacity;
-        } else {
-          graph_edges_[layer_index][edge_index][grid_index].capacity = capacity;
+          CapacityT capacity = 0;
+          for (IntervalT& usable_interval : usable_intervals) {
+            capacity
+                += (CapacityT) usable_interval.range() / edge_interval.range();
+          }
+          if (direction == MetalLayer::V) {
+            graph_edges_[layer_index][grid_index][edge_index].capacity
+                = capacity;
+          } else {
+            graph_edges_[layer_index][edge_index][grid_index].capacity
+                = capacity;
+          }
         }
       }
     }

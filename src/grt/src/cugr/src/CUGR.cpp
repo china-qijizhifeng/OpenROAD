@@ -286,6 +286,22 @@ void rerootAt(const std::shared_ptr<GRTreeNode>& tree,
   }
 }
 
+// Deep-clones a routing tree so grafting never aliases GRTreeNode instances
+// across nets (e.g. if a speculative merge is later rolled back by resizer).
+std::shared_ptr<GRTreeNode> cloneTree(const std::shared_ptr<GRTreeNode>& node)
+{
+  if (!node) {
+    return nullptr;
+  }
+  auto copy
+      = std::make_shared<GRTreeNode>(node->getLayerIdx(), node->x(), node->y());
+  copy->setJumperWire(node->isJumperWire());
+  for (const auto& child : node->getChildren()) {
+    copy->addChild(cloneTree(child), child->getLinkPin());
+  }
+  return copy;
+}
+
 }  // namespace
 
 CUGR::CUGR(odb::dbDatabase* db,
@@ -315,6 +331,9 @@ void CUGR::clear()
   incremental_routing_ = false;
   full_slack_update_done_ = false;
   parasitics_dirty_nets_.clear();
+  bonnroute_dual_state_.reset();
+  fine_gridlines_[0].clear();
+  fine_gridlines_[1].clear();
 }
 
 void CUGR::init(const int min_routing_layer,
@@ -326,6 +345,11 @@ void CUGR::init(const int min_routing_layer,
   constants_.min_routing_layer = min_routing_layer - 1;
   constants_.gcell_scale
       = bonnroute_ && bonnroute_params_ ? bonnroute_params_->gcell_scale : 1;
+  constants_.skip_obstacle_capacity
+      = bonnroute_
+        && (!bonnroute_params_
+            || (bonnroute_params_->capacity_model == 1
+                && !bonnroute_params_->compare_cugr_capacity));
   design_ = std::make_unique<Design>(db_,
                                      logger_,
                                      constants_,
@@ -333,6 +357,21 @@ void CUGR::init(const int min_routing_layer,
                                      max_routing_layer,
                                      clock_nets,
                                      verbose_);
+  {
+    const BoxT die = design_->getDieRegion();
+    const int fine_step = std::max(1, design_->getFineGridlineSize());
+    for (int dim = 0; dim < 2; dim++) {
+      fine_gridlines_[dim].clear();
+      const int low = die[dim].low();
+      const int high = die[dim].high();
+      for (int c = low; c + fine_step < high; c += fine_step) {
+        fine_gridlines_[dim].push_back(c);
+      }
+      if (fine_gridlines_[dim].empty() || fine_gridlines_[dim].back() != high) {
+        fine_gridlines_[dim].push_back(high);
+      }
+    }
+  }
   const double design_time = clock.lap();
   grid_graph_ = std::make_unique<GridGraph>(design_.get(), constants_, logger_);
   const double grid_graph_time = clock.lap();
@@ -851,11 +890,48 @@ void CUGR::bonnRoute(std::vector<int>& net_indices)
   }
   BonnRouteGlobal router(grid_graph_.get(), nets, params, logger_);
   router.run();
+  bonnroute_dual_state_
+      = std::make_unique<BonnRouteDualState>(router.exportDualState());
   bonnroute_cugr_capacity_ = router.cugrCapacity();
   bonnroute_space_.clear();
+  const bool project_space = isFineGuides();
   for (const BonnRouteGlobal::NetSpace& space : router.extraSpace()) {
-    bonnroute_space_.push_back(
-        {space.net, space.tree, bonnroute::encodeExtraSpace(space.edges)});
+    if (!project_space) {
+      bonnroute_space_.push_back(
+          {space.net, space.tree, bonnroute::encodeExtraSpace(space.edges)});
+      continue;
+    }
+    // Expand coarse extra-space edges onto the standard fine gcell grid.
+    std::vector<bonnroute::ExtraSpaceEdge> fine_edges;
+    const int fine_x_max = static_cast<int>(fine_gridlines_[0].size()) - 1;
+    const int fine_y_max = static_cast<int>(fine_gridlines_[1].size()) - 1;
+    for (const bonnroute::ExtraSpaceEdge& e : space.edges) {
+      const int layer_idx = e.level - 1;
+      const int dir = grid_graph_->getLayerDirection(layer_idx);
+      const int x_lo = grid_graph_->getGridline(0, e.x);
+      const int x_hi = grid_graph_->getGridline(0, e.x + 1);
+      const int y_lo = grid_graph_->getGridline(1, e.y);
+      const int y_hi = grid_graph_->getGridline(1, e.y + 1);
+      const int fx0 = fineCellIndex(0, x_lo);
+      const int fx1 = fineCellIndex(0, std::max(x_lo, x_hi - 1));
+      const int fy0 = fineCellIndex(1, y_lo);
+      const int fy1 = fineCellIndex(1, std::max(y_lo, y_hi - 1));
+      for (int fx = fx0; fx <= fx1; fx++) {
+        for (int fy = fy0; fy <= fy1; fy++) {
+          if (dir == MetalLayer::H && fx + 1 >= fine_x_max) {
+            continue;
+          }
+          if (dir == MetalLayer::V && fy + 1 >= fine_y_max) {
+            continue;
+          }
+          fine_edges.push_back({e.level, fx, fy, e.space});
+        }
+      }
+    }
+    if (!fine_edges.empty()) {
+      bonnroute_space_.push_back(
+          {space.net, space.tree, bonnroute::encodeExtraSpace(fine_edges)});
+    }
   }
   // Nets without a BonnRoute tree fall back to pattern routing.
   for (GRNet* net : nets) {
@@ -870,6 +946,136 @@ void CUGR::bonnRoute(std::vector<int>& net_indices)
     grid_graph_->addTreeUsage(net->getRoutingTree(), net->getNdrCosts());
   }
   debugNetTopology(CugrStage::patternRoute, 0);
+}
+
+void CUGR::bonnRouteIncremental(std::vector<int>& net_indices)
+{
+  if (!bonnroute_params_) {
+    bonnroute_params_ = std::make_unique<BonnRouteParams>();
+  }
+  if (!bonnroute_dual_state_) {
+    bonnroute_dual_state_ = std::make_unique<BonnRouteDualState>();
+  }
+  BonnRouteParams params = *bonnroute_params_;
+  params.verbose = params.verbose && verbose_;
+  if (params.threads <= 1) {
+    params.threads = std::max(1, num_threads_);
+  }
+  std::vector<int> sorted = net_indices;
+  utl::sort_and_unique(sorted);
+  std::vector<GRNet*> nets;
+  nets.reserve(sorted.size());
+  for (const int net_index : sorted) {
+    if (net_index < 0 || std::cmp_greater_equal(net_index, gr_nets_.size())) {
+      continue;
+    }
+    GRNet* net = gr_nets_[net_index].get();
+    if (net == nullptr || net->getNumPins() < 2) {
+      continue;
+    }
+    if (net->getRoutingTree() != nullptr) {
+      grid_graph_->removeTreeUsage(*net);
+      net->clearRoutingTree();
+    }
+    nets.push_back(net);
+  }
+  if (nets.empty()) {
+    return;
+  }
+  BonnRouteGlobal router(grid_graph_.get(), nets, params, logger_);
+  router.runIncremental(*bonnroute_dual_state_);
+  // Nets without a BonnRoute tree fall back to pattern routing.
+  for (GRNet* net : nets) {
+    if (net->getRoutingTree() != nullptr) {
+      continue;
+    }
+    PatternRoute pattern_route(
+        net, grid_graph_.get(), stt_builder_, constants_, logger_);
+    pattern_route.constructSteinerTree();
+    pattern_route.constructRoutingDAG();
+    pattern_route.run();
+    grid_graph_->addTreeUsage(net->getRoutingTree(), net->getNdrCosts());
+  }
+}
+
+std::vector<int> CUGR::relieveIncrementalOverflowBonnRoute()
+{
+  const std::vector<int> rerouted = incremental_candidates_;
+  std::vector<EdgeId> congested_edges = findCongestedEdges(rerouted);
+  if (congested_edges.empty() || totalOverflow() == 0) {
+    return {};
+  }
+  std::vector<char> is_candidate(gr_nets_.size(), 0);
+  for (const int index : incremental_candidates_) {
+    if (index >= 0 && std::cmp_less(index, is_candidate.size())) {
+      is_candidate[index] = 1;
+    }
+  }
+  std::vector<std::pair<int, std::shared_ptr<GRTreeNode>>> added_trees;
+  for (int round = 1; round <= kReliefRounds && !congested_edges.empty();
+       round++) {
+    const std::vector<int> added
+        = findNetsOnCongestedEdges(congested_edges, is_candidate);
+    if (added.empty()) {
+      break;
+    }
+    // Build the combined relief batch: congested dirty nets + neighbor nets.
+    std::vector<int> relief_batch;
+    std::vector<EdgeId> tree_edges;
+    for (const int index : incremental_candidates_) {
+      const GRNet* net = gr_nets_[index].get();
+      if (net == nullptr || !net->getRoutingTree()) {
+        continue;
+      }
+      grid_graph_->collectTreeEdges(*net, tree_edges);
+      if (std::ranges::any_of(tree_edges, [&](const EdgeId& e) {
+            return std::ranges::binary_search(congested_edges, e);
+          })) {
+        relief_batch.push_back(index);
+      }
+    }
+    for (const int index : added) {
+      is_candidate[index] = 1;
+      incremental_candidates_.push_back(index);
+      added_trees.emplace_back(index, gr_nets_[index]->getRoutingTree());
+      relief_batch.push_back(index);
+    }
+    utl::sort_and_unique(relief_batch);
+    // Save routes before the batch so we can roll back if overflow does not
+    // improve.
+    std::vector<std::pair<int, GRNet::SavedRoute>> saved;
+    saved.reserve(relief_batch.size());
+    for (const int index : relief_batch) {
+      saved.emplace_back(index, gr_nets_[index]->saveRoute());
+    }
+    const double before = sumAddedOverflow(congested_edges);
+    bonnRouteIncremental(relief_batch);
+    const double after = sumAddedOverflow(congested_edges);
+    if (before - after <= kReliefTolerance) {
+      for (const int index : relief_batch) {
+        if (gr_nets_[index]->getRoutingTree()) {
+          grid_graph_->removeTreeUsage(*gr_nets_[index]);
+        }
+      }
+      for (auto& [index, old_route] : saved) {
+        gr_nets_[index]->restoreRoute(std::move(old_route));
+        if (gr_nets_[index]->getRoutingTree()) {
+          grid_graph_->addTreeUsage(*gr_nets_[index]);
+        }
+      }
+      break;
+    }
+    congested_edges = findCongestedEdges(rerouted);
+  }
+  std::vector<int> moved;
+  for (const auto& [index, tree] : added_trees) {
+    if (gr_nets_[index] != nullptr
+        && gr_nets_[index]->getRoutingTree() != tree) {
+      moved.push_back(index);
+    }
+  }
+  utl::sort_and_unique(moved);
+  return moved;
 }
 
 void CUGR::patternRouteResAware(std::vector<int>& net_indices)
@@ -1166,17 +1372,29 @@ std::vector<odb::dbNet*> CUGR::route(bool incremental)
   }
 
   const bool use_bonnroute = bonnroute_ && !incremental;
+  const bool use_bonnroute_incr
+      = bonnroute_ && incremental && bonnroute_dual_state_
+        && bonnroute_dual_state_->valid
+        && (!bonnroute_params_ || bonnroute_params_->incremental_bonnroute);
   StageClock clock;
   double bonnroute_time = 0.0;
   double congested_time = 0.0;
   double maze_time = 0.0;
   double rrr_time = 0.0;
   size_t congested_after_bonnroute = 0;
+  std::vector<int> bonnroute_moved_indices;
   if (use_bonnroute) {
     // Stages 1-3 replaced by resource sharing, rounding and re-choosing;
     // the CUGR maze stages below clean up the remaining overflow.
     bonnRoute(net_indices);
     bonnroute_time = clock.lap();
+    updateCongestedNets(net_indices);
+    congested_time += clock.lap();
+    congested_after_bonnroute = net_indices.size();
+  } else if (use_bonnroute_incr) {
+    bonnRouteIncremental(net_indices);
+    bonnroute_time = clock.lap();
+    bonnroute_moved_indices = relieveIncrementalOverflowBonnRoute();
     updateCongestedNets(net_indices);
     congested_time += clock.lap();
     congested_after_bonnroute = net_indices.size();
@@ -1199,8 +1417,9 @@ std::vector<odb::dbNet*> CUGR::route(bool incremental)
   debugPass("stage 3");
   // maze_cleanup=0 keeps the BonnRoute result exactly: no CUGR maze stage
   // and no iterative rip-up and reroute.
-  const bool cugr_cleanup
-      = !use_bonnroute || !bonnroute_params_ || bonnroute_params_->maze_cleanup;
+  const bool cugr_cleanup = (!use_bonnroute && !use_bonnroute_incr)
+                            || !bonnroute_params_
+                            || bonnroute_params_->maze_cleanup;
   if (cugr_cleanup) {
     if (verbose_ && !net_indices.empty()) {
       logger_->report("Stage 4: Maze routing on sparsified graph.");
@@ -1225,8 +1444,17 @@ std::vector<odb::dbNet*> CUGR::route(bool incremental)
   // The relief's moves need new routes and guides in GlobalRouter too.
   std::vector<odb::dbNet*> moved;
   if (incremental) {
-    for (const int index : relieveIncrementalOverflow()) {
-      moved.push_back(gr_nets_[index]->getDbNet());
+    std::vector<int> moved_indices = std::move(bonnroute_moved_indices);
+    if (cugr_cleanup) {
+      const std::vector<int> extra_moved = relieveIncrementalOverflow();
+      moved_indices.insert(
+          moved_indices.end(), extra_moved.begin(), extra_moved.end());
+    }
+    utl::sort_and_unique(moved_indices);
+    for (const int index : moved_indices) {
+      if (gr_nets_[index] != nullptr) {
+        moved.push_back(gr_nets_[index]->getDbNet());
+      }
     }
   }
 
@@ -2538,6 +2766,177 @@ odb::Rect CUGR::gcellUnion(const int x0,
           grid_graph_->getGridline(1, cy1 + 1)};
 }
 
+bool CUGR::isFineGuides() const
+{
+  return bonnroute_ && bonnroute_params_ && bonnroute_params_->fine_guides
+         && design_ != nullptr
+         && design_->getGridlineSize() > design_->getFineGridlineSize()
+         && fine_gridlines_[0].size() >= 2 && fine_gridlines_[1].size() >= 2;
+}
+
+int CUGR::fineCellIndex(const int dimension, const int coord) const
+{
+  const auto& lines = fine_gridlines_[dimension];
+  const int n_cells = static_cast<int>(lines.size()) - 1;
+  if (n_cells <= 1) {
+    return 0;
+  }
+  int lo = 0;
+  int hi = n_cells - 1;
+  while (lo < hi) {
+    const int mid = (lo + hi + 1) / 2;
+    if (lines[mid] <= coord) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo;
+}
+
+odb::Rect CUGR::fineGCellBox(const int x, const int y) const
+{
+  if (fine_gridlines_[0].size() < 2 || fine_gridlines_[1].size() < 2) {
+    return gcellUnion(x, y, x, y);
+  }
+  const int fx = fineCellIndex(0, x);
+  const int fy = fineCellIndex(1, y);
+  return {fine_gridlines_[0][fx],
+          fine_gridlines_[1][fy],
+          fine_gridlines_[0][fx + 1],
+          fine_gridlines_[1][fy + 1]};
+}
+
+std::vector<odb::Rect> CUGR::pinFineCellsInBox(
+    odb::dbNet* db_net,
+    const int layer_1based,
+    const odb::Rect& coarse_box) const
+{
+  std::vector<std::pair<int, int>> cells;
+  if (!grid_graph_ || !design_ || fine_gridlines_[0].size() < 2
+      || fine_gridlines_[1].size() < 2) {
+    return {};
+  }
+  const auto it = db_net_map_.find(db_net);
+  if (it == db_net_map_.end() || it->second == nullptr) {
+    return {};
+  }
+  const GRNet* gr_net = it->second;
+  const int max_layer_0 = layer_1based - 1;
+  const BoxT die = design_->getDieRegion();
+  const int fx_min = fineCellIndex(0, coarse_box.xMin());
+  const int fx_max
+      = fineCellIndex(0, std::max(coarse_box.xMin(), coarse_box.xMax() - 1));
+  const int fy_min = fineCellIndex(1, coarse_box.yMin());
+  const int fy_max
+      = fineCellIndex(1, std::max(coarse_box.yMin(), coarse_box.yMax() - 1));
+
+  auto contains_point = [&](const odb::Point& pt) {
+    const bool in_x = pt.x() >= coarse_box.xMin()
+                      && (pt.x() < coarse_box.xMax()
+                          || (pt.x() == coarse_box.xMax()
+                              && coarse_box.xMax() == die.hx()));
+    const bool in_y = pt.y() >= coarse_box.yMin()
+                      && (pt.y() < coarse_box.yMax()
+                          || (pt.y() == coarse_box.yMax()
+                              && coarse_box.yMax() == die.hy()));
+    return in_x && in_y;
+  };
+  auto add_point = [&](const odb::Point& pt) {
+    const int x
+        = std::clamp(pt.x(),
+                     coarse_box.xMin(),
+                     std::max(coarse_box.xMin(), coarse_box.xMax() - 1));
+    const int y
+        = std::clamp(pt.y(),
+                     coarse_box.yMin(),
+                     std::max(coarse_box.yMin(), coarse_box.yMax() - 1));
+    cells.emplace_back(std::clamp(fineCellIndex(0, x), fx_min, fx_max),
+                       std::clamp(fineCellIndex(1, y), fy_min, fy_max));
+  };
+
+  const CUGRNet& base_net = design_->getAllNets()[gr_net->getIndex()];
+  const auto& base_pins = base_net.getPins();
+  for (int p = 0; p < gr_net->getNumPins(); p++) {
+    bool found_ap = false;
+    for (const auto& [pt, ap_layer] :
+         grid_graph_->pinAccessLocations(gr_net, p)) {
+      if (ap_layer <= max_layer_0 && contains_point(pt)) {
+        add_point(pt);
+        found_ap = true;
+      }
+    }
+    if (!found_ap && std::cmp_less(p, base_pins.size())) {
+      for (const BoxOnLayer& shape : base_pins[p].getPinShapes()) {
+        if (shape.getLayerIdx() > max_layer_0) {
+          continue;
+        }
+        const int x0 = std::max(shape.lx(), coarse_box.xMin());
+        const int x1 = std::min(shape.hx(), coarse_box.xMax());
+        const int y0 = std::max(shape.ly(), coarse_box.yMin());
+        const int y1 = std::min(shape.hy(), coarse_box.yMax());
+        if (x0 > x1 || y0 > y1) {
+          continue;
+        }
+        const int c_x0 = std::clamp(fineCellIndex(0, x0), fx_min, fx_max);
+        const int c_x1 = std::clamp(
+            fineCellIndex(0, std::max(x0, x1 - 1)), fx_min, fx_max);
+        const int c_y0 = std::clamp(fineCellIndex(1, y0), fy_min, fy_max);
+        const int c_y1 = std::clamp(
+            fineCellIndex(1, std::max(y0, y1 - 1)), fy_min, fy_max);
+        for (int fx = c_x0; fx <= c_x1; fx++) {
+          for (int fy = c_y0; fy <= c_y1; fy++) {
+            cells.emplace_back(fx, fy);
+          }
+        }
+      }
+    }
+  }
+  utl::sort_and_unique(cells);
+  std::vector<odb::Rect> result;
+  result.reserve(cells.size());
+  for (const auto& [fx, fy] : cells) {
+    result.emplace_back(fine_gridlines_[0][fx],
+                        fine_gridlines_[1][fy],
+                        fine_gridlines_[0][fx + 1],
+                        fine_gridlines_[1][fy + 1]);
+  }
+  return result;
+}
+
+odb::Rect CUGR::finePinBBox(odb::dbNet* db_net,
+                            const odb::Rect& coarse_box) const
+{
+  odb::Rect bbox;
+  bbox.mergeInit();
+  if (!grid_graph_) {
+    return bbox;
+  }
+  const int max_layer = grid_graph_->getNumLayers();
+  for (const odb::Rect& cell :
+       pinFineCellsInBox(db_net, max_layer, coarse_box)) {
+    bbox.merge(cell);
+  }
+  return bbox;
+}
+
+bool CUGR::fineBoxSpansPerpendicular(const int layer_1based,
+                                     const odb::Rect& box) const
+{
+  if (!grid_graph_ || fine_gridlines_[0].size() < 2
+      || fine_gridlines_[1].size() < 2 || box.isInverted()) {
+    return false;
+  }
+  const int layer_0 = layer_1based - 1;
+  if (layer_0 < 0 || layer_0 >= grid_graph_->getNumLayers()) {
+    return false;
+  }
+  const int perp = 1 - grid_graph_->getLayerDirection(layer_0);
+  const int lo = perp == 0 ? box.xMin() : box.yMin();
+  const int hi = perp == 0 ? box.xMax() : box.yMax();
+  return fineCellIndex(perp, std::max(lo, hi - 1)) > fineCellIndex(perp, lo);
+}
+
 void CUGR::updateDbCongestion()
 {
   if (!grid_graph_ || !design_) {
@@ -2555,11 +2954,67 @@ void CUGR::updateDbCongestion()
   const int y_corner = design_->getDieRegion().ly();
   const int x_size = grid_graph_->getXSize();
   const int y_size = grid_graph_->getYSize();
+  odb::dbTech* db_tech = db_->getTech();
+
+  if (isFineGuides()) {
+    const int fine_x_size = static_cast<int>(fine_gridlines_[0].size()) - 1;
+    const int fine_y_size = static_cast<int>(fine_gridlines_[1].size()) - 1;
+    const int fine_step = design_->getFineGridlineSize();
+    db_gcell->addGridPatternX(x_corner, fine_x_size, fine_step);
+    db_gcell->addGridPatternY(y_corner, fine_y_size, fine_step);
+
+    // Precompute coarse->fine ranges for each axis.
+    std::vector<std::pair<int, int>> cx_to_fx(x_size);
+    for (int cx = 0; cx < x_size; cx++) {
+      const int x0 = grid_graph_->getGridline(0, cx);
+      const int x1 = grid_graph_->getGridline(0, cx + 1);
+      cx_to_fx[cx]
+          = {fineCellIndex(0, x0), fineCellIndex(0, std::max(x0, x1 - 1))};
+    }
+    std::vector<std::pair<int, int>> cy_to_fy(y_size);
+    for (int cy = 0; cy < y_size; cy++) {
+      const int y0 = grid_graph_->getGridline(1, cy);
+      const int y1 = grid_graph_->getGridline(1, cy + 1);
+      cy_to_fy[cy]
+          = {fineCellIndex(1, y0), fineCellIndex(1, std::max(y0, y1 - 1))};
+    }
+
+    for (int layer = constants_.min_routing_layer;
+         layer < grid_graph_->getNumLayers();
+         layer++) {
+      odb::dbTechLayer* db_layer = db_tech->findRoutingLayer(layer + 1);
+      if (db_layer == nullptr) {
+        continue;
+      }
+      const bool is_h = grid_graph_->getLayerDirection(layer) == MetalLayer::H;
+      for (int cx = 0; cx < x_size; cx++) {
+        const auto [fx0, fx1] = cx_to_fx[cx];
+        for (int cy = 0; cy < y_size; cy++) {
+          const auto [fy0, fy1] = cy_to_fy[cy];
+          double cap = 0.0;
+          double use = 0.0;
+          gcellCongestion(layer, cx, cy, cap, use);
+          const double split
+              = std::max(1, is_h ? (fy1 - fy0 + 1) : (fx1 - fx0 + 1));
+          const double fine_cap = cap / split;
+          const double fine_use = use / split;
+          for (int fx = fx0; fx <= fx1; fx++) {
+            for (int fy = fy0; fy <= fy1; fy++) {
+              db_gcell->setCapacity(db_layer, fx, fy, fine_cap);
+              db_gcell->setUsage(db_layer, fx, fy, fine_use);
+            }
+          }
+        }
+      }
+    }
+    grid_graph_->clearCongestionDirtyTiles();
+    return;
+  }
+
   const int gridline_size = design_->getGridlineSize();
   db_gcell->addGridPatternX(x_corner, x_size, gridline_size);
   db_gcell->addGridPatternY(y_corner, y_size, gridline_size);
 
-  odb::dbTech* db_tech = db_->getTech();
   // Skip sub-min layers: they hold no routing wire and their 0-capacity edges
   // would otherwise export as fully-blocked cells.
   for (int layer = constants_.min_routing_layer;
@@ -2644,6 +3099,7 @@ void CUGR::updateDbCongestionTiles(const std::vector<odb::Point>& tiles)
   }
   const int x_size = grid_graph_->getXSize();
   const int y_size = grid_graph_->getYSize();
+  const bool fine = isFineGuides();
   odb::dbTech* db_tech = db_->getTech();
   for (int layer = constants_.min_routing_layer;
        layer < grid_graph_->getNumLayers();
@@ -2652,6 +3108,7 @@ void CUGR::updateDbCongestionTiles(const std::vector<odb::Point>& tiles)
     if (db_layer == nullptr) {
       continue;
     }
+    const bool is_h = grid_graph_->getLayerDirection(layer) == MetalLayer::H;
     for (const odb::Point& tile : tiles) {
       const int x = tile.x();
       const int y = tile.y();
@@ -2660,7 +3117,26 @@ void CUGR::updateDbCongestionTiles(const std::vector<odb::Point>& tiles)
       }
       double cap, use;
       gcellCongestion(layer, x, y, cap, use);
-      db_gcell->setUsage(db_layer, x, y, use);
+      if (!fine) {
+        db_gcell->setUsage(db_layer, x, y, use);
+        continue;
+      }
+      const int x0 = grid_graph_->getGridline(0, x);
+      const int x1 = grid_graph_->getGridline(0, x + 1);
+      const int y0 = grid_graph_->getGridline(1, y);
+      const int y1 = grid_graph_->getGridline(1, y + 1);
+      const int fx0 = fineCellIndex(0, x0);
+      const int fx1 = fineCellIndex(0, std::max(x0, x1 - 1));
+      const int fy0 = fineCellIndex(1, y0);
+      const int fy1 = fineCellIndex(1, std::max(y0, y1 - 1));
+      const double split
+          = std::max(1, is_h ? (fy1 - fy0 + 1) : (fx1 - fx0 + 1));
+      const double fine_use = use / split;
+      for (int fx = fx0; fx <= fx1; fx++) {
+        for (int fy = fy0; fy <= fy1; fy++) {
+          db_gcell->setUsage(db_layer, fx, fy, fine_use);
+        }
+      }
     }
   }
 }
@@ -3297,6 +3773,10 @@ bool CUGR::mergeNet(odb::dbNet* preserved_net,
     // keeps its tree, so removeNet still releases that tree's demand.
     return false;
   }
+  // Clone removed_tree before splitting/rerooting so preserved_gr and
+  // removed_gr never alias GRTreeNode pointers (which would otherwise form
+  // cycles if a speculative UnbufferMove rolls back and retries).
+  std::shared_ptr<GRTreeNode> grafted_tree = cloneTree(removed_tree);
   // The trees can overlap where they meet, in wires as well as via columns,
   // and a net pays for each edge once. So once the join is found, release
   // both trees and commit the merged tree as a whole.
@@ -3308,14 +3788,14 @@ bool CUGR::mergeNet(odb::dbNet* preserved_net,
     // The routes overlap in the buffer gcell (connectRouting passes the
     // bridging vias otherwise), but the trees may touch only inside an edge,
     // such as a via stack, which CUGR keeps as one edge.
-    auto [node_a, node_b] = findTreeJoin(preserved_tree, removed_tree);
-    if (!node_a) {
+    auto [node_a, node_b] = findTreeJoin(preserved_tree, grafted_tree);
+    if (!node_a || !node_b) {
       // Linking the roots would add a diagonal or wrong-way edge that
       // commitTree rejects (GRT-1252); let the caller reroute instead.
       return false;
     }
     release_trees();
-    rerootAt(removed_tree, node_b);
+    rerootAt(grafted_tree, node_b);
     node_a->addChild(node_b);
   } else {
     auto dbu_to_tile = [&](int dbu_coord, bool is_x) -> int {
@@ -3348,7 +3828,7 @@ bool CUGR::mergeNet(odb::dbNet* preserved_net,
       points.push_back(std::make_from_tuple<GRPoint>(coord));
     }
     std::shared_ptr<GRTreeNode> node_a = findOrSplitAt(preserved_tree, points);
-    std::shared_ptr<GRTreeNode> node_b = findOrSplitAt(removed_tree, points);
+    std::shared_ptr<GRTreeNode> node_b = findOrSplitAt(grafted_tree, points);
     if (!node_a || !node_b) {
       // The removed tree would be left detached with its demand still
       // committed; let the caller reroute instead.
@@ -3356,8 +3836,8 @@ bool CUGR::mergeNet(odb::dbNet* preserved_net,
     }
     release_trees();
 
-    // 3. Reroot removed_tree at node_b
-    rerootAt(removed_tree, node_b);
+    // 3. Reroot grafted_tree at node_b
+    rerootAt(grafted_tree, node_b);
 
     // 4. DFS to build the connection tree
     std::set<Coord> visited;

@@ -322,6 +322,20 @@ cc_test(
 )
 
 cc_test(
+    name = "TestBonnRouteIssue38",
+    size = "small",
+    srcs = ["cpp/TestBonnRouteIssue38.cpp"],
+    deps = [
+        "//src/grt",
+        "//src/grt:cugr",
+        "//src/odb/src/db",
+        "//src/utl",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "TestOverflow",
     size = "small",
     srcs = ["cpp/TestOverflow.cpp"],

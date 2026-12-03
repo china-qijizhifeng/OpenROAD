@@ -88,6 +88,19 @@ struct BonnRouteParams
   double capacity_blockage_extension = 1.0;
   int capacity_single_tile_layers = 2;
   double capacity_single_tile_margin = 0.25;
+  // Deterministic checkerboard parallelization + L1 A* for single-tile nets.
+  bool capacity_parallel_single_tile = false;
+  // Keep CUGR obstacle deduction for verbose capacity comparison.
+  bool compare_cugr_capacity = false;
+  // Resource sharing early stopping (primal-dual convergence).
+  bool early_stop = false;
+  int min_phases = 25;
+  double stop_max_load = 1.0;
+  double stop_call_ratio = 1.0;
+  double stop_load_tol = 1e-3;
+  int stop_patience = 5;
+  // Guess-and-adapt for the objective bound (Sec. 2.1).
+  bool adapt_objective = false;
   // Oracle on the whole grid graph instead of the expanded net bbox.
   bool full_graph = false;
   // Run CUGR maze rip-up and reroute on nets still on overflowed edges.
@@ -110,10 +123,15 @@ struct BonnRouteParams
   bool concurrent_prices = false;
   // Variant: CUGR gcells of gcell_scale x the default tile (Sec. 2.1 sizes
   // tiles for 50-100 minimum-width wires per layer; OpenROAD's default
-  // tile holds about 10 tracks). The coarse grid is the gcell grid of the
-  // whole flow: it is written to the database for detailed routing, and
-  // guides cover the coarse cells.
+  // tile holds about 10 tracks). When fine_guides is true (or coarse_scale > 1
+  // is set), BonnRoute runs on coarse gcells while guides and dbGCellGrid are
+  // projected onto the standard fine tile grid so DR keeps fast tile sizes.
   int gcell_scale = 1;
+  bool fine_guides = false;
+  // Incremental BonnRoute GR (persistent dual prices on global_route
+  // -end_incremental).
+  bool incremental_bonnroute = true;
+  int incremental_phases = 15;
   // Sec. 2.1: extra space s(n, e) >= 0 per used wire edge, in tracks on the
   // grid {0, extra_space_step, ..., extra_space_max}, with the resources
   // power and yield loss whose use decreases with s (Fig. 1). Their bounds
@@ -140,6 +158,22 @@ struct BonnRouteParams
   const char* profileName() const;
 };
 
+// Persistent dual prices retained across incremental BonnRoute GR calls.
+struct BonnRouteDualState
+{
+  int x_size = 0;
+  int y_size = 0;
+  int num_layers = 0;
+  int min_layer = 0;
+  double epsilon = 1.0;
+  int phases_done = 0;
+  std::vector<double> log_price;
+  double log_objective_price = 0.0;
+  double objective_bound = 1.0;
+  double shift = 0.0;
+  bool valid = false;
+};
+
 class BonnRouteGlobal
 {
  public:
@@ -152,6 +186,12 @@ class BonnRouteGlobal
   // Routes every net; on return each net has a routing tree whose usage is
   // committed to the grid graph.
   void run();
+  // Routes the supplied subset of dirty/relocated nets incrementally using
+  // warm-started dual prices and live grid-graph headroom, updating dual_state.
+  void runIncremental(BonnRouteDualState& dual_state);
+  // Export dual prices after a full run for subsequent incremental calls.
+  BonnRouteDualState exportDualState() const;
+  int phasesDone() const { return phases_done_; }
   // CUGR's capacities (GridGraph::edgeFlatIndex order) before capacity
   // model 1 replaced them; empty for capacity model 0.
   const std::vector<double>& cugrCapacity() const { return cugr_capacity_; }
@@ -320,6 +360,23 @@ class BonnRouteGlobal
                           double& yield) const;
   // Guess-and-adapt of the power / yield bounds (Sec. 2.1).
   void adaptResourceBounds(int done);
+  // Guess-and-adapt of the objective bound (Sec. 2.1).
+  void adaptObjectiveBound(int done, double initial_log_objective);
+  // Compute candidate resource demand directly from candidate.nodes without
+  // allocating a temporary GRTreeNode hierarchy.
+  void computeCandidateDemand(
+      const NetState& state,
+      const Candidate& candidate,
+      Scratch& scratch,
+      std::vector<std::pair<uint32_t, double>>& usage) const;
+  // Early stopping check for resource sharing.
+  bool checkEarlyStop(int done,
+                      int64_t phase_calls,
+                      int num_nets,
+                      double lambda_max,
+                      double& best_lambda_max,
+                      int& plateau_phases,
+                      const char*& reason) const;
   void trimAndExportSpace();
   // ", power load .., yield load .." for the phase reports.
   std::string resourceLoads(int done) const;
@@ -406,8 +463,9 @@ class BonnRouteGlobal
                          double factor) const;
   std::shared_ptr<GRTreeNode> buildTree(const Candidate& candidate) const;
   // Price of a candidate: objective weight * objective + prices * usage.
-  double linearCost(double objective,
-                    const std::vector<std::pair<uint32_t, double>>& usage) const;
+  double linearCost(
+      double objective,
+      const std::vector<std::pair<uint32_t, double>>& usage) const;
   double logCost(const Candidate& candidate) const;
   double linearCost(const Candidate& candidate) const;
   // The usage of an oracle result: its own or that of the known candidate.
@@ -453,10 +511,11 @@ class BonnRouteGlobal
   int num_layers_ = 0;
   double m2_pitch_ = 1.0;
 
-  std::vector<double> capacity_;       // capacity minus background demand
-  std::vector<double> norm_capacity_;  // max(capacity_, min_capacity)
-  std::vector<double> log_price_;      // ln y_r (absolute)
-  std::vector<double> weight_;         // exp(ln y_r - shift_) / norm_cap
+  std::vector<double> capacity_;           // capacity minus background demand
+  std::vector<double> norm_capacity_;      // max(capacity_, min_capacity)
+  std::vector<double> log_price_;          // ln y_r (absolute)
+  std::vector<double> initial_log_price_;  // non-empty in incremental mode
+  std::vector<double> weight_;             // exp(ln y_r - shift_) / norm_cap
   double log_objective_price_ = 0.0;
   double objective_bound_ = 1.0;
   double objective_weight_ = 0.0;  // exp(ln y_obj - shift_) / bound
@@ -479,7 +538,7 @@ class BonnRouteGlobal
   std::array<std::vector<double>, 2> wire_objective_;  // [direction][index]
   std::array<std::vector<double>, 2> edge_length_;     // DBU, [dir][index]
   std::vector<std::vector<PadFlank>> pad_flank_;       // [layer][index]
-  std::vector<std::vector<double>> pad_quotient_;  // [layer][index * kinds]
+  std::vector<std::vector<double>> pad_quotient_;      // [layer][index * kinds]
   // Resources whose log price changed in the current batch.
   std::vector<uint32_t> touched_;
   std::vector<uint32_t> touched_stamp_;
@@ -529,10 +588,13 @@ class BonnRouteGlobal
   std::atomic<int64_t> goal_mismatches_{0};
 
   // Statistics.
+  int phases_done_ = 0;
   int64_t oracle_calls_ = 0;
   int64_t reuses_ = 0;
   int64_t cost_checks_ = 0;
   int64_t cost_mismatches_ = 0;
+  bool incremental_mode_ = false;
+  bool detailed_timing_ = false;
 };
 
 }  // namespace grt
