@@ -140,6 +140,7 @@ void BonnRouteDR::enableIncrementalDiscounts()
     graph_.wire_unit = f;
     for (br::TrackLayer& l : graph_.layers) {
       l.jog_factor *= f;
+      l.jog_factor_low *= f;
     }
     for (br::Cost& c : graph_.via_cost) {
       c *= f;

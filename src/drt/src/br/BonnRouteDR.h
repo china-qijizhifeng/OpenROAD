@@ -67,6 +67,10 @@ struct BonnRouteDRParams
   int via_cost = 4;
   // Jog cost factor (beta of Sec. 4.1).
   int jog_factor = 4;
+  // Per-layer wrong-way jog factor (10x) and via base cost derived from the
+  // number of additional tracks blocked by a k-pitch jog vs. a 2-via bridge
+  // (Ahrens et al., arXiv:2111.06169, Sec. 5.1); 0 keeps the global constants.
+  bool layer_blocked_track_costs = false;
   // Vertex search: jogs cost jog_factor_low (0: off) in GCells whose global
   // routing usage of the layer is at most jog_low_utilization percent of
   // its capacity; jog_factor elsewhere.
@@ -372,6 +376,13 @@ struct BonnRouteDRParams
   // min(offtrack_regenerate, catalogue size) remain. Selection per
   // instance. Needs access_classes.
   bool offtrack_pin_classes = false;
+  // Parallelize buildOffTrackAccess member mapping, legality checking,
+  // selection and reservation setup via deterministic spatial checkerboard
+  // rounds. 0: serial member resolution/reservations (baseline); 1: parallel
+  // checkerboard with incremental FastGrid updates; 2: parallel checkerboard
+  // with batched ShapeGrid reservations + parallel FastGrid rebuild on touched
+  // layers.
+  int offtrack_parallel_setup = 0;
   // M3 statistics (verbose log, results unchanged): circuit classes with
   // one signature component left out, pin-key classes, and the blockage
   // grid lines of both grids.
@@ -1541,7 +1552,7 @@ class BonnRouteDR
   // Distance rules, shape classes and wire types from the drt tech (Sec.
   // 3.1, 3.2), the shape grid (Sec. 3.3), checker (3.4) and fast grid (3.6).
   void buildRoutingSpace();
-  void rebuildFastGrid();
+  void rebuildFastGrid(const std::vector<uint8_t>* layers = nullptr);
   // Shape-grid layer of a drt layer, or -1: track layers, their cuts, and
   // the pin layer and cut directly below the lowest track layer.
   int gridLayer(frLayerNum layer) const;
@@ -1930,6 +1941,9 @@ class BonnRouteDR
   // Routed shapes of a wide class inserted or removed by a partition thread
   // for a net that was not marked wide_shapes (expected: none).
   std::atomic<int64_t> unexpected_wide_updates_{0};
+  bool wide_nets_marked_ = false;
+  bool fast_grid_deferred_ = false;
+  std::atomic<uint64_t> deferred_fast_layers_{0};
   void buildPartitionHalos();
   // Sets NetData::wide_shapes from the net's wire type, pins, reservations
   // and the shapes of its access options (end of setup).

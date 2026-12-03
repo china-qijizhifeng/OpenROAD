@@ -147,6 +147,8 @@ bool BonnRouteDRParams::set(const std::string& name, const double value)
     via_cost = v;
   } else if (name == "jog_factor") {
     jog_factor = std::max(1, v);
+  } else if (name == "layer_blocked_track_costs") {
+    layer_blocked_track_costs = v != 0;
   } else if (name == "ripup_cost") {
     ripup_cost = v;
   } else if (name == "max_ripups") {
@@ -333,6 +335,8 @@ bool BonnRouteDRParams::set(const std::string& name, const double value)
     offtrack_on_track_ties = v != 0;
   } else if (name == "offtrack_pin_classes") {
     offtrack_pin_classes = v != 0;
+  } else if (name == "offtrack_parallel_setup") {
+    offtrack_parallel_setup = std::clamp(v, 0, 2);
   } else if (name == "offtrack_access_stats") {
     offtrack_access_stats = v != 0;
   } else if (name == "offtrack_catalogue_sample") {
@@ -1136,6 +1140,46 @@ void BonnRouteDR::buildRoutingSpace()
   // the count is kept so that searches stop at the same label).
   label_limit_ = static_cast<size_t>(std::max(0, params_.search_label_mb))
                  * (size_t{1} << 20) / 32;
+  if (params_.layer_blocked_track_costs && !wire_types_.empty()) {
+    std::vector<br::Coord> pitches(num_z);
+    std::vector<bool> jogs_allowed(num_z);
+    for (int z = 0; z < num_z; z++) {
+      pitches[z] = std::max(layers_[z].pitch, 1);
+      jogs_allowed[z] = graph_.layers[z].jogs;
+    }
+    const br::BlockedTrackCosts costs = br::computeBlockedTrackCosts(
+        shape_classes_, wire_types_[0], pitches, jogs_allowed);
+    for (int z = 0; z < num_z; z++) {
+      graph_.layers[z].jog_factor = costs.jog_factor[z] * graph_.wire_unit;
+      graph_.layers[z].jog_factor_low
+          = params_.jog_factor_low > 0
+                ? std::min(static_cast<Cost>(params_.jog_factor_low)
+                               * graph_.wire_unit,
+                           graph_.layers[z].jog_factor)
+                : graph_.layers[z].jog_factor;
+    }
+    for (int z = 0; z + 1 < num_z; z++) {
+      graph_.via_cost[z] = costs.via_cost[z] * graph_.wire_unit;
+    }
+    if (params_.verbose) {
+      std::string summary;
+      for (int z = 0; z + 1 < num_z; z++) {
+        summary += fmt::format("{}{}->{}:via={}({:.1f}p,k={}/{},t={}/{})",
+                               z == 0 ? "" : " ",
+                               layers_[z].layer->getName(),
+                               layers_[z + 1].layer->getName(),
+                               costs.via_cost[z],
+                               double(costs.via_cost[z]) / pitches[z],
+                               costs.bridge_crossover_up[z],
+                               costs.bridge_crossover_down[z],
+                               costs.bridge_tracks_lower[z],
+                               costs.bridge_tracks_upper[z]);
+      }
+      logger_->report("BonnRoute DR blocked-track costs: jog_factor={}x; {}",
+                      costs.jog_factor.empty() ? 10 : costs.jog_factor[0],
+                      summary);
+    }
+  }
 }
 
 void BonnRouteDR::buildPartitionHalos()
@@ -1204,6 +1248,7 @@ void BonnRouteDR::markWideNets()
   for (int k = 0; k < static_cast<int>(nets_.size()); k++) {
     nets_[k].wide_shapes = netHasWideShapes(nets_[k]);
   }
+  wide_nets_marked_ = true;
 }
 
 bool BonnRouteDR::netHasWideShapes(const NetData& net) const
@@ -1245,10 +1290,19 @@ bool BonnRouteDR::netHasWideShapes(const NetData& net) const
   }
 }
 
-void BonnRouteDR::rebuildFastGrid()
+void BonnRouteDR::rebuildFastGrid(const std::vector<uint8_t>* layers)
 {
   // Whole tile rows per job: a tile's run lists are written by one thread.
-  const std::vector<std::array<int, 3>> jobs = fast_builder_.rebuildJobs();
+  std::vector<std::array<int, 3>> jobs = fast_builder_.rebuildJobs();
+  if (layers != nullptr) {
+    std::erase_if(jobs, [layers](const std::array<int, 3>& job) {
+      return job[0] < 0 || job[0] >= static_cast<int>(layers->size())
+             || (*layers)[job[0]] == 0;
+    });
+  }
+  if (jobs.empty()) {
+    return;
+  }
   const int threads = std::max(1, router_cfg_->MAX_THREADS);
   // Vertex data first; jog bits read both tracks of a pair.
 #pragma omp parallel for num_threads(threads) schedule(dynamic, 1)
@@ -1322,7 +1376,8 @@ bool BonnRouteDR::usable(const size_t v,
 {
   // The net's wire type (Sec. 3.2); its own shapes are ignored.
   const int type = net >= 0 ? nets_[net].wire_type : 0;
-  if (type < fast_types_ && grid_.level(v, kind, type) == br::kLegal) {
+  if (!fast_grid_deferred_ && type < fast_types_
+      && grid_.level(v, kind, type) == br::kLegal) {
     return true;
   }
   int z, i, j;
@@ -1366,21 +1421,40 @@ void BonnRouteDR::changeShape(const RShape& shape,
       inconsistent_updates_++;
     }
     // Sec. 5.1: the halo of a net without wide shapes covers narrow classes.
-    if (local != nullptr && owner >= 0 && !nets_[owner].wide_shapes
-        && shape_classes_.wide(cls)) {
+    if (local != nullptr && wide_nets_marked_ && owner >= 0
+        && !nets_[owner].wide_shapes && shape_classes_.wide(cls)) {
       unexpected_wide_updates_++;
     }
     // Sec. 3.6: the fast grid follows every change of the shape grid of
     // the track layers and their cuts, incrementally.
     if (update_fast_grid && layer < track_grid_layers_) {
-      const br::PlacedShape placed{r, cls, 3};
-      const br::RipupLevel level = shape_grid_.level(type, owner);
-      if (insert) {
-        fast_builder_.shapeInserted(layer, placed, level);
-      } else if (pending != nullptr) {
-        fast_builder_.shapeRemoved(layer, placed, level, *pending);
+      if (insert && fast_grid_deferred_) {
+        uint64_t mask = 0;
+        if (layer % 2 == 0) {
+          const int z = layer / 2;
+          if (z < 64) {
+            mask |= uint64_t{1} << z;
+          }
+        } else {
+          const int z = (layer - 1) / 2;
+          if (z < 64) {
+            mask |= uint64_t{1} << z;
+          }
+          if (z > 0 && z - 1 < 64) {
+            mask |= uint64_t{1} << (z - 1);
+          }
+        }
+        deferred_fast_layers_.fetch_or(mask, std::memory_order_relaxed);
       } else {
-        fast_builder_.shapeRemoved(layer, placed, level);
+        const br::PlacedShape placed{r, cls, 3};
+        const br::RipupLevel level = shape_grid_.level(type, owner);
+        if (insert) {
+          fast_builder_.shapeInserted(layer, placed, level);
+        } else if (pending != nullptr) {
+          fast_builder_.shapeRemoved(layer, placed, level, *pending);
+        } else {
+          fast_builder_.shapeRemoved(layer, placed, level);
+        }
       }
     }
   };
@@ -1803,12 +1877,21 @@ void BonnRouteDR::buildAccess(NetData& net)
           for (const OutWire& w : opt.wires) {
             opt.route.push_back({info.fr, {w.end.x(), w.end.y()}});
           }
-          opt.cost = (via_def != nullptr
-                          ? (z > 0 ? graph_.via_cost[z - 1]
-                                   : static_cast<Cost>(params_.via_cost)
-                                         * info.pitch * unit())
-                          : 0)
-                     + (static_cast<Cost>(params_.jog_factor) * jog + run
+          const Cost via_c
+              = via_def != nullptr
+                    ? (z > 0 ? graph_.via_cost[z - 1]
+                             : (params_.layer_blocked_track_costs
+                                        && !graph_.via_cost.empty()
+                                    ? graph_.via_cost[0]
+                                    : static_cast<Cost>(params_.via_cost)
+                                          * info.pitch * unit()))
+                    : 0;
+          const Cost jog_c
+              = params_.layer_blocked_track_costs
+                    ? l.jog_factor * jog
+                    : static_cast<Cost>(params_.jog_factor) * jog * unit();
+          opt.cost = via_c + jog_c
+                     + (run
                         + (a.preferred ? 0
                                        : static_cast<Cost>(params_.pin_cost)
                                              * info.pitch))
@@ -3419,7 +3502,10 @@ void BonnRouteDR::offTrackCatalogue(const int net,
       snap_out(layer.obstacles, 0);
       // The on-track cost model: non-preferred wire costs the jog factor.
       // (Theorem 3.2 is checked with such axis weights as well.)
-      const int64_t jog = std::max(1, params_.jog_factor);
+      const int64_t jog
+          = params_.layer_blocked_track_costs
+                ? std::max<int64_t>(1, graph_.layers[z].jog_factor / unit())
+                : std::max(1, params_.jog_factor);
       layer.cost_x = layers_[z].horizontal ? 1 : jog;
       layer.cost_y = layers_[z].horizontal ? jog : 1;
     }
@@ -3641,8 +3727,11 @@ void BonnRouteDR::offTrackCatalogue(const int net,
         opt.vias.push_back({def, toPoint(a.p)});
         const int lz = z_of_fr_[lower];
         cost += lz >= 0 ? graph_.via_cost[lz]
-                        : static_cast<Cost>(params_.via_cost) * layers_[0].pitch
-                              * unit();
+                        : (params_.layer_blocked_track_costs
+                                   && !graph_.via_cost.empty()
+                               ? graph_.via_cost[0]
+                               : static_cast<Cost>(params_.via_cost)
+                                     * layers_[0].pitch * unit());
         continue;
       }
       if (a.p == b.p) {
@@ -3652,7 +3741,10 @@ void BonnRouteDR::offTrackCatalogue(const int net,
       opt.wires.push_back({a.layer, toPoint(a.p), toPoint(b.p)});
       const Cost len = std::abs(a.p.x - b.p.x) + std::abs(a.p.y - b.p.y);
       const bool preferred = (a.p.y == b.p.y) == layers_[z].horizontal;
-      cost += len * (preferred ? 1 : params_.jog_factor) * unit();
+      cost += preferred ? len * unit()
+                        : (params_.layer_blocked_track_costs
+                               ? len * graph_.layers[z].jog_factor
+                               : len * params_.jog_factor * unit());
     }
     if (from_aps && prefer_chosen_access_point && !opt.route.empty()) {
       for (const AccessSource& a : aps) {
@@ -4196,32 +4288,44 @@ void BonnRouteDR::buildOffTrackAccess(const std::vector<char>& pre_skip)
     }
     return false;
   };
-  auto reserve = [&](NetData& net, Term& term, const int primary) {
+  auto reserve_to = [&](NetData& net,
+                        Term& term,
+                        const int primary,
+                        AccessStats& st,
+                        Worker* local) {
     term.primary = primary;
     accessShapes(term.options[primary], term.reservation);
-    setReservation(term, net.id, true);
-    stats.primaries++;
+    setReservation(term, net.id, true, local);
+    st.primaries++;
   };
+  auto reserve = [&](NetData& net, Term& term, const int primary) {
+    reserve_to(net, term, primary, stats, nullptr);
+  };
+  auto reserve_fallback_to
+      = [&](NetData& net, Term& term, AccessStats& st, Worker* local) {
+          // The previous access stubs: the first conflict-free one.
+          st.fallback++;
+          for (size_t o = 0; o < term.options.size(); o++) {
+            std::vector<RShape> shapes;
+            accessShapes(term.options[o], shapes);
+            if (std::ranges::any_of(shapes, [&](const RShape& shape) {
+                  return shapeConflicts(shape, net.id);
+                })) {
+              continue;
+            }
+            reserve_to(net, term, static_cast<int>(o), st, local);
+            break;
+          }
+        };
   auto reserve_fallback = [&](NetData& net, Term& term) {
-    // The previous access stubs: the first conflict-free one.
-    stats.fallback++;
-    for (size_t o = 0; o < term.options.size(); o++) {
-      std::vector<RShape> shapes;
-      accessShapes(term.options[o], shapes);
-      if (std::ranges::any_of(shapes, [&](const RShape& shape) {
-            return shapeConflicts(shape, net.id);
-          })) {
-        continue;
-      }
-      reserve(net, term, static_cast<int>(o));
-      break;
-    }
+    reserve_fallback_to(net, term, stats, nullptr);
   };
   // Solves the pins against the current routing space: options that are
   // illegal now are kept in the catalogue (they may become feasible) but
   // cannot be primary.
-  auto solve = [&](std::vector<std::vector<AccessOption>>& cats,
-                   const std::vector<int>& nets) {
+  auto solve_with = [&](std::vector<std::vector<AccessOption>>& cats,
+                        const std::vector<int>& nets,
+                        AccessStats& st) {
     const int n = static_cast<int>(cats.size());
     std::vector<std::vector<AccessOption>> legal(n);
     std::vector<std::vector<int>> index(n);
@@ -4235,86 +4339,98 @@ void BonnRouteDR::buildOffTrackAccess(const std::vector<char>& pre_skip)
       }
       ptrs.push_back(&legal[p]);
     }
-    std::vector<int> choice = choosePrimaries(ptrs, nets, stats);
+    std::vector<int> choice = choosePrimaries(ptrs, nets, st);
     for (int p = 0; p < n; p++) {
       choice[p] = choice[p] >= 0 ? index[p][choice[p]] : -1;
     }
     return choice;
   };
+  auto solve = [&](std::vector<std::vector<AccessOption>>& cats,
+                   const std::vector<int>& nets) {
+    return solve_with(cats, nets, stats);
+  };
   // offtrack_algorithm3_fallback: an instance whose selection leaves a pin
   // with a catalogue unassigned tries Algorithm 3 catalogues (equal costs,
   // other equal-cost paths) and keeps them if they assign more pins.
+  auto algorithm3_fallback_with
+      = [&](const InstanceAccess& ia,
+            std::vector<std::vector<AccessOption>>& cats,
+            std::vector<int>& choice,
+            const std::vector<int>& nets,
+            AccessStats& st) {
+          // The Algorithm 3 fallback belongs to the Hanan grid;
+          // offtrack_complete_selection adds the variants of
+          // br::selectionCompletionVariants. The first selection that assigns
+          // every pin with a catalogue is kept, else the one assigning the most
+          // pins when that is more than now (br::bestSelectionAttempt).
+          const bool fallback = params_.offtrack_algorithm3_fallback
+                                && params_.offtrack_hanan_grid;
+          const std::vector<br::CatalogueVariant> variants
+              = br::selectionCompletionVariants(
+                  fallback, params_.offtrack_complete_selection, 2);
+          if (variants.empty()) {
+            return;
+          }
+          const int n = static_cast<int>(cats.size());
+          int assigned = 0;
+          int with_catalogue = 0;
+          for (int p = 0; p < n; p++) {
+            assigned += choice[p] >= 0;
+            with_catalogue += !cats[p].empty();
+          }
+          if (assigned >= with_catalogue) {
+            return;
+          }
+          st.fallback_instances++;
+          struct Attempt
+          {
+            std::vector<std::vector<AccessOption>> catalogues;
+            std::vector<int> choice;
+          };
+          std::vector<Attempt> attempts;
+          std::vector<int> attempt_assigned;
+          for (const br::CatalogueVariant& variant : variants) {
+            Attempt& attempt = attempts.emplace_back();
+            attempt.catalogues.resize(n);
+            for (int p = 0; p < n; p++) {
+              const auto [net, t] = ia.terms[p];
+              offTrackCatalogue(net,
+                                nets_[net].terms[t],
+                                nullptr,
+                                attempt.catalogues[p],
+                                st,
+                                variant);
+            }
+            attempt.choice = solve_with(attempt.catalogues, nets, st);
+            attempt_assigned.push_back(static_cast<int>(std::ranges::count_if(
+                attempt.choice, [](const int c) { return c >= 0; })));
+            if (attempt_assigned.back() >= with_catalogue) {
+              break;
+            }
+          }
+          const int kept = br::bestSelectionAttempt(
+              with_catalogue, assigned, attempt_assigned);
+          if (kept >= 0) {
+            cats = std::move(attempts[kept].catalogues);
+            choice = std::move(attempts[kept].choice);
+            assigned = attempt_assigned[kept];
+            st.completion_kept[std::min<size_t>(
+                kept, st.completion_kept.size() - 1)]++;
+            if (variants[kept] == br::CatalogueVariant{.algorithm3 = true}) {
+              st.fallback_improved++;
+            }
+          }
+          if (assigned >= with_catalogue) {
+            st.completion_complete++;
+          } else {
+            st.completion_incomplete++;
+          }
+        };
   auto algorithm3_fallback = [&](const InstanceAccess& ia,
                                  std::vector<std::vector<AccessOption>>& cats,
                                  std::vector<int>& choice,
                                  const std::vector<int>& nets) {
-    // The Algorithm 3 fallback belongs to the Hanan grid;
-    // offtrack_complete_selection adds the variants of
-    // br::selectionCompletionVariants. The first selection that assigns
-    // every pin with a catalogue is kept, else the one assigning the most
-    // pins when that is more than now (br::bestSelectionAttempt).
-    const bool fallback
-        = params_.offtrack_algorithm3_fallback && params_.offtrack_hanan_grid;
-    const std::vector<br::CatalogueVariant> variants
-        = br::selectionCompletionVariants(
-            fallback, params_.offtrack_complete_selection, 2);
-    if (variants.empty()) {
-      return;
-    }
-    const int n = static_cast<int>(cats.size());
-    int assigned = 0;
-    int with_catalogue = 0;
-    for (int p = 0; p < n; p++) {
-      assigned += choice[p] >= 0;
-      with_catalogue += !cats[p].empty();
-    }
-    if (assigned >= with_catalogue) {
-      return;
-    }
-    stats.fallback_instances++;
-    struct Attempt
-    {
-      std::vector<std::vector<AccessOption>> catalogues;
-      std::vector<int> choice;
-    };
-    std::vector<Attempt> attempts;
-    std::vector<int> attempt_assigned;
-    for (const br::CatalogueVariant& variant : variants) {
-      Attempt& attempt = attempts.emplace_back();
-      attempt.catalogues.resize(n);
-      for (int p = 0; p < n; p++) {
-        const auto [net, t] = ia.terms[p];
-        offTrackCatalogue(net,
-                          nets_[net].terms[t],
-                          nullptr,
-                          attempt.catalogues[p],
-                          stats,
-                          variant);
-      }
-      attempt.choice = solve(attempt.catalogues, nets);
-      attempt_assigned.push_back(static_cast<int>(std::ranges::count_if(
-          attempt.choice, [](const int c) { return c >= 0; })));
-      if (attempt_assigned.back() >= with_catalogue) {
-        break;
-      }
-    }
-    const int kept
-        = br::bestSelectionAttempt(with_catalogue, assigned, attempt_assigned);
-    if (kept >= 0) {
-      cats = std::move(attempts[kept].catalogues);
-      choice = std::move(attempts[kept].choice);
-      assigned = attempt_assigned[kept];
-      stats.completion_kept[std::min<size_t>(
-          kept, stats.completion_kept.size() - 1)]++;
-      if (variants[kept] == br::CatalogueVariant{.algorithm3 = true}) {
-        stats.fallback_improved++;
-      }
-    }
-    if (assigned >= with_catalogue) {
-      stats.completion_complete++;
-    } else {
-      stats.completion_incomplete++;
-    }
+    algorithm3_fallback_with(ia, cats, choice, nets, stats);
   };
   // D10 pin keys (also for the M3 statistics): per access pin, the inputs
   // of its own catalogue search that are equal between instances of a
@@ -4340,7 +4456,9 @@ void BonnRouteDR::buildOffTrackAccess(const std::vector<char>& pre_skip)
     key.addValue(environment ? 1 : 0);
     key.addValue(params_.offtrack_radius);
     key.addValue(params_.max_access_options);
-    key.addValue(params_.jog_factor);
+    key.addValue(params_.layer_blocked_track_costs && !graph_.layers.empty()
+                     ? graph_.layers[0].jog_factor / unit()
+                     : params_.jog_factor);
     key.addValue(params_.pin_cost);
     key.addPin(ia.pin_index[p], 1);
     odb::Rect box = ia.inst->getBBox();
@@ -4447,6 +4565,164 @@ void BonnRouteDR::buildOffTrackAccess(const std::vector<char>& pre_skip)
     phases.classification += phase_timer.elapsed();
     phase_timer.reset();
   }
+  struct MemberData
+  {
+    std::vector<std::vector<AccessOption>> catalogues;
+    std::vector<int> choice;
+    bool is_rep = false;
+  };
+  auto resolve_and_reserve_parallel = [&](std::vector<MemberData>& members) {
+    // Compute inclusive tile footprint per instance covering its bbox, all
+    // prepared access options/stubs, fallback search radius and read+write
+    // rule reaches (plus one tile for jog-edge pairs at tile borders).
+    std::vector<std::array<int, 4>> tile_boxes(instances.size());
+    std::vector<int> spans(instances.size(), 0);
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 64)
+    for (int k = 0; k < static_cast<int>(instances.size()); k++) {
+      const InstanceAccess& ia = instances[k];
+      odb::Rect box = ia.inst->getBBox();
+      int max_z = std::min(1, num_z - 1);
+      auto merge_opt = [&](const AccessOption& opt) {
+        max_z = std::max(max_z, opt.z);
+        for (const OutWire& w : opt.wires) {
+          box.merge(odb::Rect(w.begin, w.begin));
+          box.merge(odb::Rect(w.end, w.end));
+        }
+        for (const OutVia& v : opt.vias) {
+          box.merge(odb::Rect(v.point, v.point));
+        }
+      };
+      for (const std::vector<AccessOption>& cat : members[k].catalogues) {
+        for (const AccessOption& opt : cat) {
+          merge_opt(opt);
+        }
+      }
+      for (const auto& [net_id, t] : ia.terms) {
+        for (const AccessOption& opt : nets_[net_id].terms[t].options) {
+          merge_opt(opt);
+        }
+      }
+      int64_t access_need = 0;
+      for (int g = 0; g < shape_classes_.numLayers(); g++) {
+        if (g >= track_grid_layers_ || g <= 2 * max_z + 1) {
+          access_need = std::max(access_need, need_by_grid_layer_[g]);
+        }
+      }
+      frCoord layer_pitch = max_pitch;
+      for (int z = 0; z <= std::min(max_z + 1, num_z - 1); z++) {
+        layer_pitch = std::max(layer_pitch, layers_[z].pitch);
+      }
+      const int64_t reach_dbu
+          = static_cast<int64_t>(params_.offtrack_radius + 5) * layer_pitch
+            + 2 * max_tau + 2 * access_need + layer_pitch;
+      const frCoord bloat = static_cast<frCoord>(std::min<int64_t>(
+          reach_dbu, std::numeric_limits<frCoord>::max() / 4));
+      box.bloat(bloat, box);
+      const int tx0 = std::max(0, tileX(box.xMin()) - 1);
+      const int ty0 = std::max(0, tileY(box.yMin()) - 1);
+      const int tx1 = std::min(tiles_x_ - 1, tileX(box.xMax()) + 1);
+      const int ty1 = std::min(tiles_y_ - 1, tileY(box.yMax()) + 1);
+      tile_boxes[k] = {tx0, ty0, tx1, ty1};
+      spans[k] = std::max(tx1 - tx0 + 1, ty1 - ty0 + 1);
+    }
+    int block_size = 6;
+    if (!spans.empty()) {
+      std::ranges::sort(spans);
+      const int p90 = spans[spans.size() * 9 / 10];
+      block_size = std::max(4, (2 * p90 + 1) & ~1);
+    }
+    const br::CheckerboardPlan plan
+        = br::buildCheckerboardPlan(tile_boxes, block_size);
+    const bool defer_fast_grid = params_.offtrack_parallel_setup == 2;
+    if (defer_fast_grid) {
+      fast_grid_deferred_ = true;
+      deferred_fast_layers_.store(0, std::memory_order_relaxed);
+    }
+    auto process_instance = [&](const int k, AccessStats& st, Worker* local) {
+      const InstanceAccess& ia = instances[k];
+      MemberData& md = members[k];
+      const int n = static_cast<int>(ia.terms.size());
+      std::vector<int> nets;
+      nets.reserve(n);
+      for (const auto& [net, t] : ia.terms) {
+        nets.push_back(net);
+      }
+      std::vector<std::vector<AccessOption>>& cats = md.catalogues;
+      std::vector<int> choice = md.choice;
+      bool reuse = true;
+      for (int p = 0; p < n && reuse; p++) {
+        reuse = choice[p] < 0
+                    ? cats[p].empty()
+                    : optionLegal(cats[p][choice[p]], nets[p], nullptr);
+      }
+      if (reuse) {
+        st.class_reused += pin_classes || !md.is_rep;
+      } else {
+        st.reselected++;
+        choice = solve_with(cats, nets, st);
+      }
+      algorithm3_fallback_with(ia, cats, choice, nets, st);
+      for (int p = 0; p < n; p++) {
+        const auto [net_id, t] = ia.terms[p];
+        NetData& net = nets_[net_id];
+        Term& term = net.terms[t];
+        if (cats[p].empty()) {
+          reserve_fallback_to(net, term, st, local);
+          continue;
+        }
+        keepStubs(term, cats[p]);
+        if (choice[p] >= 0) {
+          reserve_to(net, term, choice[p], st, local);
+        }
+      }
+      md = MemberData();
+    };
+    utl::Timer res_timer;
+    for (const auto& round : plan.rounds) {
+      std::vector<AccessStats> bin_stats(round.size());
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 1)
+      for (int b = 0; b < static_cast<int>(round.size()); b++) {
+        Worker& worker = workers_[omp_get_thread_num()];
+        for (const int k : round[b]) {
+          process_instance(k, bin_stats[b], &worker);
+        }
+      }
+      for (const AccessStats& bs : bin_stats) {
+        stats.add(bs);
+      }
+    }
+    for (const int k : plan.remainder) {
+      process_instance(k, stats, nullptr);
+    }
+    if (defer_fast_grid) {
+      fast_grid_deferred_ = false;
+      const uint64_t mask
+          = deferred_fast_layers_.load(std::memory_order_relaxed);
+      std::vector<uint8_t> touched(graph_.numLayers(), 0);
+      for (int z = 0; z < graph_.numLayers() && z < 64; z++) {
+        if ((mask & (uint64_t{1} << z)) != 0) {
+          touched[z] = 1;
+        }
+      }
+      rebuildFastGrid(&touched);
+    }
+    phases.member_reservations += res_timer.elapsed();
+    if (params_.verbose) {
+      size_t total_bins = 0;
+      for (const auto& r : plan.rounds) {
+        total_bins += r.size();
+      }
+      logger_->report(
+          "BonnRoute off-track parallel setup (mode {}): block={} tiles, {} "
+          "rounds ({} bins), {} serial remainder; {:.2f}s.",
+          params_.offtrack_parallel_setup,
+          block_size,
+          plan.rounds.size(),
+          total_bins,
+          plan.remainder.size(),
+          res_timer.elapsed());
+    }
+  };
   if (pin_classes) {
     // Catalogue of each pin class at its first pin, in that pin's own
     // surroundings (fixed shapes and pins), in parallel.
@@ -4470,11 +4746,6 @@ void BonnRouteDR::buildOffTrackAccess(const std::vector<char>& pre_skip)
     // Per instance, in parallel and before any reservation: each pin maps
     // its class catalogue and keeps the paths legal here (or generates its
     // own catalogue), then the instance's conflict-free selection.
-    struct MemberData
-    {
-      std::vector<std::vector<AccessOption>> catalogues;
-      std::vector<int> choice;
-    };
     std::vector<MemberData> members(instances.size());
     std::vector<AccessStats> member_stats(instances.size());
     const int sample = params_.offtrack_catalogue_sample;
@@ -4579,21 +4850,221 @@ void BonnRouteDR::buildOffTrackAccess(const std::vector<char>& pre_skip)
     }
     phases.member_mapping = phase_timer.elapsed();
     phase_timer.reset();
-    // In instance order: keep the selection where its primary paths are
-    // legal against the reservations of earlier instances, else re-solve;
-    // reserve.
+    if (params_.offtrack_parallel_setup > 0) {
+      resolve_and_reserve_parallel(members);
+    } else {
+      // In instance order: keep the selection where its primary paths are
+      // legal against the reservations of earlier instances, else re-solve;
+      // reserve.
+      for (int k = 0; k < static_cast<int>(instances.size()); k++) {
+        const InstanceAccess& ia = instances[k];
+        MemberData& md = members[k];
+        const int n = static_cast<int>(ia.terms.size());
+        std::vector<int> nets;
+        for (const auto& [net, t] : ia.terms) {
+          nets.push_back(net);
+        }
+        std::vector<std::vector<AccessOption>>& cats = md.catalogues;
+        std::vector<int> choice = md.choice;
+        step_timer.reset();
+        bool reuse = true;
+        for (int p = 0; p < n && reuse; p++) {
+          reuse = choice[p] < 0
+                      ? cats[p].empty()
+                      : optionLegal(cats[p][choice[p]], nets[p], nullptr);
+        }
+        phases.member_legality += step_timer.elapsed();
+        if (reuse) {
+          stats.class_reused++;
+        } else {
+          step_timer.reset();
+          stats.reselected++;
+          choice = solve(cats, nets);
+          phases.member_solve += step_timer.elapsed();
+        }
+        step_timer.reset();
+        algorithm3_fallback(ia, cats, choice, nets);
+        for (int p = 0; p < n; p++) {
+          const auto [net_id, t] = ia.terms[p];
+          NetData& net = nets_[net_id];
+          Term& term = net.terms[t];
+          if (cats[p].empty()) {
+            reserve_fallback(net, term);
+            continue;
+          }
+          keepStubs(term, cats[p]);
+          if (choice[p] >= 0) {
+            reserve(net, term, choice[p]);
+          }
+        }
+        phases.member_reservations += step_timer.elapsed();
+        md = MemberData();
+      }
+    }
+  } else if (params_.offtrack_parallel_setup > 0) {
+    // Parallelize circuit-class member mapping, fixed-shape legality check,
+    // initial conflict-free selection and checkerboard reservations.
+    std::vector<MemberData> members(instances.size());
+    std::vector<AccessStats> member_stats(instances.size());
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 16)
     for (int k = 0; k < static_cast<int>(instances.size()); k++) {
       const InstanceAccess& ia = instances[k];
+      const int rep = representative[ia.cls];
+      const ClassData& cd = classes[ia.cls];
       MemberData& md = members[k];
+      AccessStats& ms = member_stats[k];
+      md.is_rep = k == rep;
       const int n = static_cast<int>(ia.terms.size());
+      const br::Isometry m = ia.place.compose(instances[rep].place.inverse());
+      md.catalogues.resize(n);
       std::vector<int> nets;
+      nets.reserve(n);
       for (const auto& [net, t] : ia.terms) {
         nets.push_back(net);
       }
-      std::vector<std::vector<AccessOption>>& cats = md.catalogues;
-      std::vector<int> choice = md.choice;
+      bool mapped = true;
+      for (int p = 0; p < n; p++) {
+        const auto [net, t] = ia.terms[p];
+        if (k == rep) {
+          md.catalogues[p] = cd.catalogues[p];
+          continue;
+        }
+        std::vector<AccessSource> member_aps;
+        accessSources(nets_[net].terms[t], member_aps);
+        for (const AccessOption& opt : cd.catalogues[p]) {
+          AccessOption mo;
+          if (!map_option(opt, m, member_aps, mo)) {
+            mapped = false;
+            break;
+          }
+          md.catalogues[p].push_back(std::move(mo));
+        }
+        if (!mapped) {
+          break;
+        }
+      }
+      if (!mapped) {
+        ms.mapping_failed++;
+        for (int p = 0; p < n; p++) {
+          const auto [net, t] = ia.terms[p];
+          md.catalogues[p].clear();
+          offTrackCatalogue(
+              net, nets_[net].terms[t], nullptr, md.catalogues[p], ms);
+        }
+      }
+      md.choice = mapped ? cd.choice : std::vector<int>(n, -1);
+      bool reuse = mapped;
+      if (mapped && k != rep) {
+        for (int p = 0; p < n; p++) {
+          const bool any_legal
+              = md.catalogues[p].empty()
+                || std::ranges::any_of(
+                    md.catalogues[p], [&](const AccessOption& o) {
+                      return optionLegal(o, nets[p], nullptr);
+                    });
+          if (any_legal) {
+            continue;
+          }
+          const auto [net, t] = ia.terms[p];
+          md.catalogues[p].clear();
+          offTrackCatalogue(
+              net, nets_[net].terms[t], nullptr, md.catalogues[p], ms);
+          ms.member_regenerated++;
+          reuse = false;
+        }
+      }
+      for (int p = 0; p < n && reuse; p++) {
+        reuse = md.choice[p] < 0
+                    ? md.catalogues[p].empty()
+                    : optionLegal(
+                          md.catalogues[p][md.choice[p]], nets[p], nullptr);
+      }
+      if (!reuse) {
+        md.choice = solve_with(md.catalogues, nets, ms);
+      }
+    }
+    for (const AccessStats& s : member_stats) {
+      stats.add(s);
+    }
+    phases.member_mapping = phase_timer.elapsed();
+    phase_timer.reset();
+    resolve_and_reserve_parallel(members);
+  } else {
+    for (int k = 0; k < static_cast<int>(instances.size()); k++) {
+      const InstanceAccess& ia = instances[k];
+      const int rep = representative[ia.cls];
+      const ClassData& cd = classes[ia.cls];
+      const int n = static_cast<int>(ia.terms.size());
+      const br::Isometry m = ia.place.compose(instances[rep].place.inverse());
+      std::vector<std::vector<AccessOption>> cats(n);
+      // One net per pin, complete before mapping: solve() and the legality
+      // checks below index nets by pin, also after a failed mapping.
+      std::vector<int> nets;
+      nets.reserve(n);
+      for (const auto& [net, t] : ia.terms) {
+        nets.push_back(net);
+      }
+      bool mapped = true;
       step_timer.reset();
-      bool reuse = true;
+      for (int p = 0; p < n; p++) {
+        const auto [net, t] = ia.terms[p];
+        if (k == rep) {
+          cats[p] = cd.catalogues[p];
+          continue;
+        }
+        std::vector<AccessSource> member_aps;
+        accessSources(nets_[net].terms[t], member_aps);
+        for (const AccessOption& opt : cd.catalogues[p]) {
+          AccessOption mo;
+          if (!map_option(opt, m, member_aps, mo)) {
+            mapped = false;
+            break;
+          }
+          cats[p].push_back(std::move(mo));
+        }
+        if (!mapped) {
+          break;
+        }
+      }
+      phases.member_mapping += step_timer.elapsed();
+      if (!mapped) {
+        // Equal signatures with unequal track positions outside the window or
+        // a mapped start that is not an access point (other via); generate
+        // this instance's catalogues directly.
+        stats.mapping_failed++;
+        step_timer.reset();
+        for (int p = 0; p < n; p++) {
+          const auto [net, t] = ia.terms[p];
+          offTrackCatalogue(net, nets_[net].terms[t], nullptr, cats[p], stats);
+        }
+        phases.member_catalogues += step_timer.elapsed();
+      }
+      std::vector<int> choice = mapped ? cd.choice : std::vector<int>(n, -1);
+      bool reuse = mapped;
+      if (mapped && k != rep) {
+        // Shapes outside the signature area can make mapped paths illegal at
+        // this member; a pin left without a legal path gets its own
+        // catalogue.
+        for (int p = 0; p < n; p++) {
+          step_timer.reset();
+          const bool any_legal
+              = cats[p].empty()
+                || std::ranges::any_of(cats[p], [&](const AccessOption& o) {
+                     return optionLegal(o, nets[p], nullptr);
+                   });
+          phases.member_legality += step_timer.elapsed();
+          if (any_legal) {
+            continue;
+          }
+          step_timer.reset();
+          const auto [net, t] = ia.terms[p];
+          offTrackCatalogue(net, nets_[net].terms[t], nullptr, cats[p], stats);
+          stats.member_regenerated++;
+          reuse = false;
+          phases.member_catalogues += step_timer.elapsed();
+        }
+      }
+      step_timer.reset();
       for (int p = 0; p < n && reuse; p++) {
         reuse = choice[p] < 0
                     ? cats[p].empty()
@@ -4601,7 +5072,7 @@ void BonnRouteDR::buildOffTrackAccess(const std::vector<char>& pre_skip)
       }
       phases.member_legality += step_timer.elapsed();
       if (reuse) {
-        stats.class_reused++;
+        stats.class_reused += k != rep;
       } else {
         step_timer.reset();
         stats.reselected++;
@@ -4624,114 +5095,7 @@ void BonnRouteDR::buildOffTrackAccess(const std::vector<char>& pre_skip)
         }
       }
       phases.member_reservations += step_timer.elapsed();
-      md = MemberData();
     }
-  }
-  for (int k = 0; k < static_cast<int>(instances.size()) && !pin_classes;
-       k++) {
-    const InstanceAccess& ia = instances[k];
-    const int rep = representative[ia.cls];
-    const ClassData& cd = classes[ia.cls];
-    const int n = static_cast<int>(ia.terms.size());
-    const br::Isometry m = ia.place.compose(instances[rep].place.inverse());
-    std::vector<std::vector<AccessOption>> cats(n);
-    // One net per pin, complete before mapping: solve() and the legality
-    // checks below index nets by pin, also after a failed mapping.
-    std::vector<int> nets;
-    nets.reserve(n);
-    for (const auto& [net, t] : ia.terms) {
-      nets.push_back(net);
-    }
-    bool mapped = true;
-    step_timer.reset();
-    for (int p = 0; p < n; p++) {
-      const auto [net, t] = ia.terms[p];
-      if (k == rep) {
-        cats[p] = cd.catalogues[p];
-        continue;
-      }
-      std::vector<AccessSource> member_aps;
-      accessSources(nets_[net].terms[t], member_aps);
-      for (const AccessOption& opt : cd.catalogues[p]) {
-        AccessOption mo;
-        if (!map_option(opt, m, member_aps, mo)) {
-          mapped = false;
-          break;
-        }
-        cats[p].push_back(std::move(mo));
-      }
-      if (!mapped) {
-        break;
-      }
-    }
-    phases.member_mapping += step_timer.elapsed();
-    if (!mapped) {
-      // Equal signatures with unequal track positions outside the window or
-      // a mapped start that is not an access point (other via); generate
-      // this instance's catalogues directly.
-      stats.mapping_failed++;
-      step_timer.reset();
-      for (int p = 0; p < n; p++) {
-        const auto [net, t] = ia.terms[p];
-        offTrackCatalogue(net, nets_[net].terms[t], nullptr, cats[p], stats);
-      }
-      phases.member_catalogues += step_timer.elapsed();
-    }
-    std::vector<int> choice = mapped ? cd.choice : std::vector<int>(n, -1);
-    bool reuse = mapped;
-    if (mapped && k != rep) {
-      // Shapes outside the signature area can make mapped paths illegal at
-      // this member; a pin left without a legal path gets its own
-      // catalogue.
-      for (int p = 0; p < n; p++) {
-        step_timer.reset();
-        const bool any_legal
-            = cats[p].empty()
-              || std::ranges::any_of(cats[p], [&](const AccessOption& o) {
-                   return optionLegal(o, nets[p], nullptr);
-                 });
-        phases.member_legality += step_timer.elapsed();
-        if (any_legal) {
-          continue;
-        }
-        step_timer.reset();
-        const auto [net, t] = ia.terms[p];
-        offTrackCatalogue(net, nets_[net].terms[t], nullptr, cats[p], stats);
-        stats.member_regenerated++;
-        reuse = false;
-        phases.member_catalogues += step_timer.elapsed();
-      }
-    }
-    step_timer.reset();
-    for (int p = 0; p < n && reuse; p++) {
-      reuse = choice[p] < 0 ? cats[p].empty()
-                            : optionLegal(cats[p][choice[p]], nets[p], nullptr);
-    }
-    phases.member_legality += step_timer.elapsed();
-    if (reuse) {
-      stats.class_reused += k != rep;
-    } else {
-      step_timer.reset();
-      stats.reselected++;
-      choice = solve(cats, nets);
-      phases.member_solve += step_timer.elapsed();
-    }
-    step_timer.reset();
-    algorithm3_fallback(ia, cats, choice, nets);
-    for (int p = 0; p < n; p++) {
-      const auto [net_id, t] = ia.terms[p];
-      NetData& net = nets_[net_id];
-      Term& term = net.terms[t];
-      if (cats[p].empty()) {
-        reserve_fallback(net, term);
-        continue;
-      }
-      keepStubs(term, cats[p]);
-      if (choice[p] >= 0) {
-        reserve(net, term, choice[p]);
-      }
-    }
-    phases.member_reservations += step_timer.elapsed();
   }
   phases.members = phase_timer.elapsed();
   phase_timer.reset();
@@ -11081,7 +11445,9 @@ void BonnRouteDR::main()
     buildSpreadTiles();
   }
   if (params_.jog_factor_low > 0
-      && params_.jog_factor_low < params_.jog_factor) {
+      && std::ranges::any_of(graph_.layers, [](const br::TrackLayer& l) {
+           return l.jog_factor_low < l.jog_factor;
+         })) {
     buildJogTiles();
     if (params_.verbose) {
       logger_->report(
@@ -11090,7 +11456,9 @@ void BonnRouteDR::main()
           params_.jog_factor_low,
           jog_low_tile_count_,
           params_.jog_low_utilization,
-          params_.jog_factor);
+          graph_.layers.empty() ? params_.jog_factor
+                                : static_cast<int>(graph_.layers[0].jog_factor
+                                                   / graph_.wire_unit));
     }
   }
   phases.spreading = lap();

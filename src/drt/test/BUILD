@@ -105,6 +105,13 @@ cc_test(
 )
 
 cc_test(
+    name = "bonnroute_blocked_track_cost_test",
+    size = "small",
+    srcs = ["BonnRouteBlockedTrackCostTest.cpp"],
+    deps = ["//src/drt:bonnroute_core"],
+)
+
+cc_test(
     name = "bonnroute_shape_grid_test",
     size = "small",
     srcs = [
