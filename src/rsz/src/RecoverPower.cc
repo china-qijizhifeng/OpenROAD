@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -38,6 +40,22 @@ using std::vector;
 
 using utl::RSZ;
 
+namespace {
+
+constexpr size_t kMaxPowerBatchSize = 64;
+
+bool isPowerSlackAcceptable(const sta::Slack worst_slack_before,
+                            const sta::Slack worst_slack_after)
+{
+  const float worst_slack_percent = fabs(
+      (worst_slack_before - worst_slack_after) / worst_slack_before * 100);
+  return (worst_slack_percent < 0.0001
+          || (worst_slack_before > 0
+              && worst_slack_after / worst_slack_before > 0.5));
+}
+
+}  // namespace
+
 RecoverPower::RecoverPower(Resizer* resizer)
     : resizer_(resizer), bad_vertices_(resizer->graph_)
 {
@@ -52,28 +70,198 @@ void RecoverPower::init()
   initial_design_area_ = resizer_->computeDesignArea();
 }
 
+bool RecoverPower::tryCommitSingleMove(const PowerBatchItem& item,
+                                       const size_t total_ends,
+                                       const sta::Slack worst_slack_before,
+                                       int& failed_move_threshold,
+                                       bool& stop_requested)
+{
+  constexpr int digits = 3;
+  resizer_->journalBegin();
+  if (!resizer_->replaceCell(
+          item.move.drvr_inst, item.move.target_cell, true)) {
+    resizer_->journalCommit();
+    return false;
+  }
+
+  estimate_parasitics_->updateParasitics();
+  sta_->findRequireds();
+  const sta::Slack end_slack_after = sta_->slack(item.end, max_);
+  sta::Slack worst_slack_after;
+  sta::Vertex* worst_vertex = nullptr;
+  sta_->worstSlack(max_, worst_slack_after, worst_vertex);
+
+  const bool better
+      = isPowerSlackAcceptable(worst_slack_before, worst_slack_after);
+
+  debugPrint(logger_,
+             RSZ,
+             "recover_power",
+             2,
+             "slack = {} worst_slack = {} better = {}",
+             sta::delayAsString(end_slack_after, digits, sta_),
+             sta::delayAsString(worst_slack_after, digits, sta_),
+             better ? "save" : "");
+
+  if (better) {
+    failed_move_threshold = 0;
+    resizer_->journalCommit();
+    resize_count_++;
+    debugPrint(logger_,
+               RSZ,
+               "recover_power",
+               2,
+               "{}/{} Resize for power Slack change {} -> {}",
+               item.end_index,
+               total_ends,
+               sta::delayAsString(worst_slack_before, digits, sta_),
+               sta::delayAsString(worst_slack_after, digits, sta_));
+    if (resizer_->overMaxArea()) {
+      stop_requested = true;
+    }
+    return true;
+  }
+
+  // Save the vertex to avoid trying it again.
+  bad_vertices_.insert(item.move.drvr_vertex);
+  // Undo the change here.
+  ++failed_move_threshold;
+  if (failed_move_threshold > failed_move_threshold_limit_) {
+    logger_->info(RSZ,
+                  142,
+                  "{} successive tries yielded negative slack. Ending "
+                  "power recovery",
+                  failed_move_threshold_limit_);
+    resizer_->journalCommit();
+    resize_count_++;
+    stop_requested = true;
+    return false;
+  }
+  resizer_->journalRestore();
+  debugPrint(logger_,
+             RSZ,
+             "recover_power",
+             2,
+             "{}/{} Undo resize for power Slack change {} -> {}",
+             item.end_index,
+             total_ends,
+             sta::delayAsString(worst_slack_before, digits, sta_),
+             sta::delayAsString(worst_slack_after, digits, sta_));
+  return false;
+}
+
+bool RecoverPower::commitPowerBatch(const std::vector<PowerBatchItem>& batch,
+                                    const size_t start,
+                                    const size_t count,
+                                    const size_t total_ends,
+                                    const sta::Slack worst_slack_before,
+                                    int& failed_move_threshold,
+                                    bool& stop_requested)
+{
+  if (count == 0 || stop_requested) {
+    return true;
+  }
+  if (count == 1) {
+    return tryCommitSingleMove(batch[start],
+                               total_ends,
+                               worst_slack_before,
+                               failed_move_threshold,
+                               stop_requested);
+  }
+
+  constexpr int digits = 3;
+  // Apply all non-conflicting downsizes in one ECO transaction and refresh
+  // parasitics + required times once for the entire batch.
+  resizer_->journalBegin();
+  int applied_count = 0;
+  for (size_t i = 0; i < count; i++) {
+    const PowerBatchItem& item = batch[start + i];
+    if (resizer_->replaceCell(
+            item.move.drvr_inst, item.move.target_cell, true)) {
+      applied_count++;
+    }
+  }
+
+  if (applied_count == 0) {
+    resizer_->journalCommit();
+    return true;
+  }
+
+  estimate_parasitics_->updateParasitics();
+  sta_->findRequireds();
+  sta::Slack worst_slack_after;
+  sta::Vertex* worst_vertex = nullptr;
+  sta_->worstSlack(max_, worst_slack_after, worst_vertex);
+
+  const bool better
+      = isPowerSlackAcceptable(worst_slack_before, worst_slack_after);
+
+  if (better && !resizer_->overMaxArea()) {
+    failed_move_threshold = 0;
+    resizer_->journalCommit();
+    resize_count_ += applied_count;
+    debugPrint(logger_,
+               RSZ,
+               "recover_power",
+               2,
+               "Batch resize {} instances Slack change {} -> {}",
+               applied_count,
+               sta::delayAsString(worst_slack_before, digits, sta_),
+               sta::delayAsString(worst_slack_after, digits, sta_));
+    return true;
+  }
+
+  // Roll back the batch once and bisect recursively so only offending
+  // downsizes are isolated and rejected in O(log B) STA refreshes.
+  resizer_->journalRestore();
+  const size_t half = count / 2;
+  commitPowerBatch(batch,
+                   start,
+                   half,
+                   total_ends,
+                   worst_slack_before,
+                   failed_move_threshold,
+                   stop_requested);
+  commitPowerBatch(batch,
+                   start + half,
+                   count - half,
+                   total_ends,
+                   worst_slack_before,
+                   failed_move_threshold,
+                   stop_requested);
+  return false;
+}
+
 bool RecoverPower::recoverPower(const float recover_power_percent, bool verbose)
 {
   bool recovered = false;
   init();
-  constexpr int digits = 3;
   resize_count_ = 0;
 
-  // Sort failing endpoints by slack.
+  // Sort candidate endpoints by slack (cache slack once instead of querying
+  // STA on every sort comparison).
   sta::VertexSet& endpoints = sta_->endpoints();
-  sta::VertexSeq ends_with_slack;
+  std::vector<std::pair<sta::Vertex*, sta::Slack>> ends_with_slacks;
+  ends_with_slacks.reserve(endpoints.size());
   for (sta::Vertex* end : endpoints) {
     const sta::Slack end_slack = sta_->slack(end, max_);
     if (end_slack > setup_slack_margin_
         && end_slack < setup_slack_max_margin_) {
-      ends_with_slack.push_back(end);
+      ends_with_slacks.emplace_back(end, end_slack);
     }
   }
 
-  std::ranges::sort(ends_with_slack,
-                    [this](sta::Vertex* end1, sta::Vertex* end2) {
-                      return sta_->slack(end1, max_) > sta_->slack(end2, max_);
+  std::ranges::sort(ends_with_slacks,
+                    [](const std::pair<sta::Vertex*, sta::Slack>& lhs,
+                       const std::pair<sta::Vertex*, sta::Slack>& rhs) {
+                      return lhs.second > rhs.second;
                     });
+
+  sta::VertexSeq ends_with_slack;
+  ends_with_slack.reserve(ends_with_slacks.size());
+  for (const auto& [end, slack] : ends_with_slacks) {
+    ends_with_slack.push_back(end);
+  }
 
   debugPrint(logger_,
              RSZ,
@@ -102,99 +290,108 @@ bool RecoverPower::recoverPower(const float recover_power_percent, bool verbose)
 
   int end_index = 0;
   int failed_move_threshold = 0;
+  bool stop_requested = false;
   est::IncrementalParasiticsGuard guard(estimate_parasitics_);
-  for (sta::Vertex* end : ends_with_slack) {
-    resizer_->journalBegin();
-    const sta::Slack end_slack_before = sta_->slack(end, max_);
-    sta::Slack worst_slack_after;
-    //=====================================================================
-    // Just a counter to know when to break out
-    end_index++;
-    debugPrint(logger_,
-               RSZ,
-               "recover_power",
-               2,
-               "Doing {} / {}",
-               end_index,
-               max_end_count);
-    if (verbose || end_index == 1) {
-      printProgress(end_index, false, false);
-    }
 
-    if (end_index > max_end_count) {
-      resizer_->journalEnd();
+  std::vector<PowerBatchItem> batch;
+  std::unordered_set<const sta::Instance*> batch_insts;
+  std::unordered_set<sta::Vertex*> batch_drvr_vertices;
+  std::unordered_set<sta::Vertex*> batch_path_vertices;
+  size_t current_batch_limit = 16;
+
+  size_t idx = 0;
+  while (idx < ends_with_slack.size() && !stop_requested) {
+    if (end_index >= max_end_count) {
+      end_index++;
       break;
     }
-    //=====================================================================
-    sta::Path* end_path = sta_->vertexWorstSlackPath(end, max_);
-    sta::Vertex* const changed = recoverPower(end_path, end_slack_before);
-    if (changed) {
-      estimate_parasitics_->updateParasitics();
-      sta_->findRequireds();
-      const sta::Slack end_slack_after = sta_->slack(end, max_);
 
-      sta_->worstSlack(max_, worst_slack_after, worst_vertex);
+    batch.clear();
+    batch_insts.clear();
+    batch_drvr_vertices.clear();
+    batch_path_vertices.clear();
 
-      const float worst_slack_percent = fabs(
-          (worst_slack_before - worst_slack_after) / worst_slack_before * 100);
-      const bool better
-          = (worst_slack_percent < 0.0001
-             || (worst_slack_before > 0
-                 && worst_slack_after / worst_slack_before > 0.5));
+    while (idx < ends_with_slack.size() && end_index < max_end_count
+           && batch.size() < current_batch_limit) {
+      const int next_end_index = end_index + 1;
+      if (verbose && !batch.empty() && next_end_index % print_interval_ == 0) {
+        break;
+      }
 
+      sta::Vertex* end = ends_with_slack[idx];
+      const sta::Slack end_slack_before = sta_->slack(end, max_);
+      sta::Path* end_path = sta_->vertexWorstSlackPath(end, max_);
+      std::optional<DownsizeCandidate> cand
+          = findDownsizeCandidate(end_path, end_slack_before);
+      if (!cand.has_value()) {
+        idx++;
+        end_index++;
+        debugPrint(logger_,
+                   RSZ,
+                   "recover_power",
+                   2,
+                   "Doing {} / {}",
+                   end_index,
+                   max_end_count);
+        if (verbose || end_index == 1) {
+          printProgress(end_index, false, false);
+        }
+        continue;
+      }
+
+      // Avoid selecting two downsizes on the same instance or along the same
+      // critical path in one batch; global setup slack is verified on commit
+      // with binary-split rollback if any shared off-path constraint tightens.
+      bool conflicts = batch_insts.contains(cand->drvr_inst)
+                       || batch_path_vertices.contains(cand->drvr_vertex);
+      if (!conflicts) {
+        for (sta::Vertex* v : cand->path_vertices) {
+          if (batch_drvr_vertices.contains(v)) {
+            conflicts = true;
+            break;
+          }
+        }
+      }
+      if (conflicts) {
+        break;
+      }
+
+      idx++;
+      end_index++;
       debugPrint(logger_,
                  RSZ,
                  "recover_power",
                  2,
-                 "slack = {} worst_slack = {} better = {}",
-                 sta::delayAsString(end_slack_after, digits, sta_),
-                 sta::delayAsString(worst_slack_after, digits, sta_),
-                 better ? "save" : "");
-
-      if (better) {
-        failed_move_threshold = 0;
-        resizer_->journalEnd();
-        resize_count_++;
-        debugPrint(logger_,
-                   RSZ,
-                   "recover_power",
-                   2,
-                   "{}/{} Resize for power Slack change {} -> {}",
-                   end_index,
-                   ends_with_slack.size(),
-                   sta::delayAsString(worst_slack_before, digits, sta_),
-                   sta::delayAsString(worst_slack_after, digits, sta_));
-        if (resizer_->overMaxArea()) {
-          break;
-        }
-      } else {
-        // Save the vertex to avoid trying it again.
-        bad_vertices_.insert(changed);
-        // Undo the change here.
-        ++failed_move_threshold;
-        if (failed_move_threshold > failed_move_threshold_limit_) {
-          logger_->info(RSZ,
-                        142,
-                        "{} successive tries yielded negative slack. Ending "
-                        "power recovery",
-                        failed_move_threshold_limit_);
-          resizer_->journalEnd();
-          resize_count_++;
-          break;
-        }
-        resizer_->journalRestore();
-        debugPrint(logger_,
-                   RSZ,
-                   "recover_power",
-                   2,
-                   "{}/{} Undo resize for power Slack change {} -> {}",
-                   end_index,
-                   ends_with_slack.size(),
-                   sta::delayAsString(worst_slack_before, digits, sta_),
-                   sta::delayAsString(worst_slack_after, digits, sta_));
+                 "Doing {} / {}",
+                 end_index,
+                 max_end_count);
+      if (verbose || end_index == 1) {
+        printProgress(end_index, false, false);
       }
+      batch_insts.insert(cand->drvr_inst);
+      batch_drvr_vertices.insert(cand->drvr_vertex);
+      for (sta::Vertex* v : cand->path_vertices) {
+        batch_path_vertices.insert(v);
+      }
+      batch.push_back(PowerBatchItem{end, end_index, std::move(*cand)});
+    }
+
+    if (batch.empty()) {
+      continue;
+    }
+
+    const bool batch_accepted = commitPowerBatch(batch,
+                                                 0,
+                                                 batch.size(),
+                                                 ends_with_slack.size(),
+                                                 worst_slack_before,
+                                                 failed_move_threshold,
+                                                 stop_requested);
+    if (batch_accepted) {
+      current_batch_limit = std::min(
+          kMaxPowerBatchSize, std::max<size_t>(1, current_batch_limit * 2));
     } else {
-      resizer_->journalEnd();
+      current_batch_limit = std::max<size_t>(1, current_batch_limit / 2);
     }
   }
 
@@ -242,12 +439,14 @@ sta::Vertex* RecoverPower::recoverPower(const sta::Pin* end_pin)
   return drvr_vertex;
 }
 
-// This is the main routine for recovering power.
-sta::Vertex* RecoverPower::recoverPower(const sta::Path* path,
-                                        const sta::Slack path_slack)
+std::optional<RecoverPower::DownsizeCandidate>
+RecoverPower::findDownsizeCandidate(const sta::Path* path,
+                                    const sta::Slack path_slack)
 {
+  if (path == nullptr) {
+    return std::nullopt;
+  }
   sta::PathExpanded expanded(path, sta_);
-  sta::Vertex* changed = nullptr;
 
   if (expanded.size() > 1) {
     const int path_length = expanded.size();
@@ -257,14 +456,14 @@ sta::Vertex* RecoverPower::recoverPower(const sta::Path* path,
     const int lib_ap = path->scene(sta_)->libertyIndex(path->minMax(sta_));
     // Find load delay for each gate in the path.
     for (int i = start_index; i < path_length; i++) {
-      const sta::Path* path = expanded.path(i);
-      const sta::Vertex* path_vertex = path->vertex(sta_);
-      const sta::Pin* path_pin = path->pin(sta_);
+      const sta::Path* path_step = expanded.path(i);
+      const sta::Vertex* path_vertex = path_step->vertex(sta_);
+      const sta::Pin* path_pin = path_step->pin(sta_);
       if (i > 0 && path_vertex->isDriver(network_)
           && !network_->isTopLevelPort(path_pin)) {
-        const sta::TimingArc* prev_arc = path->prevArc(sta_);
+        const sta::TimingArc* prev_arc = path_step->prevArc(sta_);
         const sta::TimingArc* corner_arc = prev_arc->sceneArc(lib_ap);
-        const sta::Edge* prev_edge = path->prevEdge(sta_);
+        const sta::Edge* prev_edge = path_step->prevEdge(sta_);
         const sta::Delay load_delay
             = graph_->arcDelay(prev_edge, prev_arc, dcalc_ap_index)
               // Remove intrinsic delay to find load dependent delay.
@@ -285,7 +484,6 @@ sta::Vertex* RecoverPower::recoverPower(const sta::Path* path,
     // too many cells.
     std::ranges::sort(
         load_delays,
-
         [](const pair<int, sta::Delay>& pair1,
            const pair<int, sta::Delay>& pair2) {
           return pair1.second > pair2.second
@@ -296,6 +494,14 @@ sta::Vertex* RecoverPower::recoverPower(const sta::Path* path,
       sta::Vertex* drvr_vertex = drvr_path->vertex(sta_);
       // If we already tried this vertex and got a worse result, skip it.
       if (bad_vertices_.contains(drvr_vertex)) {
+        continue;
+      }
+      // Pre-screen with the driver's own worst setup slack across all fanout
+      // paths so shared critical drivers are not blindly downsized and rolled
+      // back.
+      const sta::Slack drvr_slack
+          = std::min(path_slack, sta_->slack(drvr_vertex, max_));
+      if (drvr_slack <= setup_slack_margin_) {
         continue;
       }
       const sta::Pin* drvr_pin = drvr_vertex->pin();
@@ -311,20 +517,41 @@ sta::Vertex* RecoverPower::recoverPower(const sta::Path* path,
                  network_->pathName(drvr_pin),
                  drvr_cell ? drvr_cell->name() : "none",
                  fanout);
-      if (downsizeDrvr(drvr_path, drvr_index, &expanded, true, path_slack)) {
-        changed = drvr_vertex;
-        break;
+      std::optional<DownsizeCandidate> candidate = findDownsizeDrvr(
+          drvr_path, drvr_index, &expanded, true, drvr_slack);
+      if (candidate.has_value()) {
+        candidate->drvr_vertex = drvr_vertex;
+        candidate->path_vertices.reserve(path_length - start_index);
+        for (int i = start_index; i < path_length; i++) {
+          candidate->path_vertices.push_back(expanded.path(i)->vertex(sta_));
+        }
+        return candidate;
       }
     }
   }
-  return changed;
+  return std::nullopt;
 }
 
-bool RecoverPower::downsizeDrvr(const sta::Path* drvr_path,
-                                const int drvr_index,
-                                sta::PathExpanded* expanded,
-                                const bool only_same_size_swap,
-                                const sta::Slack path_slack)
+// This is the main routine for recovering power.
+sta::Vertex* RecoverPower::recoverPower(const sta::Path* path,
+                                        const sta::Slack path_slack)
+{
+  const std::optional<DownsizeCandidate> candidate
+      = findDownsizeCandidate(path, path_slack);
+  if (candidate.has_value()
+      && resizer_->replaceCell(
+          candidate->drvr_inst, candidate->target_cell, true)) {
+    return candidate->drvr_vertex;
+  }
+  return nullptr;
+}
+
+std::optional<RecoverPower::DownsizeCandidate> RecoverPower::findDownsizeDrvr(
+    const sta::Path* drvr_path,
+    const int drvr_index,
+    sta::PathExpanded* expanded,
+    const bool only_same_size_swap,
+    const sta::Slack path_slack)
 {
   const sta::Pin* drvr_pin = drvr_path->pin(this);
   sta::Instance* drvr = network_->instance(drvr_pin);
@@ -333,7 +560,7 @@ bool RecoverPower::downsizeDrvr(const sta::Path* drvr_path,
   const sta::TimingArc* in_arc = drvr_path->prevArc(sta_);
   const sta::LibertyPort* in_port = in_arc ? in_arc->from() : nullptr;
   if (in_port == nullptr) {
-    return false;
+    return std::nullopt;
   }
   if (!resizer_->dontTouch(drvr)) {
     float prev_drive = 0.0;
@@ -373,11 +600,23 @@ bool RecoverPower::downsizeDrvr(const sta::Path* drvr_path,
                  network_->pathName(drvr_pin),
                  drvr_port->libertyCell()->name(),
                  downsize->name());
-      if (resizer_->replaceCell(drvr, downsize, true)) {
-        // Counted by the caller only if the move is kept (journalEnd).
-        return true;
-      }
+      return DownsizeCandidate{nullptr, drvr, downsize, {}};
     }
+  }
+  return std::nullopt;
+}
+
+bool RecoverPower::downsizeDrvr(const sta::Path* drvr_path,
+                                const int drvr_index,
+                                sta::PathExpanded* expanded,
+                                const bool only_same_size_swap,
+                                const sta::Slack path_slack)
+{
+  const std::optional<DownsizeCandidate> candidate = findDownsizeDrvr(
+      drvr_path, drvr_index, expanded, only_same_size_swap, path_slack);
+  if (candidate.has_value()) {
+    return resizer_->replaceCell(
+        candidate->drvr_inst, candidate->target_cell, true);
   }
   return false;
 }

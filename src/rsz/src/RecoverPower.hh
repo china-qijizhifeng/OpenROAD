@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "db_sta/dbNetwork.hh"
@@ -43,8 +44,42 @@ class RecoverPower : public sta::dbStaState
   sta::Vertex* recoverPower(const sta::Pin* end_pin);
 
  private:
+  struct DownsizeCandidate
+  {
+    sta::Vertex* drvr_vertex = nullptr;
+    sta::Instance* drvr_inst = nullptr;
+    const sta::LibertyCell* target_cell = nullptr;
+    sta::VertexSeq path_vertices;
+  };
+
+  struct PowerBatchItem
+  {
+    sta::Vertex* end = nullptr;
+    int end_index = 0;
+    DownsizeCandidate move;
+  };
+
   void init();
   sta::Vertex* recoverPower(const sta::Path* path, sta::Slack path_slack);
+  std::optional<DownsizeCandidate> findDownsizeCandidate(const sta::Path* path,
+                                                         sta::Slack path_slack);
+  std::optional<DownsizeCandidate> findDownsizeDrvr(const sta::Path* drvr_path,
+                                                    int drvr_index,
+                                                    sta::PathExpanded* expanded,
+                                                    bool only_same_size_swap,
+                                                    sta::Slack path_slack);
+  bool tryCommitSingleMove(const PowerBatchItem& item,
+                           size_t total_ends,
+                           sta::Slack worst_slack_before,
+                           int& failed_move_threshold,
+                           bool& stop_requested);
+  bool commitPowerBatch(const std::vector<PowerBatchItem>& batch,
+                        size_t start,
+                        size_t count,
+                        size_t total_ends,
+                        sta::Slack worst_slack_before,
+                        int& failed_move_threshold,
+                        bool& stop_requested);
   bool meetsSizeCriteria(const sta::LibertyCell* cell,
                          const sta::LibertyCell* candidate,
                          bool match_size);

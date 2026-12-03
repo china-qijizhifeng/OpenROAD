@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 
 #include "BufferedNet.hh"
@@ -90,8 +91,16 @@ class RepairDesign : sta::dbStaState
   void findBufferSizes();
   bool performGainBuffering(sta::Net* net,
                             const sta::Pin* drvr_pin,
-                            int max_fanout);
+                            int max_fanout,
+                            std::vector<sta::Vertex*>* deferred_boundary
+                            = nullptr);
   void performEarlySizingRound(int& repaired_net_count);
+  bool canExceedMaxWireLength(const sta::Net* net,
+                              const sta::Pin* drvr_pin,
+                              int max_length) const;
+  void markUpstreamDriversDirty(
+      const sta::Pin* drvr_pin,
+      std::unordered_set<const sta::Vertex*>& dirty_drvrs) const;
 
   void checkDriverArcSlew(const sta::Scene* corner,
                           const sta::Instance* inst,
@@ -112,7 +121,9 @@ class RepairDesign : sta::dbStaState
                     int& slew_violations,
                     int& cap_violations,
                     int& fanout_violations,
-                    int& length_violations);
+                    int& length_violations,
+                    std::unordered_set<const sta::Vertex*>* dirty_drvrs
+                    = nullptr);
 
   void repairNet(sta::Net* net,
                  const sta::Pin* drvr_pin,
@@ -129,7 +140,8 @@ class RepairDesign : sta::dbStaState
                  int& slew_violations,
                  int& cap_violations,
                  int& fanout_violations,
-                 int& length_violations);
+                 int& length_violations,
+                 std::unordered_set<const sta::Vertex*>* dirty_drvrs = nullptr);
   bool needRepairCap(const sta::Pin* drvr_pin,
                      int& cap_violations,
                      float& max_cap,

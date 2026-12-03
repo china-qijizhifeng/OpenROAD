@@ -3471,6 +3471,7 @@ void Resizer::findResizeSlacks1()
   // the net pins and min'ing the slack.
   net_slack_map_.clear();
   const sta::VertexSeq& drvrs = sta_->levelizedDrvrVertices();
+  net_slack_map_.reserve(drvrs.size());
   for (int i = drvrs.size() - 1; i >= 0; i--) {
     sta::Vertex* drvr = drvrs[i];
     // Skip loadless drivers, whose required times may be unset.
@@ -3495,29 +3496,43 @@ void Resizer::findResizeSlacks1()
 
 sta::NetSeq Resizer::resizeWorstSlackNets()
 {
-  // Find the nets with the worst slack.
-  sta::NetSeq nets;
-  for (auto pair : net_slack_map_) {
-    nets.push_back(pair.first);
+  // Precompute (slack, dbNet id) once to avoid O(N log N) hash/map lookups
+  // and dbNetwork casts inside the sort comparator.
+  struct NetSlackEntry
+  {
+    const sta::Net* net;
+    sta::Slack slack;
+    uint32_t db_id;
+  };
+  std::vector<NetSlackEntry> entries;
+  entries.reserve(net_slack_map_.size());
+  for (const auto& [net, slack] : net_slack_map_) {
+    entries.push_back(
+        NetSlackEntry{net, slack, db_network_->staToDb(net)->getId()});
   }
-  // We are manually breaking ties to enforce stability, so use std::sort since
-  // there is no need to pay the cost for stable sorting here
-  std::ranges::sort(nets, [this](const sta::Net* net1, const sta::Net* net2) {
-    auto slack1 = resizeNetSlack(net1);
-    auto slack2 = resizeNetSlack(net2);
-    if (slack1 != slack2) {
-      return slack1 < slack2;
+
+  auto entry_less = [](const NetSlackEntry& lhs, const NetSlackEntry& rhs) {
+    if (lhs.slack != rhs.slack) {
+      return lhs.slack < rhs.slack;
     }
+    return lhs.db_id < rhs.db_id;
+  };
 
-    // In the event of a tie use ID to keep the sort stable.
-    auto dbnet1 = db_network_->staToDb(net1);
-    auto dbnet2 = db_network_->staToDb(net2);
-    return dbnet1->getId() < dbnet2->getId();
-  });
+  const size_t nworst_nets = static_cast<size_t>(
+      std::ceil(entries.size() * worst_slack_nets_percent_ / 100.0));
+  if (entries.size() > nworst_nets) {
+    std::nth_element(entries.begin(),
+                     entries.begin() + static_cast<std::ptrdiff_t>(nworst_nets),
+                     entries.end(),
+                     entry_less);
+    entries.resize(nworst_nets);
+  }
+  std::ranges::sort(entries, entry_less);
 
-  int nworst_nets = std::ceil(nets.size() * worst_slack_nets_percent_ / 100.0);
-  if (nets.size() > nworst_nets) {
-    nets.resize(nworst_nets);
+  sta::NetSeq nets;
+  nets.reserve(entries.size());
+  for (const NetSlackEntry& entry : entries) {
+    nets.push_back(entry.net);
   }
   return nets;
 }
@@ -6753,6 +6768,14 @@ void Resizer::journalEnd()
   if (!odb::dbDatabase::ecoEmpty(block_)) {
     updateIncrementalTiming(estimate_parasitics_, sta_);
   }
+  odb::dbDatabase::commitEco(block_);
+  RepairSetupProfiler::journalEnd(false);
+}
+
+void Resizer::journalCommit()
+{
+  const ProfileScope scope("journal");
+  debugPrint(logger_, RSZ, "journal", 1, "journal commit");
   odb::dbDatabase::commitEco(block_);
   RepairSetupProfiler::journalEnd(false);
 }

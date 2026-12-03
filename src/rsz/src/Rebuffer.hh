@@ -147,7 +147,8 @@ class Rebuffer : public sta::dbStaState
   BufferedNetPtr stripTreeBuffers(const BufferedNetPtr& tree);
   BufferedNetPtr resteiner(const BufferedNetPtr& tree);
   BufferedNetPtr bufferForTiming(const BufferedNetPtr& tree,
-                                 bool allow_topology_rewrite = true);
+                                 bool allow_topology_rewrite = true,
+                                 bool* topology_rewritten = nullptr);
   BufferedNetPtr recoverArea(const BufferedNetPtr& root,
                              FixedDelay slack_target,
                              float alpha);
@@ -276,7 +277,9 @@ class Rebuffer : public sta::dbStaState
                                                 int max_plans);
   std::vector<RankedOption> bufferForTimingTopK(const BufferedNetPtr& tree,
                                                 bool allow_topology_rewrite,
-                                                int max_plans);
+                                                int max_plans,
+                                                bool* topology_rewritten
+                                                = nullptr);
   // The max_plans best area-recovered options of root that meet
   // slack_target, else the one with the best slack.
   std::vector<RankedOption> recoverAreaTopK(const BufferedNetPtr& root,

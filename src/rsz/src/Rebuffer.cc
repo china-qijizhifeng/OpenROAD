@@ -893,8 +893,12 @@ static std::optional<int> findWireLayer(BnetPtr node)
 std::vector<Rebuffer::RankedOption> Rebuffer::bufferForTimingTopK(
     const BnetPtr& tree,
     bool allow_topology_rewrite,
-    int max_plans)
+    int max_plans,
+    bool* topology_rewritten)
 {
+  if (topology_rewritten != nullptr) {
+    *topology_rewritten = false;
+  }
   sta::LibertyPort* strong_driver;
   {
     sta::LibertyPort* dummy;
@@ -1066,6 +1070,9 @@ std::vector<Rebuffer::RankedOption> Rebuffer::bufferForTimingTopK(
                 junc = attemptTopologyRewrite(node, *li, *ri, best_cap);
                 if (junc) {
                   rewrote = true;
+                  if (topology_rewritten != nullptr) {
+                    *topology_rewritten = true;
+                  }
                 }
               }
 
@@ -1354,10 +1361,11 @@ std::vector<Rebuffer::RankedOption> Rebuffer::selectTimingOptions(
 
 // Find initial timing-optimized buffering choice over the provided tree.
 BnetPtr Rebuffer::bufferForTiming(const BnetPtr& tree,
-                                  bool allow_topology_rewrite)
+                                  bool allow_topology_rewrite,
+                                  bool* topology_rewritten)
 {
-  const std::vector<RankedOption> top_options
-      = bufferForTimingTopK(tree, allow_topology_rewrite, 1);
+  const std::vector<RankedOption> top_options = bufferForTimingTopK(
+      tree, allow_topology_rewrite, 1, topology_rewritten);
   if (top_options.empty()) {
     return nullptr;
   }
@@ -3091,6 +3099,8 @@ void Rebuffer::fullyRebuffer(sta::Pin* user_pin)
   driver_resize_count_ = 0;
   size_ra_runtime_ = 0;
   size_eval_runtime_ = 0;
+  bool any_modified = false;
+  sta::Level last_req_level = std::numeric_limits<sta::Level>::max();
 
   for (auto iter = 0; iter < filtered_pins.size(); iter++) {
     printProgress(iter, false, false, filtered_pins.size() - iter);
@@ -3105,10 +3115,12 @@ void Rebuffer::fullyRebuffer(sta::Pin* user_pin)
     }
 
     sta::Vertex* drvr = graph_->pinDrvrVertex(drvr_pin);
+    const sta::Level drvr_level = drvr->level();
 
-    {
+    if (any_modified && drvr_level < last_req_level) {
       utl::DebugScopedTimer timer(sta_runtime);
-      search_->findRequireds(drvr->level());
+      search_->findRequireds(drvr_level);
+      last_req_level = drvr_level;
     }
 
     // set rebuffering globals
@@ -3152,13 +3164,19 @@ void Rebuffer::fullyRebuffer(sta::Pin* user_pin)
     // the full STA figure and our timing model estimate and we can compare
     sta::Delay original_tree_slack_error = slack - sta_slack;
 
-    BnetPtr unbuffered_tree = resteiner(stripTreeBuffers(original_tree));
+    const bool has_existing_buffers = (original_tree->bufferCount() > 0);
+    BnetPtr unbuffered_tree = (has_existing_buffers
+                               || estimate_parasitics_->getParasiticsSrc()
+                                      != est::ParasiticsSrc::kPlacement)
+                                  ? resteiner(stripTreeBuffers(original_tree))
+                                  : original_tree;
     BnetPtr timing_tree = unbuffered_tree;
 
     {
       utl::DebugScopedTimer timer(bft_runtime);
       for (int i = 0; i < 3 && timing_tree; i++) {
-        timing_tree = bufferForTiming(timing_tree);
+        bool topology_rewritten = false;
+        timing_tree = bufferForTiming(timing_tree, true, &topology_rewritten);
         if (!timing_tree) {
           logger_->warn(
               RSZ,
@@ -3167,6 +3185,9 @@ void Rebuffer::fullyRebuffer(sta::Pin* user_pin)
               "rounds of buffering (no solution meets design rules)",
               network_->name(drvr_pin),
               i + 1);
+          break;
+        }
+        if (!topology_rewritten) {
           break;
         }
       }
@@ -3223,9 +3244,11 @@ void Rebuffer::fullyRebuffer(sta::Pin* user_pin)
     }
 
     BnetPtr area_opt_tree = timing_tree;
-    {
+    if (area_opt_tree->bufferCount() > 0) {
       utl::DebugScopedTimer timer(ra_runtime);
-      for (int i = 0; i < 5 && area_opt_tree; i++) {
+      for (int i = 0;
+           i < 5 && area_opt_tree && area_opt_tree->bufferCount() > 0;
+           i++) {
         area_opt_tree
             = recoverArea(area_opt_tree, target_slack, ((float) (1 + i)) / 5);
       }
@@ -3237,8 +3260,10 @@ void Rebuffer::fullyRebuffer(sta::Pin* user_pin)
       break;
     }
 
+    const int resize_before = driver_resize_count_;
     area_opt_tree = sizeDriverWithTree(
         drvr_pin, timing_tree, area_opt_tree, target_slack);
+    const bool driver_resized = (driver_resize_count_ > resize_before);
 
     sta::Instance* parent = db_network_->getOwningInstanceParent(drvr_pin);
     odb::dbITerm* drvr_op_iterm = nullptr;
@@ -3247,45 +3272,53 @@ void Rebuffer::fullyRebuffer(sta::Pin* user_pin)
     db_network_->staToDb(
         drvr_pin, drvr_op_iterm, drvr_op_bterm, drvr_op_moditerm);
 
-    auto insts = collectImportedTreeBufferInstances(drvr_pin, unbuffered_tree);
+    std::vector<sta::Instance*> insts;
+    if (has_existing_buffers) {
+      insts = collectImportedTreeBufferInstances(drvr_pin, unbuffered_tree);
+    }
 
-    inserted_count_ += exportBufferTree(
+    const int inserted = exportBufferTree(
         area_opt_tree, db_network_->dbToSta(db_net), 1, parent, "place");
+    inserted_count_ += inserted;
 
     for (auto* inst : insts) {
       resizer_->removeBuffer(inst);
       removed_count_++;
     }
 
-    sta_->ensureLevelized();
-    sta::Level max_level = 0;
-    visitTree(
-        [&](auto& recurse, int level, const BnetPtr& bnet) -> int {
-          switch (bnet->type()) {
-            case BnetType::wire:
-            case BnetType::via:
-              return recurse(bnet->ref());
-            case BnetType::junction:
-              return recurse(bnet->ref()) + recurse(bnet->ref2());
-            case BnetType::load:
-              max_level = std::max(
-                  max_level, graph_->pinDrvrVertex(bnet->loadPin())->level());
-              return 1;
-            case BnetType::buffer: {
-              return recurse(bnet->ref());
+    if (inserted > 0 || !insts.empty() || driver_resized) {
+      sta_->ensureLevelized();
+      sta::Level max_level = 0;
+      visitTree(
+          [&](auto& recurse, int level, const BnetPtr& bnet) -> int {
+            switch (bnet->type()) {
+              case BnetType::wire:
+              case BnetType::via:
+                return recurse(bnet->ref());
+              case BnetType::junction:
+                return recurse(bnet->ref()) + recurse(bnet->ref2());
+              case BnetType::load:
+                max_level = std::max(
+                    max_level, graph_->pinDrvrVertex(bnet->loadPin())->level());
+                return 1;
+              case BnetType::buffer: {
+                return recurse(bnet->ref());
+              }
+              default:
+                abort();
             }
-            default:
-              abort();
-          }
-        },
-        unbuffered_tree);
+          },
+          unbuffered_tree);
 
-    estimate_parasitics_->updateParasitics();
+      estimate_parasitics_->updateParasitics();
 
-    {
-      utl::DebugScopedTimer timer(sta_runtime);
-      sta_->findDelays(max_level);
-      search_->findArrivals(max_level);
+      {
+        utl::DebugScopedTimer timer(sta_runtime);
+        sta_->findDelays(max_level);
+        search_->findArrivals(max_level);
+      }
+      any_modified = true;
+      last_req_level = std::numeric_limits<sta::Level>::max();
     }
 
     debugPrint(logger_, RSZ, "rebuffer", 2, "-------------------------------");
@@ -3479,9 +3512,15 @@ bool Rebuffer::runTimingBeam(const BnetPtr& bnet,
   for (int i = 0; i < 3; i++) {
     std::vector<RankedOption> next_options;
     RankedOption next_anchor;
+    bool any_rewritten = false;
     for (const RankedOption& beam_option : beam) {
-      std::vector<RankedOption> timing_options = bufferForTimingTopK(
-          beam_option.option, allow_topology_rewrite, plan_limit);
+      bool option_rewritten = false;
+      std::vector<RankedOption> timing_options
+          = bufferForTimingTopK(beam_option.option,
+                                allow_topology_rewrite,
+                                plan_limit,
+                                &option_rewritten);
+      any_rewritten = any_rewritten || option_rewritten;
       if (anchor.option != nullptr && beam_option.option == anchor.option
           && !timing_options.empty()) {
         next_anchor = timing_options.front();
@@ -3496,6 +3535,9 @@ bool Rebuffer::runTimingBeam(const BnetPtr& bnet,
     if (beam.empty()) {
       warnNoViableBuffering(drvr_pin, i + 1);
       return false;
+    }
+    if (!any_rewritten) {
+      break;
     }
   }
 
@@ -3702,9 +3744,13 @@ int Rebuffer::rebufferPin(const sta::Pin* drvr_pin)
                                        == est::ParasiticsSrc::kPlacement);
 
   for (int i = 0; i < 3; i++) {
-    bnet = bufferForTiming(bnet, allow_topology_rewrite);
+    bool topology_rewritten = false;
+    bnet = bufferForTiming(bnet, allow_topology_rewrite, &topology_rewritten);
     if (!bnet) {
       warnNoViableBuffering(drvr_pin, i + 1);
+      break;
+    }
+    if (!topology_rewritten) {
       break;
     }
   }
@@ -3714,8 +3760,10 @@ int Rebuffer::rebufferPin(const sta::Pin* drvr_pin)
   }
 
   const FixedDelay target = areaRecoveryTarget(bnet);
-  for (int i = 0; i < 5 && bnet; i++) {
-    bnet = recoverArea(bnet, target, ((float) (1 + i)) / 5);
+  if (bnet->bufferCount() > 0) {
+    for (int i = 0; i < 5 && bnet && bnet->bufferCount() > 0; i++) {
+      bnet = recoverArea(bnet, target, ((float) (1 + i)) / 5);
+    }
   }
 
   if (!bnet) {
