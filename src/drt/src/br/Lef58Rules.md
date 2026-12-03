@@ -105,3 +105,8 @@ connectivity is not known during the search), a via pair whose path leaves
 the layer in between (down, a detour two layers away, up again near the
 first via), the target term's access via against the path, and the
 interval search (`use_intervals 1`, profile 2013-reimpl).
+
+`same_net_labels 1` (`SameNetLabels.md`) covers the first three cases on
+every technology with a state per label: it checks each path against these
+rules and searches a violating one again with one label per vertex and
+label type.

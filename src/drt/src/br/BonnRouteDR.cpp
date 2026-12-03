@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "br/BonnRouteLabelRules.h"
 #include "br/BrBlockageGrid.h"
 #include "br/BrCore.h"
 #include "br/BrDrtRules.h"
@@ -210,6 +211,14 @@ bool BonnRouteDRParams::set(const std::string& name, const double value)
     lef58_rules = v != 0;
   } else if (name == "same_net_vias") {
     same_net_vias = v != 0;
+  } else if (name == "same_net_labels") {
+    same_net_labels = std::clamp(v, 0, 3);
+  } else if (name == "same_net_label_effort") {
+    same_net_label_effort = std::max(0, v);
+  } else if (name == "same_net_label_detour") {
+    same_net_label_detour = std::max(0, v);
+  } else if (name == "same_net_label_notch_exempt") {
+    same_net_label_notch_exempt = v != 0;
   } else if (name == "notch_fill") {
     notch_fill = v != 0;
   } else if (name == "final_ripup") {
@@ -6110,6 +6119,17 @@ bool BonnRouteDR::connectInRegion(
       net_vias.reset();
     }
   }
+  // Same-net rules as a label system (SameNetLabels.md): the vertex search
+  // checks its path and searches a violating one again with label types.
+  std::optional<LabelRules> label_rules;
+  if (params_.same_net_labels > 0 && !params_.use_intervals) {
+    label_rules.emplace(*this, net, valid);
+    req.same_net_labels = &*label_rules;
+    req.same_net_label_mode = params_.same_net_labels;
+    req.same_net_label_effort = params_.same_net_label_effort;
+    req.same_net_label_detour = static_cast<Cost>(params_.same_net_label_detour)
+                                * layers_[0].pitch * unit();
+  }
   auto add_cut = [&](const OutVia& v) {
     const frVia via(v.def, v.point);
     const frLayerNum layer = v.def->getCutLayerNum();
@@ -6399,9 +6419,16 @@ bool BonnRouteDR::connectInRegion(
         }
       }
       if (!req.sources.empty() && set_targets(true, *path_valid)) {
+        if (label_rules) {
+          label_rules->setSourceValid(ripup && tree.empty() ? *path_valid
+                                                            : valid);
+        }
         req.ripup = false;
         res = run(true);
         req.ripup = ripup;
+        if (label_rules) {
+          label_rules->setSourceValid(valid);
+        }
         worker.path_region_searches++;
         if (path_first) {
           worker.path_first_searches++;
@@ -9667,6 +9694,67 @@ void BonnRouteDR::writeNets()
   }
 }
 
+void BonnRouteDR::writeSameNetTrace() const
+{
+  const char* dir = std::getenv("RESULTS_DIR");
+  const std::string path = std::string(dir != nullptr ? dir : ".")
+                           + "/bonnroute_same_net_trace.txt";
+  std::ofstream out(path);
+  frTechObject* tech = design_->getTech();
+  auto layer_name = [&](const frLayerNum layer) {
+    return tech->getLayer(layer)->getName();
+  };
+  // Lines: N net wire_type terms; T term option planar offtrack end-vertex
+  // layer x y; R access route nodes (pin to end vertex) layer x y ...; AV
+  // access via; AW access wire; W routed wire with its patch flag; V routed
+  // via. Coordinates in DBU, layers by name.
+  int64_t nets = 0;
+  for (const NetData& net : nets_) {
+    if (!net.routed) {
+      continue;
+    }
+    nets++;
+    out << "N " << net.net->getName() << ' ' << net.wire_type << ' '
+        << net.terms.size() << '\n';
+    for (size_t t = 0; t < net.terms.size(); t++) {
+      const Term& term = net.terms[t];
+      if (term.chosen < 0) {
+        continue;
+      }
+      const AccessOption& option = term.options[term.chosen];
+      const auto [x, y] = graph_.point(option.vertex);
+      out << "T " << t << ' ' << term.chosen << ' ' << option.planar << ' '
+          << option.offtrack << ' ' << layers_[option.z].layer->getName()
+          << ' ' << x << ' ' << y << '\n';
+      out << 'R';
+      for (const br::RouteNode& node : option.route) {
+        out << ' ' << layer_name(node.layer) << ' ' << node.p.x << ' '
+            << node.p.y;
+      }
+      out << '\n';
+      for (const OutVia& via : option.vias) {
+        out << "AV " << via.def->getName() << ' ' << via.point.x() << ' '
+            << via.point.y() << '\n';
+      }
+      for (const OutWire& wire : option.wires) {
+        out << "AW " << layer_name(wire.layer) << ' ' << wire.begin.x() << ' '
+            << wire.begin.y() << ' ' << wire.end.x() << ' ' << wire.end.y()
+            << '\n';
+      }
+    }
+    for (const OutWire& wire : net.wires) {
+      out << "W " << layer_name(wire.layer) << ' ' << wire.begin.x() << ' '
+          << wire.begin.y() << ' ' << wire.end.x() << ' ' << wire.end.y()
+          << ' ' << wire.patch << '\n';
+    }
+    for (const OutVia& via : net.vias) {
+      out << "V " << via.def->getName() << ' ' << via.point.x() << ' '
+          << via.point.y() << '\n';
+    }
+  }
+  logger_->report("BonnRoute DR same-net trace: {} nets, {}.", nets, path);
+}
+
 void BonnRouteDR::fillNotches(
     frNet* net,
     const int id,
@@ -10373,6 +10461,9 @@ void BonnRouteDR::main()
     logger_->report("BonnRoute DR routing digest {:016x}.", routingDigest());
   }
   writeNets();
+  if (logger_->debugCheck(utl::DRT, "bonnroute_same_net_trace", 1)) {
+    writeSameNetTrace();
+  }
   if (params_.start_check > 0) {
     checkPathStarts();
   }
@@ -10786,6 +10877,98 @@ void BonnRouteDR::main()
           held_pops,
           heap_pops,
           heap_pops > 0 ? 100.0 * held_pops / heap_pops : 0.0);
+    }
+    if (params_.same_net_labels > 0 && !params_.use_intervals) {
+      br::LabelStatistics labels;
+      for (const Worker& w : workers_) {
+        if (w.search) {
+          labels.add(w.search->labelStatistics());
+        }
+      }
+      logger_->info(
+          utl::DRT,
+          9300,
+          "BonnRoute DR same-net labels: {} paths checked, {} with rule "
+          "violations ({} of a via against the net's pins and routed "
+          "connections, {} between two vias of the path, {} against the "
+          "access path of the source, {} of the target); {} label searches: "
+          "{} resolved, {} improved, {} without a progression, {} with a "
+          "repeated vertex, {} no better, {} stopped at the effort or detour "
+          "bound; {} "
+          "violations left; {} labels settled for {} vertices settled by the "
+          "plain searches of these connections, {} labels created ({} with a "
+          "via or source type); path cost added {:.1f} pitches of the bottom "
+          "layer; {:.2f} thread-s.",
+          labels.checked_paths,
+          labels.violating_paths,
+          labels.static_violations,
+          labels.pair_violations,
+          labels.source_violations,
+          labels.target_violations,
+          labels.label_searches,
+          labels.resolved,
+          labels.improved,
+          labels.no_progression,
+          labels.repeated_vertex,
+          labels.not_better,
+          labels.effort_stops,
+          labels.violations_left,
+          labels.label_settled,
+          labels.plain_settled,
+          labels.label_nodes,
+          labels.anchored_nodes,
+          static_cast<double>(labels.added_cost)
+              / (static_cast<double>(layers_[0].pitch) * unit()),
+          labels.seconds);
+      // Conservation: every violating path (every path in mode 2, none in
+      // mode 3) gets one label search with one outcome.
+      const int64_t outcomes = labels.resolved + labels.improved
+                               + labels.no_progression + labels.repeated_vertex
+                               + labels.not_better + labels.effort_stops;
+      const int64_t expected = params_.same_net_labels >= 3 ? 0
+                               : params_.same_net_labels == 2
+                                   ? labels.checked_paths
+                                   : labels.violating_paths;
+      if (outcomes != labels.label_searches
+          || labels.label_searches != expected) {
+        logger_->warn(utl::DRT,
+                      9301,
+                      "BonnRoute DR same-net labels: {} label searches, {} "
+                      "outcomes, {} expected searches.",
+                      labels.label_searches,
+                      outcomes,
+                      expected);
+      }
+      if (logger_->debugCheck(utl::DRT, "bonnroute_same_net_labels", 1)) {
+        // SameNetLabelRules::countConflicts, LabelStatistics::conflicts.
+        const char* rules[4] = {"via / net's pins and routed connections",
+                                "via / via",
+                                "via / source access path",
+                                "via / target access path"};
+        const char* families[4] = {"cut",
+                                   "metal spacing only",
+                                   "metal with a line-end rule",
+                                   "metal side or corner rules"};
+        for (int rule = 0; rule < 4; rule++) {
+          for (int family = 0; family < 4; family++) {
+            const int64_t* c = labels.conflicts[rule][family];
+            if (c[0] + c[1] + c[2] + c[3] == 0) {
+              continue;
+            }
+            logger_->report(
+                "BonnRoute DR same-net label conflicts of the plain paths: {} "
+                "| {}: {} gaps left open, {} filled by the net's other shapes, "
+                "the access paths or the straight run, {} filled only with the "
+                "path's own wires and vias, {} diagonal.",
+                rules[rule],
+                families[family],
+                c[0],
+                c[1],
+                c[2],
+                c[3]);
+          }
+        }
+      }
     }
     br::CleanupStats cleanup;
     int64_t regenerations = 0;
