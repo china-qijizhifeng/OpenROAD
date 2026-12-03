@@ -223,6 +223,27 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "TestParallelHungarian",
+    size = "small",
+    srcs = ["cpp/TestParallelHungarian.cpp"],
+    copts = ["-fopenmp"],
+    data = [
+        "gcd.def",
+        "//test:nangate45_data",
+    ],
+    deps = [
+        "//src/odb/src/db",
+        "//src/odb/src/defin",
+        "//src/odb/src/lefin",
+        "//src/ppl",
+        "//src/tst",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+        "@openmp",
+    ],
+)
+
 py_test(
     name = "ppl_man_tcl_check",
     srcs = ["ppl_man_tcl_check.py"],

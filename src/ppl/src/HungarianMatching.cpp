@@ -15,6 +15,7 @@
 #include "Slots.h"
 #include "odb/db.h"
 #include "odb/geom.h"
+#include "omp.h"
 #include "utl/Logger.h"
 
 namespace ppl {
@@ -54,49 +55,80 @@ void HungarianMatching::findAssignment()
 void HungarianMatching::createMatrix()
 {
   hungarian_matrix_.resize(non_blocked_slots_);
-  int pin_index = 0;
 
-  for (int idx : pin_indices_) {
+  std::vector<int> non_group_pins;
+  non_group_pins.reserve(pin_indices_.size());
+  for (const int idx : pin_indices_) {
+    if (!netlist_->getIoPin(idx).isInGroup()) {
+      non_group_pins.push_back(idx);
+    }
+  }
+  if (non_group_pins.empty()) {
+    return;
+  }
+
+  std::vector<int> unblocked_slots;
+  unblocked_slots.reserve(non_blocked_slots_);
+  for (int i = begin_slot_; i <= end_slot_; ++i) {
+    if (!slots_[i].blocked) {
+      unblocked_slots.push_back(i);
+    }
+  }
+  const int num_unblocked = static_cast<int>(unblocked_slots.size());
+  for (int row = 0; row < num_unblocked; ++row) {
+    hungarian_matrix_[row].assign(num_io_pins_,
+                                  std::numeric_limits<int>::max());
+  }
+
+  const int num_pins = static_cast<int>(non_group_pins.size());
+  std::vector<uint8_t> cost_overflow(num_pins, 0);
+  const bool parallel_cols
+      = !omp_in_parallel() && omp_get_max_threads() > 1
+        && static_cast<size_t>(num_pins) * static_cast<size_t>(num_unblocked)
+               >= 8192;
+
+#pragma omp parallel for schedule(static) if (parallel_cols)
+  for (int pin_index = 0; pin_index < num_pins; ++pin_index) {
+    const int idx = non_group_pins[pin_index];
     IOPin& io_pin = netlist_->getIoPin(idx);
-    if (!io_pin.isInGroup()) {
-      const bool has_mirror = io_pin.getBTerm()->hasMirroredBTerm();
-      bool is_mirrored = false;
-      std::vector<int> larger_costs;
-      int slot_index = 0;
-      for (int i = begin_slot_; i <= end_slot_; ++i) {
-        const odb::Point& slot_pos = slots_[i].pos;
-        if (slots_[i].blocked) {
+    const bool has_mirror = io_pin.getBTerm()->hasMirroredBTerm();
+    bool is_mirrored = false;
+    std::vector<int> larger_costs;
+    larger_costs.reserve(num_unblocked);
+    for (int slot_index = 0; slot_index < num_unblocked; ++slot_index) {
+      const int i = unblocked_slots[slot_index];
+      const odb::Point& slot_pos = slots_[i].pos;
+      const int io_net_hpwl = netlist_->computeIONetHPWL(idx, slot_pos);
+      const int mirrored_cost = getMirroredPinCost(io_pin, slot_pos);
+      const int hpwl = io_net_hpwl + mirrored_cost;
+      larger_costs.push_back(std::max(io_net_hpwl, mirrored_cost));
+      // avoid slots whose mirrored slot cannot receive the mirrored pin
+      hungarian_matrix_[slot_index][pin_index]
+          = has_mirror && isMirroredSlotBlocked(slot_pos, slots_[i].layer)
+                ? hungarian_fail_
+                : hpwl;
+      is_mirrored = is_mirrored || mirrored_cost != 0;
+    }
+
+    if (is_mirrored) {
+      std::vector<uint8_t> rank = getTieBreakRank(larger_costs);
+      for (int row = 0; row < num_unblocked; ++row) {
+        const int hpwl = hungarian_matrix_[row][pin_index];
+        if (hpwl == hungarian_fail_) {
           continue;
         }
-        hungarian_matrix_[slot_index].resize(num_io_pins_,
-                                             std::numeric_limits<int>::max());
-        const int io_net_hpwl = netlist_->computeIONetHPWL(idx, slot_pos);
-        const int mirrored_cost = getMirroredPinCost(io_pin, slot_pos);
-        const int hpwl = io_net_hpwl + mirrored_cost;
-        larger_costs.push_back(std::max(io_net_hpwl, mirrored_cost));
-        // avoid slots whose mirrored slot cannot receive the mirrored pin
-        hungarian_matrix_[slot_index][pin_index]
-            = has_mirror && isMirroredSlotBlocked(slot_pos, slots_[i].layer)
-                  ? hungarian_fail_
-                  : hpwl;
-        is_mirrored = is_mirrored || mirrored_cost != 0;
-        slot_index++;
-      }
-
-      if (is_mirrored) {
-        std::vector<uint8_t> rank = getTieBreakRank(larger_costs);
-        for (int idx = 0; idx < slot_index; idx++) {
-          const int hpwl = hungarian_matrix_[idx][pin_index];
-          if (hpwl == hungarian_fail_) {
-            continue;
-          }
-          if ((hpwl >> 24) != 0) {
-            logger_->critical(utl::PPL, 210, "Cost for pin exceeds 24 bits.");
-          }
-          hungarian_matrix_[idx][pin_index] = (hpwl << 8) | rank[idx];
+        if ((hpwl >> 24) != 0) {
+          cost_overflow[pin_index] = 1;
+          break;
         }
+        hungarian_matrix_[row][pin_index] = (hpwl << 8) | rank[row];
       }
-      pin_index++;
+    }
+  }
+
+  for (int pin_index = 0; pin_index < num_pins; ++pin_index) {
+    if (cost_overflow[pin_index]) {
+      logger_->critical(utl::PPL, 210, "Cost for pin exceeds 24 bits.");
     }
   }
 }

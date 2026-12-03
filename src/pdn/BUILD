@@ -53,6 +53,7 @@ cc_library(
         "include/pdn/PdnGen.hh",
     ],
     copts = [
+        "-fopenmp",
         "-Wno-missing-braces",  # from TCL swigging
     ],
     includes = [
@@ -67,6 +68,7 @@ cc_library(
         "@boost.geometry",
         "@boost.polygon",
         "@boost.stacktrace",
+        "@openmp",
         "@tcl_lang//:tcl",
     ],
 )

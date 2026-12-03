@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
@@ -185,6 +186,8 @@ class Netlist
  private:
   std::vector<InstancePin> inst_pins_;
   std::vector<int> net_pointer_;
+  std::vector<odb::Rect> inst_pin_bboxes_;
+  std::vector<uint8_t> has_inst_pins_;
   std::vector<IOPin> io_pins_;
   std::vector<PinGroupByIndex> io_groups_;
   odb::PtrMap<odb::dbBTerm, int> db_pin_idx_map_;

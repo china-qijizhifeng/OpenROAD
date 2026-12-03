@@ -38,6 +38,9 @@ cc_library(
         "include/ppl/MakeIoplacer.h",
         "include/ppl/Parameters.h",
     ],
+    copts = [
+        "-fopenmp",
+    ],
     includes = [
         "include",
         "src",
@@ -51,6 +54,7 @@ cc_library(
         "@boost.container_hash",
         "@boost.random",
         "@boost.stacktrace",
+        "@openmp",
         "@tcl_lang//:tcl",
     ],
 )

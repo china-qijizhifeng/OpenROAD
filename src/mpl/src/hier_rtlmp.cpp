@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -351,6 +352,12 @@ void HierRTLMP::setRootShapes()
 // place standard cells in the empty space between macros.
 void HierRTLMP::calculateChildrenTilings(Cluster* parent)
 {
+  calculateChildrenTilings(parent, std::max(1, num_threads_));
+}
+
+void HierRTLMP::calculateChildrenTilings(Cluster* parent,
+                                         const int available_threads)
+{
   // base case, no macros in current cluster
   if (parent->getNumMacro() == 0) {
     return;
@@ -383,10 +390,52 @@ void HierRTLMP::calculateChildrenTilings(Cluster* parent)
                "Started visiting children of {}",
                parent->getName());
 
-    // Recursively visit the children of Mixed Cluster
+    // Recursively visit the children of Mixed Cluster. Sibling subtrees write
+    // disjoint Cluster objects, so they can be shaped in parallel when graphics
+    // are disabled while dividing the thread budget to avoid oversubscription.
+    std::vector<Cluster*> macro_children;
+    macro_children.reserve(parent->getChildren().size());
     for (auto& cluster : parent->getChildren()) {
       if (cluster->getNumMacro() > 0) {
-        calculateChildrenTilings(cluster.get());
+        macro_children.push_back(cluster.get());
+      }
+    }
+
+    if (!graphics_ && available_threads > 1 && macro_children.size() > 1) {
+      const size_t num_children = macro_children.size();
+      std::vector<std::exception_ptr> errors(num_children);
+      size_t idx = 0;
+      while (idx < num_children) {
+        const int batch_size = std::min<int>(
+            available_threads, static_cast<int>(num_children - idx));
+        const int child_threads = std::max(1, available_threads / batch_size);
+        std::vector<std::thread> workers;
+        workers.reserve(batch_size);
+        for (int b = 0; b < batch_size; ++b) {
+          const size_t child_idx = idx + static_cast<size_t>(b);
+          Cluster* child = macro_children[child_idx];
+          workers.emplace_back(
+              [this, child, child_threads, &errors, child_idx] {
+                try {
+                  calculateChildrenTilings(child, child_threads);
+                } catch (...) {
+                  errors[child_idx] = std::current_exception();
+                }
+              });
+        }
+        for (auto& th : workers) {
+          th.join();
+        }
+        idx += static_cast<size_t>(batch_size);
+      }
+      for (const std::exception_ptr& err : errors) {
+        if (err) {
+          std::rethrow_exception(err);
+        }
+      }
+    } else {
+      for (Cluster* child : macro_children) {
+        calculateChildrenTilings(child, available_threads);
       }
     }
 
@@ -459,7 +508,7 @@ void HierRTLMP::calculateChildrenTilings(Cluster* parent)
   while (remaining_runs > 0) {
     SoftSAVector sa_batch;
     const int run_thread
-        = graphics_ ? 1 : std::min(remaining_runs, num_threads_);
+        = graphics_ ? 1 : std::min(remaining_runs, available_threads);
     for (int i = 0; i < run_thread; i++) {
       odb::Rect new_outline = outline;
       const int new_width = outline.dx() * vary_factor_list[run_id++];
@@ -517,7 +566,7 @@ void HierRTLMP::calculateChildrenTilings(Cluster* parent)
   while (remaining_runs > 0) {
     SoftSAVector sa_batch;
     const int run_thread
-        = graphics_ ? 1 : std::min(remaining_runs, num_threads_);
+        = graphics_ ? 1 : std::min(remaining_runs, available_threads);
     for (int i = 0; i < run_thread; i++) {
       odb::Rect new_outline = outline;
       const int new_height = outline.dy() * vary_factor_list[run_id++];

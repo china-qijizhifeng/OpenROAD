@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -31,6 +32,7 @@
 #include "odb/dbTypes.h"
 #include "odb/geom.h"
 #include "odb/geom_boost.h"
+#include "omp.h"
 #include "ppl/Parameters.h"
 #include "utl/Logger.h"
 #include "utl/validation.h"
@@ -2618,26 +2620,45 @@ void IOPlacer::findPinAssignment(std::vector<Section>& sections,
                                  bool mirrored_groups_only)
 {
   std::vector<HungarianMatching> hg_vec;
+  hg_vec.reserve(sections.size());
   for (const auto& section : sections) {
     if (!section.pin_indices.empty()) {
       if (section.edge == Edge::invalid) {
-        HungarianMatching hg(section,
-                             netlist_.get(),
-                             core_.get(),
-                             top_layer_slots_,
-                             logger_,
-                             db_);
-        hg_vec.push_back(hg);
+        hg_vec.emplace_back(section,
+                            netlist_.get(),
+                            core_.get(),
+                            top_layer_slots_,
+                            logger_,
+                            db_);
       } else {
-        HungarianMatching hg(
+        hg_vec.emplace_back(
             section, netlist_.get(), core_.get(), slots_, logger_, db_);
-        hg_vec.push_back(hg);
       }
     }
   }
 
-  for (auto& match : hg_vec) {
-    match.findAssignmentForGroups();
+  const size_t num_sections = hg_vec.size();
+  const bool run_parallel = num_sections >= 2 && omp_get_max_threads() > 1;
+
+  if (run_parallel) {
+    std::vector<std::exception_ptr> errors(num_sections);
+#pragma omp parallel for schedule(dynamic)
+    for (size_t i = 0; i < num_sections; ++i) {
+      try {
+        hg_vec[i].findAssignmentForGroups();
+      } catch (...) {
+        errors[i] = std::current_exception();
+      }
+    }
+    for (const std::exception_ptr& err : errors) {
+      if (err) {
+        std::rethrow_exception(err);
+      }
+    }
+  } else {
+    for (auto& match : hg_vec) {
+      match.findAssignmentForGroups();
+    }
   }
 
   for (auto& match : hg_vec) {
@@ -2650,8 +2671,25 @@ void IOPlacer::findPinAssignment(std::vector<Section>& sections,
     updateSection(sec, slots);
   }
 
-  for (auto& match : hg_vec) {
-    match.findAssignment();
+  if (run_parallel) {
+    std::vector<std::exception_ptr> errors(num_sections);
+#pragma omp parallel for schedule(dynamic)
+    for (size_t i = 0; i < num_sections; ++i) {
+      try {
+        hg_vec[i].findAssignment();
+      } catch (...) {
+        errors[i] = std::current_exception();
+      }
+    }
+    for (const std::exception_ptr& err : errors) {
+      if (err) {
+        std::rethrow_exception(err);
+      }
+    }
+  } else {
+    for (auto& match : hg_vec) {
+      match.findAssignment();
+    }
   }
 
   for (bool mirrored_pins : {true, false}) {

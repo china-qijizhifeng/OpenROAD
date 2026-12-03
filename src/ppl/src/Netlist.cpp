@@ -24,6 +24,26 @@ void Netlist::addIONet(const IOPin& io_pin,
   io_pins_.push_back(io_pin);
   inst_pins_.insert(inst_pins_.end(), inst_pins.begin(), inst_pins.end());
   net_pointer_.push_back(inst_pins_.size());
+
+  if (inst_pins.empty()) {
+    inst_pin_bboxes_.emplace_back();
+    has_inst_pins_.push_back(0);
+  } else {
+    odb::Point first = inst_pins.front().getPos();
+    int min_x = first.x();
+    int max_x = first.x();
+    int min_y = first.y();
+    int max_y = first.y();
+    for (size_t i = 1; i < inst_pins.size(); ++i) {
+      const odb::Point pos = inst_pins[i].getPos();
+      min_x = std::min(min_x, pos.x());
+      max_x = std::max(max_x, pos.x());
+      min_y = std::min(min_y, pos.y());
+      max_y = std::max(max_y, pos.y());
+    }
+    inst_pin_bboxes_.emplace_back(min_x, min_y, max_x, max_y);
+    has_inst_pins_.push_back(1);
+  }
 }
 
 int Netlist::createIOGroup(const std::vector<odb::dbBTerm*>& pin_list,
@@ -106,26 +126,17 @@ int Netlist::computeIONetHPWL(int idx, const odb::Point& slot_pos)
     return std::abs(slot_pos.x() - from.x())
            + std::abs(slot_pos.y() - from.y());
   }
-  int net_start = net_pointer_[idx];
-  int net_end = net_pointer_[idx + 1];
-
-  int min_x = slot_pos.x();
-  int min_y = slot_pos.y();
-  int max_x = slot_pos.x();
-  int max_y = slot_pos.y();
-
-  for (int idx = net_start; idx < net_end; ++idx) {
-    odb::Point pos = inst_pins_[idx].getPos();
-    min_x = std::min(min_x, pos.x());
-    max_x = std::max(max_x, pos.x());
-    min_y = std::min(min_y, pos.y());
-    max_y = std::max(max_y, pos.y());
+  if (!has_inst_pins_[idx]) {
+    return 0;
   }
 
-  int x = max_x - min_x;
-  int y = max_y - min_y;
+  const odb::Rect& bbox = inst_pin_bboxes_[idx];
+  const int min_x = std::min(bbox.xMin(), slot_pos.x());
+  const int max_x = std::max(bbox.xMax(), slot_pos.x());
+  const int min_y = std::min(bbox.yMin(), slot_pos.y());
+  const int max_y = std::max(bbox.yMax(), slot_pos.y());
 
-  return (x + y);
+  return (max_x - min_x) + (max_y - min_y);
 }
 
 int Netlist::computeDstIOtoPins(int idx, const odb::Point& slot_pos)
@@ -157,6 +168,8 @@ void Netlist::reset()
 {
   inst_pins_.clear();
   net_pointer_.clear();
+  inst_pin_bboxes_.clear();
+  has_inst_pins_.clear();
   io_pins_.clear();
   io_groups_.clear();
   db_pin_idx_map_.clear();
