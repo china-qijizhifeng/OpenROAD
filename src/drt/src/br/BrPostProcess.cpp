@@ -1,0 +1,905 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026, The OpenROAD Authors
+
+#include <omp.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <string>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "br/BrCore.h"
+#include "br/BrDRInternal.h"
+#include "br/BrGeometry.h"
+#include "br/BrWireJunctions.h"
+#include "db/obj/frBTerm.h"
+#include "db/obj/frBlock.h"
+#include "db/obj/frInstTerm.h"
+#include "db/obj/frNet.h"
+#include "db/obj/frShape.h"
+#include "db/obj/frVia.h"
+#include "db/tech/frLayer.h"
+#include "db/tech/frTechObject.h"
+#include "db/tech/frViaDef.h"
+#include "frDesign.h"
+#include "frRegionQuery.h"
+#include "odb/dbTypes.h"
+#include "odb/geom.h"
+#include "utl/Logger.h"
+
+namespace drt {
+
+using br::Cost;
+using br::Kind;
+using namespace br_detail;
+
+int64_t BonnRouteDRImpl::collapseBridges()
+{
+  // A bridge: vias a, b between the same layers L (below) and U (above) at
+  // points A != B on one line, joined by exactly one wire of the net on U
+  // from A to B, with nothing else of the net on U touching that wire (no
+  // other wire, via, patch or pin point). The vias and the U wire are
+  // replaced by a wire on L from A to B in L's non-preferred direction,
+  // when that wire is legal against all other nets (the distance rule
+  // checker, own shapes excluded) and L allows wrong-way wires.
+  auto on_segment
+      = [](const odb::Point& p, const odb::Point& a, const odb::Point& b) {
+          return p.x() >= std::min(a.x(), b.x())
+                 && p.x() <= std::max(a.x(), b.x())
+                 && p.y() >= std::min(a.y(), b.y())
+                 && p.y() <= std::max(a.y(), b.y())
+                 && (a.x() == b.x() ? p.x() == a.x() : p.y() == a.y());
+        };
+  auto segments_touch
+      = [&](const OutWire& w, const odb::Point& a, const odb::Point& b) {
+          // Axis-parallel segments: their bounding boxes intersect.
+          const odb::Rect s(w.begin, w.end);
+          const odb::Rect t(a, b);
+          return s.intersects(t);
+        };
+  const bool update_fast_grid = record_fixed_ || incremental_active_;
+  int64_t collapsed = 0;
+  for (NetData& net : nets_) {
+    if (!net.routed || net.vias.size() < 2) {
+      continue;
+    }
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (size_t ia = 0; ia < net.vias.size() && !changed; ia++) {
+        for (size_t ib = ia + 1; ib < net.vias.size() && !changed; ib++) {
+          const OutVia va = net.vias[ia];
+          const OutVia vb = net.vias[ib];
+          const frLayerNum lower = va.def->getLayer1Num();
+          const frLayerNum upper = va.def->getLayer2Num();
+          if (vb.def->getLayer1Num() != lower || vb.def->getLayer2Num() != upper
+              || va.point == vb.point
+              || (va.point.x() != vb.point.x()
+                  && va.point.y() != vb.point.y())) {
+            continue;
+          }
+          for (int mode = 0; mode < 2 && !changed; mode++) {
+            // mode 0: the bridge wire is on the upper layer and the jog on the
+            // lower one; mode 1 (collapse_lower_bridges): a wire on the lower
+            // layer between two vias up becomes a wrong-way wire on the upper
+            // layer, when the lower piece only joins two pieces of the upper
+            // layer (sky130: most up-bridges cross met1 power rails and
+            // cannot become met1 jogs).
+            if (mode == 1 && !params_.collapse_lower_bridges) {
+              continue;
+            }
+            const frLayerNum span = mode == 0 ? upper : lower;
+            const frLayerNum jogl = mode == 0 ? lower : upper;
+            BridgeStats& stats
+                = mode == 0 ? bridge_stats_ : lower_bridge_stats_;
+            const int zl = jogl >= 0 && jogl < static_cast<int>(z_of_fr_.size())
+                               ? z_of_fr_[jogl]
+                               : -1;
+            if (zl < 0 || onTracksOnly(jogl)) {
+              continue;
+            }
+            // Do not collapse an upper-layer bridge down onto a layer penalized
+            // by this net's layer-range penalty.
+            if (mode == 0
+                && zl < static_cast<int>(net.layer_wire_penalty.size())
+                && net.layer_wire_penalty[zl] > 0) {
+              continue;
+            }
+            const odb::Point A = va.point;
+            const odb::Point B = vb.point;
+            int bridge = -1;
+            int other_wires = 0;
+            int patches = 0;
+            for (size_t k = 0; k < net.wires.size(); k++) {
+              const OutWire& w = net.wires[k];
+              if (w.layer != span || !segments_touch(w, A, B)) {
+                continue;
+              }
+              const bool same = !w.patch
+                                && ((w.begin == A && w.end == B)
+                                    || (w.begin == B && w.end == A));
+              if (same && bridge < 0) {
+                bridge = static_cast<int>(k);
+              } else if (w.patch) {
+                patches++;
+              } else {
+                other_wires++;
+              }
+            }
+            if (bridge < 0) {
+              continue;
+            }
+            stats.candidates++;
+            if (other_wires > 0 || patches > 0) {
+              (patches > 0 && other_wires == 0 ? stats.patch
+                                               : stats.other_wire)++;
+              continue;
+            }
+            bool clean = true;
+            for (size_t k = 0; k < net.vias.size() && clean; k++) {
+              if (k == ia || k == ib) {
+                continue;
+              }
+              const OutVia& v = net.vias[k];
+              if ((v.def->getLayer1Num() == span
+                   || v.def->getLayer2Num() == span)
+                  && on_segment(v.point, A, B)) {
+                clean = false;
+              }
+            }
+            for (const auto& [layer, p] : net.pin_points) {
+              if (layer == span && on_segment(p, A, B)) {
+                clean = false;
+              }
+            }
+            if (!clean) {
+              stats.other_via_or_pin++;
+              continue;
+            }
+            // Bridges collapse only away from the net's pins. A bridge via
+            // whose point lies on a pin of the net is a pin contact (FlexDR
+            // finds pins at via points and at truncated wire ends,
+            // dr/FlexDR_conn.cpp); the jog would end inside that pin with
+            // an extended end, which FlexDR does not see as connected
+            // (ibex: a met3 port at the die edge, DRT-0206).
+            bool on_pin = false;
+            for (const odb::Point& p : {A, B}) {
+              for (const frLayerNum layer : {lower, upper}) {
+                forEachNetPinAt(design_->getRegionQuery(),
+                                net.net,
+                                layer,
+                                p,
+                                [&](const frBlockObject*, const odb::Rect&) {
+                                  on_pin = true;
+                                });
+              }
+            }
+            if (on_pin) {
+              stats.pin_contact++;
+              continue;
+            }
+            const OutWire jog{jogl, A, B, false, net.wire_type};
+            const RShape jog_shape = wireShape(jog);
+            const int g = gridLayer(jogl);
+            if (g >= 0) {
+              const br::Rect jog_rect = brRect(jog_shape.rect);
+              const br::RipupLevel level = checker_.shapeLevel(
+                  g, jog_rect, shapeClass(jog_shape, g), 3, net.id);
+              bool conflict = level != br::kLegal;
+              if (!conflict) {
+                const int above = projectionLayer(g);
+                if (above >= 0) {
+                  RShape projection = jog_shape;
+                  projection.role = br::ShapeRole::kCutProjection;
+                  conflict = checker_.shapeLevel(above,
+                                                 jog_rect,
+                                                 shapeClass(projection, above),
+                                                 3,
+                                                 net.id)
+                             != br::kLegal;
+                }
+              }
+              if (conflict) {
+                stats.illegal++;
+                // Blocked only by routed shapes (rip-up could free the jog) or
+                // by fixed shapes (pins, blockages, power).
+                (level == br::kNotRemovable ? stats.illegal_fixed
+                                            : stats.illegal_routed)++;
+                continue;
+              }
+            }
+            // Remove the bridge from the routing space, insert the jog.
+            std::vector<RShape> old;
+            old.push_back(wireShape(net.wires[bridge]));
+            viaShapes(va, old);
+            viaShapes(vb, old);
+            br::FastGridBuilder::PendingRemovals pending;
+            for (const RShape& s : old) {
+              changeShape(s,
+                          routedType(s.role),
+                          net.id,
+                          false,
+                          nullptr,
+                          update_fast_grid ? &pending : nullptr,
+                          update_fast_grid);
+            }
+            if (update_fast_grid) {
+              fast_builder_.flush(pending);
+            }
+            changeShape(jog_shape,
+                        routedType(jog_shape.role),
+                        net.id,
+                        true,
+                        nullptr,
+                        nullptr,
+                        update_fast_grid);
+            net.wires.erase(net.wires.begin() + bridge);
+            net.wires.push_back(jog);
+            net.vias.erase(net.vias.begin() + ib);
+            net.vias.erase(net.vias.begin() + ia);
+            shapesOf(net, net.shapes);
+            collapsed++;
+            stats.collapsed++;
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+  return collapsed;
+}
+
+struct BonnRouteDRImpl::NotchFillIndex
+{
+  int tiles_x = 1;
+  int tiles_y = 1;
+  frCoord x0 = 0;
+  frCoord y0 = 0;
+  frCoord dx = 1;
+  frCoord dy = 1;
+  std::vector<std::vector<std::vector<odb::Rect>>> buckets;
+
+  int tileX(const int64_t x) const
+  {
+    return static_cast<int>(
+        std::clamp<int64_t>(br::floorDivide(x - x0, dx), 0, tiles_x - 1));
+  }
+  int tileY(const int64_t y) const
+  {
+    return static_cast<int>(
+        std::clamp<int64_t>(br::floorDivide(y - y0, dy), 0, tiles_y - 1));
+  }
+  void init(const size_t num_layers,
+            const frCoord x0_in,
+            const frCoord dx_in,
+            const int tx,
+            const frCoord y0_in,
+            const frCoord dy_in,
+            const int ty)
+  {
+    tiles_x = std::max(1, tx);
+    tiles_y = std::max(1, ty);
+    x0 = x0_in;
+    y0 = y0_in;
+    dx = std::max<frCoord>(1, dx_in);
+    dy = std::max<frCoord>(1, dy_in);
+    buckets.assign(num_layers,
+                   std::vector<std::vector<odb::Rect>>(
+                       static_cast<size_t>(tiles_x) * tiles_y));
+  }
+  void insert(const int z, const odb::Rect& rect)
+  {
+    const int xlo = tileX(rect.xMin());
+    const int xhi = tileX(rect.xMax());
+    const int ylo = tileY(rect.yMin());
+    const int yhi = tileY(rect.yMax());
+    auto& layer_buckets = buckets[z];
+    for (int ty = ylo; ty <= yhi; ty++) {
+      for (int tx = xlo; tx <= xhi; tx++) {
+        layer_buckets[static_cast<size_t>(ty) * tiles_x + tx].push_back(rect);
+      }
+    }
+  }
+  bool conflicts(const int z, const odb::Rect& fill, const frCoord need) const
+  {
+    const int xlo = tileX(static_cast<int64_t>(fill.xMin()) - need);
+    const int xhi = tileX(static_cast<int64_t>(fill.xMax()) + need);
+    const int ylo = tileY(static_cast<int64_t>(fill.yMin()) - need);
+    const int yhi = tileY(static_cast<int64_t>(fill.yMax()) + need);
+    const auto& layer_buckets = buckets[z];
+    for (int ty = ylo; ty <= yhi; ty++) {
+      for (int tx = xlo; tx <= xhi; tx++) {
+        for (const odb::Rect& o :
+             layer_buckets[static_cast<size_t>(ty) * tiles_x + tx]) {
+          const int ddx
+              = std::max(o.xMin() - fill.xMax(), fill.xMin() - o.xMax());
+          const int ddy
+              = std::max(o.yMin() - fill.yMax(), fill.yMin() - o.yMax());
+          if (std::max(ddx, ddy) < need) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+};
+
+void BonnRouteDRImpl::writeNets()
+{
+  frTechObject* tech = design_->getTech();
+  // Counters of one net's write, summed over the nets afterwards.
+  struct WriteCounts
+  {
+    int64_t guard_via_contacts = 0;
+    int64_t guard_nets = 0;
+    int64_t guard_contacts = 0;
+    int64_t wrong_way_nets = 0;
+    int64_t uncontacted_nets = 0;
+    int64_t uncontacted_pins = 0;
+    int64_t connected_vias = 0;
+  };
+  // Writes one net's routing as FlexDR objects; false when a guard leaves
+  // the net to FlexDR. Reads the design, the region query and the net's
+  // own data, and writes only the net's NetData and frNet, so that nets are
+  // written in parallel.
+  auto write_net = [&](NetData& data, WriteCounts& counts) {
+    frNet* net = data.net;
+    // Preserve interior wire junctions through FlexDR's overlap merging.
+    std::vector<br::WireSegment> segments;
+    for (const OutWire& w : data.wires) {
+      if (!w.patch) {
+        segments.push_back({w.layer, toGrid(w.begin), toGrid(w.end)});
+      }
+    }
+    const auto crossings = br::interiorWireCrossings(segments);
+    size_t segment_index = 0;
+    std::vector<std::array<bool, 2>> junction_ends;
+    // Split wires at planar pin points and at crossing junctions.
+    std::vector<OutWire> wires;
+    std::vector<OutWire> patches;
+    for (const OutWire& w : data.wires) {
+      if (w.patch) {
+        patches.push_back(w);
+        continue;
+      }
+      const auto& joints = crossings[segment_index++];
+      std::vector<odb::Point> cuts{w.begin, w.end};
+      for (const br::GridPoint& point : joints) {
+        cuts.push_back(toPoint(point));
+      }
+      for (const auto& [layer, p] : data.pin_points) {
+        const bool on_x = w.begin.y() == w.end.y() && p.y() == w.begin.y()
+                          && p.x() > std::min(w.begin.x(), w.end.x())
+                          && p.x() < std::max(w.begin.x(), w.end.x());
+        const bool on_y = w.begin.x() == w.end.x() && p.x() == w.begin.x()
+                          && p.y() > std::min(w.begin.y(), w.end.y())
+                          && p.y() < std::max(w.begin.y(), w.end.y());
+        if (layer == w.layer && (on_x || on_y)) {
+          cuts.push_back(p);
+        }
+      }
+      std::ranges::sort(cuts, [](const odb::Point& a, const odb::Point& b) {
+        return std::make_pair(a.x(), a.y()) < std::make_pair(b.x(), b.y());
+      });
+      cuts.erase(std::ranges::unique(cuts).begin(), cuts.end());
+      for (size_t k = 0; k + 1 < cuts.size(); k++) {
+        wires.push_back({w.layer, cuts[k], cuts[k + 1], w.patch, w.wire_type});
+        junction_ends.push_back(
+            {std::binary_search(joints.begin(), joints.end(), toGrid(cuts[k])),
+             std::binary_search(
+                 joints.begin(), joints.end(), toGrid(cuts[k + 1]))});
+      }
+    }
+    // Contact guard: FlexDR's clean-up needs every pin contact at one of the
+    // pin's access points; otherwise the net is left to FlexDR.
+    counts.guard_via_contacts
+        += pinContactViolations(data, wires, data.vias, true);
+    if (const int64_t bad = pinContactViolations(data, wires, data.vias)) {
+      counts.guard_nets++;
+      counts.guard_contacts += bad;
+      data.left_guard = kGuardPinContact;
+      data.routed = false;
+      data.wires.clear();
+      data.vias.clear();
+      return false;
+    }
+    // Wrong-way or off-track wires on layers that only allow on-track
+    // preferred wires (asap7 M1-M3): FlexDR cannot reach a worker-boundary
+    // point of such a wire (DRT-0255); leave the net to FlexDR.
+    if (!std::ranges::all_of(wires,
+                             [&](const OutWire& w) { return wireOnTracks(w); })
+        || !std::ranges::all_of(
+            patches, [&](const OutWire& w) { return wireOnTracks(w); })) {
+      counts.wrong_way_nets++;
+      data.left_guard = kGuardOnTrack;
+      data.routed = false;
+      data.wires.clear();
+      data.vias.clear();
+      return false;
+    }
+    // Every pin of the net needs a contact FlexDR recognises; a pin without
+    // one stops FlexDR's connectivity check (DRT-0206). Leave the net to
+    // FlexDR instead.
+    if (const int missing = pinsWithoutContact(data, wires)) {
+      counts.uncontacted_nets++;
+      counts.uncontacted_pins += missing;
+      data.left_guard = kGuardMissingContact;
+      data.routed = false;
+      data.wires.clear();
+      data.vias.clear();
+      return false;
+    }
+    for (size_t wire_index = 0; wire_index < wires.size(); wire_index++) {
+      const OutWire& w = wires[wire_index];
+      if (w.begin == w.end) {
+        continue;
+      }
+      auto seg = std::make_unique<frPathSeg>();
+      const odb::Point b(std::min(w.begin.x(), w.end.x()),
+                         std::min(w.begin.y(), w.end.y()));
+      const odb::Point e(std::max(w.begin.x(), w.end.x()),
+                         std::max(w.begin.y(), w.end.y()));
+      seg->setPoints(b, e);
+      seg->setLayerNum(w.layer);
+      frSegStyle style = tech->getLayer(w.layer)->getDefaultSegStyle();
+      // NDR wires (Sec. 3.2): the wire type's width, extended by half of
+      // it, as FlexDR writes them.
+      const int wz = z_of_fr_[w.layer];
+      if (w.wire_type > 0 && wz >= 0
+          && type_widths_[w.wire_type][wz]
+                 > static_cast<int>(style.getWidth())) {
+        const frCoord width = type_widths_[w.wire_type][wz];
+        style.setWidth(width);
+        style.setBeginExt(width / 2);
+        style.setEndExt(width / 2);
+      }
+      // A crossing is a topological junction. Truncation keeps this split
+      // when a later overlapping segment spans the same junction. Each cut
+      // is internal to its original wire, so its metal union is unchanged.
+      if (junction_ends[wire_index][0]) {
+        style.setBeginStyle(frcTruncateEndStyle, 0);
+      }
+      if (junction_ends[wire_index][1]) {
+        style.setEndStyle(frcTruncateEndStyle, 0);
+      }
+      // A wire ending on a pin is truncated there, which is how FlexDR
+      // recognises planar pin connections.
+      for (const auto& [layer, p] : data.pin_points) {
+        if (layer != w.layer) {
+          continue;
+        }
+        if (p == b) {
+          style.setBeginStyle(frcTruncateEndStyle, 0);
+        }
+        if (p == e) {
+          style.setEndStyle(frcTruncateEndStyle, 0);
+        }
+      }
+      seg->setStyle(style);
+      // Access paths of an NDR net keep the default rule: tapered, as
+      // FlexDR marks them, so that its checks apply no NDR spacing.
+      seg->setTapered(data.wire_type != 0 && w.wire_type == 0);
+      net->addShape(std::move(seg));
+    }
+    // Min-area extensions as patch wires anchored at their via (FlexDR's
+    // own form; the connectivity check keeps patches at via origins).
+    for (const OutWire& w : patches) {
+      const RShape s = wireShape(w);
+      auto pwire = std::make_unique<frPatchWire>();
+      pwire->setLayerNum(w.layer);
+      pwire->setOrigin(w.begin);
+      odb::Rect offset = s.rect;
+      offset.moveDelta(-w.begin.x(), -w.begin.y());
+      pwire->setOffsetBox(offset);
+      net->addPatchWire(std::move(pwire));
+    }
+    // A via pad at an access point of a pin of the net is that pin's
+    // connection, as FlexDR marks its own vias (FlexDR_maze.cpp); unmarked,
+    // FlexDR's connectivity check does not see the pin connected.
+    for (const OutVia& v : data.vias) {
+      auto via = std::make_unique<frVia>(v.def, v.point);
+      if (atAccessPoint(data, v.def->getLayer1Num(), v.point)) {
+        via->setBottomConnected(true);
+        counts.connected_vias++;
+      }
+      if (atAccessPoint(data, v.def->getLayer2Num(), v.point)) {
+        via->setTopConnected(true);
+        counts.connected_vias++;
+      }
+      via->setTapered(data.wire_type != 0 && v.wire_type == 0);
+      net->addVia(std::move(via));
+    }
+    net->setHasInitialRouting(true);
+    net->setModified(true);
+    return true;
+  };
+  std::vector<int> ids;
+  for (const NetData& data : nets_) {
+    if (data.routed && (write_mask_.empty() || write_mask_[data.id])) {
+      ids.push_back(data.id);
+    }
+  }
+  std::vector<WriteCounts> counts(ids.size());
+  std::vector<char> written(ids.size(), 0);
+  const int threads = std::max(1, static_cast<int>(workers_.size()));
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 16)
+  for (int k = 0; k < static_cast<int>(ids.size()); k++) {
+    written[k] = write_net(nets_[ids[k]], counts[k]) ? 1 : 0;
+  }
+  for (const WriteCounts& c : counts) {
+    guard_via_contacts_ += c.guard_via_contacts;
+    guard_nets_ += c.guard_nets;
+    guard_contacts_ += c.guard_contacts;
+    wrong_way_nets_ += c.wrong_way_nets;
+    uncontacted_nets_ += c.uncontacted_nets;
+    uncontacted_pins_ += c.uncontacted_pins;
+    connected_vias_ += c.connected_vias;
+  }
+  std::vector<std::pair<frLayerNum, odb::Rect>> notch_fill_rects;
+  // (net, index in notch_fill_rects) of every fill written.
+  std::vector<std::pair<int, size_t>> written_fills;
+  // Notch fills in net order, after all nets are written: a fill keeps its
+  // distance to the fills of earlier nets; fillNotches reads the net's own
+  // FlexDR objects and the routing space, which the writes above leave
+  // unchanged.
+  if (params_.notch_fill) {
+    NotchFillIndex fill_index;
+    fill_index.init(layers_.size(),
+                    tile_x0_,
+                    tile_dx_,
+                    tiles_x_,
+                    tile_y0_,
+                    tile_dy_,
+                    tiles_y_);
+    for (size_t k = 0; k < ids.size(); k++) {
+      if (!written[k]) {
+        continue;
+      }
+      const int id = ids[k];
+      const size_t first_fill = notch_fill_rects.size();
+      fillNotches(nets_[id].net, id, notch_fill_rects, fill_index);
+      for (size_t f = first_fill; f < notch_fill_rects.size(); f++) {
+        written_fills.emplace_back(id, f);
+      }
+    }
+  }
+  // A routing space kept for incremental calls holds the notch fills as
+  // routed shapes of their net (patch wires, as routingShapes reads them);
+  // inserted after all nets are written, so the written routing is the
+  // same with and without a kept space.
+  if (record_fixed_ || incremental_active_) {
+    for (const auto& [id, k] : written_fills) {
+      const RShape s
+          = patchShape(notch_fill_rects[k].first, notch_fill_rects[k].second);
+      nets_[id].shapes.push_back(s);
+      changeShape(s, routedType(s.role), id, true, nullptr);
+    }
+  }
+}
+
+void BonnRouteDRImpl::writeSameNetTrace() const
+{
+  const char* dir = std::getenv("RESULTS_DIR");
+  const std::string path = std::string(dir != nullptr ? dir : ".")
+                           + "/bonnroute_same_net_trace.txt";
+  std::ofstream out(path);
+  frTechObject* tech = design_->getTech();
+  auto layer_name = [&](const frLayerNum layer) {
+    return tech->getLayer(layer)->getName();
+  };
+  // Lines: N net wire_type terms; T term option planar offtrack end-vertex
+  // layer x y; R access route nodes (pin to end vertex) layer x y ...; AV
+  // access via; AW access wire; W routed wire with its patch flag; V routed
+  // via. Coordinates in DBU, layers by name.
+  int64_t nets = 0;
+  for (const NetData& net : nets_) {
+    if (!net.routed) {
+      continue;
+    }
+    nets++;
+    out << "N " << net.net->getName() << ' ' << net.wire_type << ' '
+        << net.terms.size() << '\n';
+    for (size_t t = 0; t < net.terms.size(); t++) {
+      const Term& term = net.terms[t];
+      if (term.chosen < 0) {
+        continue;
+      }
+      const AccessOption& option = term.options[term.chosen];
+      const auto [x, y] = graph_.point(option.vertex);
+      out << "T " << t << ' ' << term.chosen << ' ' << option.planar << ' '
+          << option.offtrack << ' ' << layers_[option.z].layer->getName()
+          << ' ' << x << ' ' << y << '\n';
+      out << 'R';
+      for (const br::RouteNode& node : option.route) {
+        out << ' ' << layer_name(node.layer) << ' ' << node.p.x << ' '
+            << node.p.y;
+      }
+      out << '\n';
+      for (const OutVia& via : option.vias) {
+        out << "AV " << via.def->getName() << ' ' << via.point.x() << ' '
+            << via.point.y() << '\n';
+      }
+      for (const OutWire& wire : option.wires) {
+        out << "AW " << layer_name(wire.layer) << ' ' << wire.begin.x() << ' '
+            << wire.begin.y() << ' ' << wire.end.x() << ' ' << wire.end.y()
+            << '\n';
+      }
+    }
+    for (const OutWire& wire : net.wires) {
+      out << "W " << layer_name(wire.layer) << ' ' << wire.begin.x() << ' '
+          << wire.begin.y() << ' ' << wire.end.x() << ' ' << wire.end.y()
+          << ' ' << wire.patch << '\n';
+    }
+    for (const OutVia& via : net.vias) {
+      out << "V " << via.def->getName() << ' ' << via.point.x() << ' '
+          << via.point.y() << '\n';
+    }
+  }
+  logger_->report("BonnRoute DR same-net trace: {} nets, {}.", nets, path);
+}
+
+void BonnRouteDRImpl::fillNotches(
+    frNet* net,
+    const int id,
+    std::vector<std::pair<frLayerNum, odb::Rect>>& fills,
+    NotchFillIndex& fill_index)
+{
+  // drt checks the spacing between separated pieces of one net's metal on
+  // a layer (same-net Metal Spacing): a via pad next to a jog of its own
+  // wire, two via pads one pitch apart, a pad next to a pin shape. Filling
+  // the gap joins the pieces into one polygon.
+  struct Piece
+  {
+    frLayerNum layer;
+    odb::Rect rect;
+    bool routed;
+  };
+  std::vector<Piece> pieces;
+  std::vector<std::pair<frLayerNum, odb::Point>> anchors;
+  for (const auto& shape : net->getShapes()) {
+    if (shape->typeId() != frcPathSeg) {
+      continue;
+    }
+    const auto* seg = static_cast<const frPathSeg*>(shape.get());
+    pieces.push_back({seg->getLayerNum(), seg->getBBox(), true});
+    const auto [b, e] = seg->getPoints();
+    anchors.emplace_back(seg->getLayerNum(), b);
+    anchors.emplace_back(seg->getLayerNum(), e);
+  }
+  for (const auto& via : net->getVias()) {
+    const frViaDef* def = via->getViaDef();
+    pieces.push_back({def->getLayer1Num(), via->getLayer1BBox(), true});
+    pieces.push_back({def->getLayer2Num(), via->getLayer2BBox(), true});
+    anchors.emplace_back(def->getLayer1Num(), via->getOrigin());
+    anchors.emplace_back(def->getLayer2Num(), via->getOrigin());
+  }
+  for (const auto& patch : net->getPatchWires()) {
+    pieces.push_back({patch->getLayerNum(), patch->getBBox(), true});
+  }
+  std::vector<frRect> pin_shapes;
+  for (frInstTerm* it : net->getInstTerms()) {
+    it->getShapes(pin_shapes);
+  }
+  for (frBTerm* bt : net->getBTerms()) {
+    bt->getShapes(pin_shapes);
+  }
+  for (const frRect& r : pin_shapes) {
+    pieces.push_back({r.getLayerNum(), r.getBBox(), false});
+  }
+  const size_t original = pieces.size();
+  for (size_t a = 0; a < original; a++) {
+    if (!pieces[a].routed) {
+      continue;
+    }
+    const frLayerNum layer = pieces[a].layer;
+    const int z = layer >= 0 && layer < static_cast<int>(z_of_fr_.size())
+                      ? z_of_fr_[layer]
+                      : -1;
+    if (z < 0) {
+      continue;
+    }
+    for (size_t b = 0; b < original; b++) {
+      if (b == a || pieces[b].layer != layer || (pieces[b].routed && b < a)) {
+        continue;
+      }
+      const odb::Rect& ra = pieces[a].rect;
+      const odb::Rect& rb = pieces[b].rect;
+      const int gx = std::max(rb.xMin() - ra.xMax(), ra.xMin() - rb.xMax());
+      const int gy = std::max(rb.yMin() - ra.yMax(), ra.yMin() - rb.yMax());
+      odb::Rect fill;
+      int gap = 0;
+      int prl = 0;
+      if (gx > 0 && gy < 0) {
+        gap = gx;
+        prl = -gy;
+        fill.init(std::min(ra.xMax(), rb.xMax()),
+                  std::max(ra.yMin(), rb.yMin()),
+                  std::max(ra.xMin(), rb.xMin()),
+                  std::min(ra.yMax(), rb.yMax()));
+      } else if (gy > 0 && gx < 0) {
+        gap = gy;
+        prl = -gx;
+        fill.init(std::max(ra.xMin(), rb.xMin()),
+                  std::min(ra.yMax(), rb.yMax()),
+                  std::min(ra.xMax(), rb.xMax()),
+                  std::max(ra.yMin(), rb.yMin()));
+      } else {
+        continue;
+      }
+      if (gap >= spacing(z, ra.minDXDY(), rb.minDXDY(), prl)) {
+        continue;
+      }
+      // The joined metal is as wide as the overlap: below the minimum width
+      // the fill would be a Min Width violation (jpeg: 143 new markers).
+      if (prl < static_cast<int>(
+              design_->getTech()->getLayer(layer)->getMinWidth())) {
+        continue;
+      }
+      // Already joined by another piece.
+      if (std::ranges::any_of(pieces, [&](const Piece& c) {
+            return c.layer == layer && c.rect.contains(fill);
+          })) {
+        continue;
+      }
+      // Legal against other nets: the routing space (their routing, pins
+      // and blockages) and the fills written for earlier nets.
+      const bool along_x = fill.dx() >= fill.dy();
+      RShape shape{layer, fill};
+      shape.role = (fill.dx() == fill.dy() || along_x == layers_[z].horizontal)
+                       ? br::ShapeRole::kPreferredWire
+                       : br::ShapeRole::kNonPreferredWire;
+      if (shapeConflicts(shape, id, nullptr)) {
+        continue;
+      }
+      const frCoord need = spacing(z, fill.minDXDY(), fill.minDXDY(), 0);
+      if (fill_index.conflicts(z, fill, need)) {
+        continue;
+      }
+      // Anchored at a via origin or a wire end of the net on this layer
+      // (FlexDR's connectivity check keeps patches only there).
+      const odb::Point center((fill.xMin() + fill.xMax()) / 2,
+                              (fill.yMin() + fill.yMax()) / 2);
+      const std::pair<frLayerNum, odb::Point>* anchor = nullptr;
+      int64_t best = std::numeric_limits<int64_t>::max();
+      for (const auto& candidate : anchors) {
+        if (candidate.first != layer) {
+          continue;
+        }
+        const int64_t d
+            = odb::Point::manhattanDistance(candidate.second, center);
+        if (d < best) {
+          best = d;
+          anchor = &candidate;
+        }
+      }
+      if (anchor == nullptr) {
+        continue;
+      }
+      auto pwire = std::make_unique<frPatchWire>();
+      pwire->setLayerNum(layer);
+      pwire->setOrigin(anchor->second);
+      odb::Rect offset = fill;
+      offset.moveDelta(-anchor->second.x(), -anchor->second.y());
+      pwire->setOffsetBox(offset);
+      net->addPatchWire(std::move(pwire));
+      pieces.push_back({layer, fill, true});
+      fills.emplace_back(layer, fill);
+      fill_index.insert(z, fill);
+      notch_fills_++;
+    }
+  }
+}
+
+namespace {
+
+// FNV-1a style 64-bit digest of integer sequences (log fingerprints of the
+// setup and routing results; equal runs print equal digests).
+struct Digest
+{
+  uint64_t value = 1469598103934665603ULL;
+  void add(const int64_t v)
+  {
+    value ^= static_cast<uint64_t>(v);
+    value *= 1099511628211ULL;
+  }
+  void add(const odb::Point& p)
+  {
+    add(p.x());
+    add(p.y());
+  }
+  void add(const odb::Rect& r)
+  {
+    add(r.xMin());
+    add(r.yMin());
+    add(r.xMax());
+    add(r.yMax());
+  }
+};
+
+}  // namespace
+
+uint64_t BonnRouteDRImpl::accessDigest() const
+{
+  Digest d;
+  for (const NetData& net : nets_) {
+    d.add(net.id);
+    d.add(net.skip);
+    for (const Term& term : net.terms) {
+      d.add(static_cast<int64_t>(term.options.size()));
+      d.add(term.primary);
+      d.add(term.reservation_active);
+      for (const AccessOption& o : term.options) {
+        d.add(static_cast<int64_t>(o.vertex));
+        d.add(o.cost);
+        d.add(o.z);
+        d.add(o.planar);
+        d.add(o.ap);
+        d.add(o.ap_layer);
+        d.add(o.offtrack);
+        d.add(o.pin_via);
+        for (const OutWire& w : o.wires) {
+          d.add(w.layer);
+          d.add(w.begin);
+          d.add(w.end);
+          d.add(w.patch);
+        }
+        for (const OutVia& v : o.vias) {
+          d.add(v.def->getCutLayerNum());
+          d.add(
+              static_cast<int64_t>(std::hash<std::string>()(v.def->getName())));
+          d.add(v.point);
+        }
+        for (const br::RouteNode& n : o.route) {
+          d.add(n.layer);
+          d.add(n.p.x);
+          d.add(n.p.y);
+        }
+      }
+      for (const RShape& r : term.reservation) {
+        d.add(r.layer);
+        d.add(r.rect);
+        d.add(static_cast<int64_t>(r.role));
+      }
+    }
+  }
+  return d.value;
+}
+
+uint64_t BonnRouteDRImpl::routingDigest() const
+{
+  Digest d;
+  for (const NetData& net : nets_) {
+    d.add(net.id);
+    d.add(net.routed);
+    for (const OutWire& w : net.wires) {
+      d.add(w.layer);
+      d.add(w.begin);
+      d.add(w.end);
+      d.add(w.patch);
+    }
+    for (const OutVia& v : net.vias) {
+      d.add(v.def->getCutLayerNum());
+      d.add(static_cast<int64_t>(std::hash<std::string>()(v.def->getName())));
+      d.add(v.point);
+    }
+    for (const auto& [layer, p] : net.pin_points) {
+      d.add(layer);
+      d.add(p);
+    }
+  }
+  return d.value;
+}
+
+}  // namespace drt

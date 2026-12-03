@@ -21,8 +21,11 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -294,7 +297,15 @@ class BonnRouteGlobal
     double timing_weight = 0.0;
     int oracle_failures = 0;
   };
-  struct Scratch;
+  // Destructive interference size of the x86-64/AArch64 targets we build for.
+  static constexpr std::size_t kCacheLine = 64;
+  // Stage and phase timing of the reports (wall clock).
+  using SteadyClock = std::chrono::steady_clock;
+  static double secondsBetween(const SteadyClock::time_point from,
+                               const SteadyClock::time_point to)
+  {
+    return std::chrono::duration<double>(to - from).count();
+  }
   // Cost and path signature of one Algorithm 1 connection (goal_check).
   struct Segment
   {
@@ -311,6 +322,83 @@ class BonnRouteGlobal
     int16_t layer;
     int16_t x;
     int16_t y;
+  };
+  // Per-thread Dijkstra state over the search region, reset by epoch stamps.
+  // Each thread's instance is cache-line aligned: the heap's end pointer is
+  // written on every push and pop, and must not share a line with another
+  // thread's vector headers (std::vector<Scratch> stores them contiguously).
+  struct alignas(kCacheLine) Scratch
+  {
+    std::vector<double> dist;
+    std::vector<int32_t> parent;
+    std::vector<uint32_t> stamp;
+    std::vector<uint32_t> tree_stamp;
+    std::vector<uint32_t> term_stamp;
+    std::vector<int32_t> term;
+    std::vector<std::pair<double, int64_t>> heap;
+    std::vector<GoalEntry> goal_heap;
+    uint32_t epoch = 0;
+    int64_t pops = 0;
+    int64_t settled = 0;
+    // Wall seconds spent in buildCandidate by this thread.
+    double build_seconds = 0.0;
+    // buildCandidate's forest: tree vertices sorted by edgeIndex() key, and
+    // per vertex its links (CSR), forest degree and state.
+    struct TreeVertex
+    {
+      uint32_t key;
+      int16_t layer;
+      int16_t x;
+      int16_t y;
+    };
+    struct TreeLink
+    {
+      int32_t neighbor;  // vertex id
+      int32_t pin;       // GRNet pin of a pin link, -1 for a wire or via
+    };
+    std::vector<TreeVertex> tree_vertices;
+    std::vector<std::array<uint32_t, 3>> tree_edges;  // calls without a key
+    std::vector<std::array<int32_t, 2>> edge_ends;
+    std::vector<int32_t> link_begin;
+    std::vector<int32_t> link_fill;
+    std::vector<TreeLink> links;
+    std::vector<int32_t> degree;
+    std::vector<uint8_t> alive;
+    std::vector<uint8_t> visited;
+    std::vector<uint8_t> pinned;
+    std::vector<int32_t> cell_begin;   // per terminal, into cell_vertex
+    std::vector<int32_t> cell_vertex;  // vertex of each terminal cell, or -1
+    std::vector<int32_t> terminal_begin;
+    std::vector<int32_t> terminal_ids;
+    std::vector<int32_t> present;
+    std::vector<int32_t> leaves;
+    std::vector<int32_t> representative;
+    std::vector<std::pair<int32_t, int32_t>> dfs_stack;
+    // Reusable scratch buffers for computeCandidateDemand().
+    std::vector<std::array<int, 3>> usage_wires;
+    std::vector<std::array<int, 4>> usage_spans;
+    std::vector<std::pair<uint32_t, double>> usage_buf;
+
+    // n vertices; dist / parent / stamp are per (vertex, via state) node.
+    void prepare(const size_t n)
+    {
+      if (tree_stamp.size() < n) {
+        dist.resize(3 * n);
+        parent.resize(3 * n);
+        stamp.resize(3 * n, 0);
+        tree_stamp.resize(n, 0);
+        term_stamp.resize(n, 0);
+        term.resize(n);
+      }
+      if (++epoch == 0) {
+        std::ranges::fill(stamp, 0);
+        std::ranges::fill(tree_stamp, 0);
+        std::ranges::fill(term_stamp, 0);
+        epoch = 1;
+      }
+      heap.clear();
+      goal_heap.clear();
+    }
   };
   struct GoalTarget
   {
@@ -506,8 +594,18 @@ class BonnRouteGlobal
   // Concurrent variant: atomic log-price adds and monotone weight stores.
   void applyPricesConcurrent(const Candidate& candidate);
   // Price reads that tolerate concurrent updates (plain loads on x86).
-  double price(uint32_t r) const;
-  double objectiveWeight() const;
+  double price(const uint32_t r) const
+  {
+    double out;
+    __atomic_load(&weight_[r], &out, __ATOMIC_RELAXED);
+    return out;
+  }
+  double objectiveWeight() const
+  {
+    double out;
+    __atomic_load(&objective_weight_, &out, __ATOMIC_RELAXED);
+    return out;
+  }
   void resourceSharingConcurrent(double log_tolerance,
                                  double initial_log_objective);
   // Largest fractional edge load so far: max ln y_r / (epsilon * phases).

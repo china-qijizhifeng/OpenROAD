@@ -130,7 +130,10 @@ cc_library(
     srcs = [
         "src/cugr/src/BonnRoute.cpp",
         "src/cugr/src/BonnRouteCapacity.cpp",
+        "src/cugr/src/BonnRouteOracle.cpp",
+        "src/cugr/src/BonnRouteParams.cpp",
         "src/cugr/src/BonnRouteResources.cpp",
+        "src/cugr/src/BonnRouteSharing.cpp",
         "src/cugr/src/CUGR.cpp",
         "src/cugr/src/Design.cpp",
         "src/cugr/src/GRNet.cpp",

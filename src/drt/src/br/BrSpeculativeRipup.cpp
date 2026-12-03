@@ -11,11 +11,11 @@
 #include <utility>
 #include <vector>
 
-#include "br/BonnRouteDR.h"
+#include "br/BrDRInternal.h"
 
 namespace drt {
 
-void BonnRouteDR::searchRipupBatch(const std::vector<int>& queue,
+void BonnRouteDRImpl::searchRipupBatch(const std::vector<int>& queue,
                                    const size_t first,
                                    const int pass,
                                    RipupBatch& batch)
@@ -70,7 +70,7 @@ void BonnRouteDR::searchRipupBatch(const std::vector<int>& queue,
   }
 }
 
-BonnRouteDR::RipupCandidate* BonnRouteDR::reuseRipupCandidate(
+BonnRouteDRImpl::RipupCandidate* BonnRouteDRImpl::reuseRipupCandidate(
     const size_t index,
     const int id,
     RipupBatch& batch)
@@ -91,7 +91,7 @@ BonnRouteDR::RipupCandidate* BonnRouteDR::reuseRipupCandidate(
   return nullptr;
 }
 
-void BonnRouteDR::completeSerialRipup(const int id,
+void BonnRouteDRImpl::completeSerialRipup(const int id,
                                       const bool routed,
                                       const std::vector<SavedRouting>& journal,
                                       std::vector<int>& unrouted)
@@ -114,7 +114,7 @@ void BonnRouteDR::completeSerialRipup(const int id,
   nets_[id].left_term = term;
 }
 
-void BonnRouteDR::routeSerialRipupPass(std::vector<int>& queue,
+void BonnRouteDRImpl::routeSerialRipupPass(std::vector<int>& queue,
                                        const int pass,
                                        const int64_t settled_budget,
                                        int64_t& serial_settled,

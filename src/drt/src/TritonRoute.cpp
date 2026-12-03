@@ -10,6 +10,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -24,6 +25,7 @@
 #include "boost/bind/bind.hpp"
 #include "boost/geometry/geometry.hpp"
 #include "br/BonnRouteDR.h"
+#include "br/BonnRouteDRParams.h"
 #include "br/BrIoPinRepair.h"
 #include "db/infra/frSegStyle.h"
 #include "db/obj/frShape.h"

@@ -9,8 +9,8 @@
 #include <utility>
 #include <vector>
 
-#include "br/BonnRouteDR.h"
 #include "br/BrCore.h"
+#include "br/BrDRInternal.h"
 #include "br/BrGeometry.h"
 #include "br/BrSameNetLabels.h"
 #include "br/BrWireModel.h"
@@ -22,7 +22,8 @@
 
 namespace drt {
 
-BonnRouteDR::LabelRules::LabelRules(const BonnRouteDR& router,
+BonnRouteDRImpl::LabelRules::LabelRules(
+    const BonnRouteDRImpl& router,
                                     const NetData& net,
                                     const std::vector<std::vector<char>>& valid)
     : br::SameNetLabelRules(router.shape_classes_,
@@ -55,7 +56,7 @@ BonnRouteDR::LabelRules::LabelRules(const BonnRouteDR& router,
 }
 
 template <typename Sink>
-void BonnRouteDR::LabelRules::place(const RShape& shape, Sink&& sink) const
+void BonnRouteDRImpl::LabelRules::place(const RShape& shape, Sink&& sink) const
 {
   const int g = router_.gridLayer(shape.layer);
   if (g < 0 || g >= router_.track_grid_layers_) {
@@ -68,7 +69,7 @@ void BonnRouteDR::LabelRules::place(const RShape& shape, Sink&& sink) const
 }
 
 template <typename Sink>
-void BonnRouteDR::LabelRules::placeOption(const AccessOption& option,
+void BonnRouteDRImpl::LabelRules::placeOption(const AccessOption& option,
                                           Sink&& sink)
 {
   scratch_.clear();
@@ -83,7 +84,7 @@ void BonnRouteDR::LabelRules::placeOption(const AccessOption& option,
   }
 }
 
-void BonnRouteDR::LabelRules::prepare(const br::SearchRequest& request)
+void BonnRouteDRImpl::LabelRules::prepare(const br::SearchRequest& request)
 {
   request_ = &request;
   source_options_.clear();
@@ -113,7 +114,7 @@ void BonnRouteDR::LabelRules::prepare(const br::SearchRequest& request)
   setEntries(static_cast<int>(source_options_.size()), target_vertices_);
 }
 
-void BonnRouteDR::LabelRules::fillStatic()
+void BonnRouteDRImpl::LabelRules::fillStatic()
 {
   auto sink = [this](const int g, const br::Rect& rect, const br::ClassId cls) {
     addStaticShape(g, rect, cls);
@@ -147,7 +148,7 @@ void BonnRouteDR::LabelRules::fillStatic()
   }
 }
 
-void BonnRouteDR::LabelRules::fillSource(const int source)
+void BonnRouteDRImpl::LabelRules::fillSource(const int source)
 {
   const AccessOption& option = net_.terms[0].options[source_options_[source]];
   placeOption(option,
@@ -156,7 +157,7 @@ void BonnRouteDR::LabelRules::fillSource(const int source)
               });
 }
 
-void BonnRouteDR::LabelRules::fillTarget(const int target)
+void BonnRouteDRImpl::LabelRules::fillTarget(const int target)
 {
   // connectInRegion: target id = term * 1024 + option.
   const int id = request_->targets[target].id;
@@ -167,7 +168,7 @@ void BonnRouteDR::LabelRules::fillTarget(const int target)
               });
 }
 
-void BonnRouteDR::LabelRules::reportConflicts(const uint8_t outcome)
+void BonnRouteDRImpl::LabelRules::reportConflicts(const uint8_t outcome)
 {
   static constexpr const char* kOutcomes[]
       = {"off",

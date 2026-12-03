@@ -31,7 +31,7 @@
 #include <vector>
 
 #include "ant/AntennaChecker.hh"
-#include "br/BonnRouteDR.h"
+#include "br/BrDRInternal.h"
 #include "br/BrIncrementalCore.h"
 #include "db/obj/frBTerm.h"
 #include "db/obj/frBlock.h"
@@ -93,7 +93,7 @@ const frInst* ownerInst(const frBlockObject* obj)
 
 }  // namespace
 
-void BonnRouteDR::gridOnlyChange(const RShape& shape,
+void BonnRouteDRImpl::gridOnlyChange(const RShape& shape,
                                  const br::ShapeType type,
                                  const int owner,
                                  const bool insert)
@@ -124,7 +124,7 @@ void BonnRouteDR::gridOnlyChange(const RShape& shape,
   }
 }
 
-void BonnRouteDR::enableIncrementalDiscounts()
+void BonnRouteDRImpl::enableIncrementalDiscounts()
 {
   if (incremental_discounts_ || !params_.incremental_reservations
       || params_.discount_denominator <= 1) {
@@ -164,13 +164,13 @@ void BonnRouteDR::enableIncrementalDiscounts()
   incremental_discounts_ = true;
 }
 
-bool BonnRouteDR::residentFor(const frDesign* design) const
+bool BonnRouteDRImpl::residentFor(const frDesign* design) const
 {
   return design != nullptr && built_design_ == design
          && built_block_ == design->getTopBlock() && !layers_.empty();
 }
 
-uint64_t BonnRouteDR::routingFingerprint(const frNet* net)
+uint64_t BonnRouteDRImpl::routingFingerprint(const frNet* net)
 {
   // Order-independent: FlexDR may reorder the routing objects.
   uint64_t h = 0;
@@ -192,7 +192,7 @@ uint64_t BonnRouteDR::routingFingerprint(const frNet* net)
   return n == 0 ? 0 : mix(h ^ n);
 }
 
-uint64_t BonnRouteDR::termsFingerprint(const frNet* net)
+uint64_t BonnRouteDRImpl::termsFingerprint(const frNet* net)
 {
   uint64_t h = 0;
   for (const frInstTerm* it : net->getInstTerms()) {
@@ -204,7 +204,7 @@ uint64_t BonnRouteDR::termsFingerprint(const frNet* net)
   return mix(h ^ (net->getInstTerms().size() << 20) ^ net->getBTerms().size());
 }
 
-void BonnRouteDR::routingShapes(const frNet* net,
+void BonnRouteDRImpl::routingShapes(const frNet* net,
                                 std::vector<RShape>& shapes) const
 {
   shapes.clear();
@@ -264,7 +264,7 @@ void BonnRouteDR::routingShapes(const frNet* net,
   }
 }
 
-BonnRouteDR::RShape BonnRouteDR::patchShape(const frLayerNum layer,
+BonnRouteDRImpl::RShape BonnRouteDRImpl::patchShape(const frLayerNum layer,
                                             const odb::Rect& rect) const
 {
   const int num_fr = static_cast<int>(z_of_fr_.size());
@@ -280,7 +280,7 @@ BonnRouteDR::RShape BonnRouteDR::patchShape(const frLayerNum layer,
               : br::ShapeRole::kNonPreferredWire};
 }
 
-void BonnRouteDR::checkRoutingSpace(int64_t& nets, int64_t& uncovered) const
+void BonnRouteDRImpl::checkRoutingSpace(int64_t& nets, int64_t& uncovered) const
 {
   nets = 0;
   uncovered = 0;
@@ -303,7 +303,7 @@ void BonnRouteDR::checkRoutingSpace(int64_t& nets, int64_t& uncovered) const
   }
 }
 
-void BonnRouteDR::setInputShapes(NetData& net,
+void BonnRouteDRImpl::setInputShapes(NetData& net,
                                  const bool present,
                                  br::FastGridBuilder::PendingRemovals* pending)
 {
@@ -339,7 +339,7 @@ void BonnRouteDR::setInputShapes(NetData& net,
   net.input_present = false;
 }
 
-int BonnRouteDR::ndrType(const frNet* net) const
+int BonnRouteDRImpl::ndrType(const frNet* net) const
 {
   if (!net->hasNDR()) {
     return 0;
@@ -348,7 +348,7 @@ int BonnRouteDR::ndrType(const frNet* net) const
   return it != ndr_type_.end() ? it->second : 0;
 }
 
-int BonnRouteDR::addNetData(frNet* net)
+int BonnRouteDRImpl::addNetData(frNet* net)
 {
   NetData data;
   data.net = net;
@@ -371,7 +371,7 @@ int BonnRouteDR::addNetData(frNet* net)
   return nets_.back().id;
 }
 
-bool BonnRouteDR::routableType(const NetData& data) const
+bool BonnRouteDRImpl::routableType(const NetData& data) const
 {
   // Nets with input routing need no guides: repair_antennas
   // -keep_detailed_wires leaves them without guides, and their routing
@@ -390,7 +390,7 @@ bool BonnRouteDR::routableType(const NetData& data) const
            || (!net->hasGuides() && !data.input_present));
 }
 
-void BonnRouteDR::recordFixedShape(const frBlockObject* obj,
+void BonnRouteDRImpl::recordFixedShape(const frBlockObject* obj,
                                    const RShape& shape,
                                    const br::ShapeType type,
                                    const int owner)
@@ -401,7 +401,7 @@ void BonnRouteDR::recordFixedShape(const frBlockObject* obj,
   }
 }
 
-void BonnRouteDR::recordInstanceState(const frInst* inst,
+void BonnRouteDRImpl::recordInstanceState(const frInst* inst,
                                       InstRecord& record) const
 {
   record.name = inst->getName();
@@ -414,7 +414,7 @@ void BonnRouteDR::recordInstanceState(const frInst* inst,
   }
 }
 
-void BonnRouteDR::readInstanceShapes(const frInst* inst, InstRecord& record)
+void BonnRouteDRImpl::readInstanceShapes(const frInst* inst, InstRecord& record)
 {
   // The instance's pins and obstructions, as buildFixed reads them.
   frRegionQuery* rq = design_->getRegionQuery();
@@ -451,7 +451,7 @@ void BonnRouteDR::readInstanceShapes(const frInst* inst, InstRecord& record)
   }
 }
 
-void BonnRouteDR::removeInstanceShapes(InstRecord& record, SyncStats& stats)
+void BonnRouteDRImpl::removeInstanceShapes(InstRecord& record, SyncStats& stats)
 {
   br::FastGridBuilder::PendingRemovals pending;
   for (const FixedEntry& e : record.shapes) {
@@ -472,7 +472,7 @@ void BonnRouteDR::removeInstanceShapes(InstRecord& record, SyncStats& stats)
   record.shapes.clear();
 }
 
-void BonnRouteDR::syncInstances(SyncStats& stats)
+void BonnRouteDRImpl::syncInstances(SyncStats& stats)
 {
   for (auto& [inst, record] : inst_records_) {
     record.seen = false;
@@ -527,7 +527,7 @@ void BonnRouteDR::syncInstances(SyncStats& stats)
   }
 }
 
-void BonnRouteDR::syncNets(SyncStats& stats)
+void BonnRouteDRImpl::syncNets(SyncStats& stats)
 {
   frBlock* block = design_->getTopBlock();
   // Nets whose routing fingerprint changed (or that BonnRoute routed in
@@ -645,7 +645,7 @@ void BonnRouteDR::syncNets(SyncStats& stats)
   }
 }
 
-void BonnRouteDR::insertDesignRouting()
+void BonnRouteDRImpl::insertDesignRouting()
 {
   grid_only_ = true;
   for (NetData& data : nets_) {
@@ -662,7 +662,7 @@ void BonnRouteDR::insertDesignRouting()
   grid_.compact();
 }
 
-void BonnRouteDR::buildFromDesign()
+void BonnRouteDRImpl::buildFromDesign()
 {
   utl::Timer timer;
   if (modernSearch() && params_.use_intervals) {
@@ -714,7 +714,7 @@ void BonnRouteDR::buildFromDesign()
   }
 }
 
-void BonnRouteDR::keepRoutingSpace()
+void BonnRouteDRImpl::keepRoutingSpace()
 {
   for (const auto& up : design_->getTopBlock()->getInsts()) {
     recordInstanceState(up.get(), inst_records_[up.get()]);
@@ -747,7 +747,7 @@ void BonnRouteDR::keepRoutingSpace()
   built_block_ = design_->getTopBlock();
 }
 
-bool BonnRouteDR::prepareNet(NetData& net,
+bool BonnRouteDRImpl::prepareNet(NetData& net,
                              const std::unordered_set<const frInst*>& changed)
 {
   if (net.prepared) {
@@ -883,7 +883,7 @@ bool BonnRouteDR::prepareNet(NetData& net,
   return !net.skip;
 }
 
-int BonnRouteDR::routingComponents(const frNet* net) const
+int BonnRouteDRImpl::routingComponents(const frNet* net) const
 {
   std::vector<RShape> shapes;
   routingShapes(net, shapes);
@@ -962,7 +962,7 @@ int BonnRouteDR::routingComponents(const frNet* net) const
   return static_cast<int>(roots.size());
 }
 
-void BonnRouteDR::classifyInput(const NetData& net,
+void BonnRouteDRImpl::classifyInput(const NetData& net,
                                 InputClassification& out) const
 {
   out = InputClassification{};
@@ -1080,7 +1080,7 @@ void BonnRouteDR::classifyInput(const NetData& net,
         });
 }
 
-void BonnRouteDR::applyClassification(NetData& net,
+void BonnRouteDRImpl::applyClassification(NetData& net,
                                       const InputClassification& c,
                                       ClassifyStats& stats)
 {
@@ -1159,7 +1159,7 @@ void BonnRouteDR::applyClassification(NetData& net,
   net.keeps_input = true;
 }
 
-void BonnRouteDR::mergeKeptComponents(NetData& net,
+void BonnRouteDRImpl::mergeKeptComponents(NetData& net,
                                       const InputClassification& c)
 {
   // Kept pieces per component label.
@@ -1339,7 +1339,7 @@ bool isAntennaCell(const frInstTerm* it)
 
 }  // namespace
 
-void BonnRouteDR::antennaViolationsOf(
+void BonnRouteDRImpl::antennaViolationsOf(
     const std::vector<int>& ids,
     std::unordered_map<int, std::vector<GateViolation>>& out) const
 {
@@ -1385,7 +1385,7 @@ void BonnRouteDR::antennaViolationsOf(
   }
 }
 
-bool BonnRouteDR::planDiodeConnection(
+bool BonnRouteDRImpl::planDiodeConnection(
     const NetData& net,
     const InputClassification& c,
     const std::vector<GateViolation>* violations,
@@ -1476,7 +1476,7 @@ bool BonnRouteDR::planDiodeConnection(
   return true;
 }
 
-void BonnRouteDR::diodeTargets(const InputClassification& c,
+void BonnRouteDRImpl::diodeTargets(const InputClassification& c,
                                DiodeConnection& dc,
                                const int cap) const
 {
@@ -1585,7 +1585,7 @@ void BonnRouteDR::diodeTargets(const InputClassification& c,
   }
 }
 
-bool BonnRouteDR::routeDiodeNet(const int id,
+bool BonnRouteDRImpl::routeDiodeNet(const int id,
                                 const InputClassification& c,
                                 DiodeConnection& dc)
 {
@@ -1669,7 +1669,7 @@ bool BonnRouteDR::routeDiodeNet(const int id,
   return true;
 }
 
-bool BonnRouteDR::joinedOnLowLayers(const frNet* net,
+bool BonnRouteDRImpl::joinedOnLowLayers(const frNet* net,
                                     const frInstTerm* a,
                                     const frInstTerm* b,
                                     const int cap) const
@@ -1718,7 +1718,7 @@ bool BonnRouteDR::joinedOnLowLayers(const frNet* net,
   return root[node_a] == root[node_b];
 }
 
-bool BonnRouteDR::prepareVictim(const int id)
+bool BonnRouteDRImpl::prepareVictim(const int id)
 {
   if (!incremental_active_) {
     return true;
@@ -1737,7 +1737,7 @@ bool BonnRouteDR::prepareVictim(const int id)
   return true;
 }
 
-void BonnRouteDR::routeIncremental(std::vector<odb::Rect>& regions)
+void BonnRouteDRImpl::routeIncremental(std::vector<odb::Rect>& regions)
 {
   utl::Timer timer;
   regions.clear();
