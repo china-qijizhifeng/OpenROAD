@@ -193,6 +193,20 @@ bool BonnRouteParams::set(const std::string& name, const double value)
     coupling_fraction = std::clamp(value, 0.0, 1.0);
   } else if (name == "resource_adapt") {
     resource_adapt = value != 0.0;
+  } else if (name == "timing_extra_space") {
+    timing_extra_space = value != 0.0;
+  } else if (name == "timing_target") {
+    timing_target = value;
+  } else if (name == "timing_critical_share") {
+    timing_critical_share = std::clamp(value, 0.0, 1.0);
+  } else if (name == "timing_slack_margin_ps") {
+    timing_slack_margin_ps = std::max(0.0, value);
+  } else if (name == "timing_weight_exponent") {
+    timing_weight_exponent = std::max(0.0, value);
+  } else if (name == "timing_clock_weight") {
+    timing_clock_weight = std::max(0.0, value);
+  } else if (name == "timing_export") {
+    timing_export = value != 0.0;
   } else if (name == "verbose") {
     verbose = value != 0.0;
   } else {
@@ -781,7 +795,8 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
     }
   };
   const double obj = objectiveWeight();
-  const bool extra = params_.extra_space && !objective_only;
+  const bool net_extra = netUsesSpace(state);
+  const bool extra = net_extra && !objective_only;
   double last_connection_cost = 0.0;
   while (!heap_empty() && remaining > 0) {
     double d;
@@ -878,7 +893,7 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
         double c = wireCost(l, ex, ey, factor);
         if (extra) {
           // Eq. (1): the edge cost with the optimum extra space.
-          c += spaceCost(l, ex, ey, nullptr);
+          c += spaceCost(l, ex, ey, state.timing_weight, nullptr);
         }
         return c;
       };
@@ -941,7 +956,7 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
   result.search_cost = last_connection_cost;
   // Canonical tree (TreeKey): unit edges in edgeIndex() numbering, and the
   // cells of their ends for buildCandidate.
-  const bool keyed = !objective_only && !params_.extra_space;
+  const bool keyed = !objective_only && !net_extra;
   std::vector<std::array<uint32_t, 3>>& tree_edges
       = keyed ? result.key.edges : scratch.tree_edges;
   tree_edges.clear();
@@ -1802,15 +1817,15 @@ bool BonnRouteGlobal::buildCandidate(
   auto& usage = scratch.usage_buf;
   computeCandidateDemand(state, candidate, scratch, usage);
   candidate.space.clear();
-  if (params_.extra_space) {
+  if (netUsesSpace(state)) {
     // Sec. 2.2: b* = (chi(T*), s) with the extra space s that minimizes
-    // each edge's cost; the edge uses w(n, e) + s, power and yield their
-    // gamma(s) (Fig. 1).
+    // each edge's cost; the edge uses w(n, e) + s, power, yield and timing
+    // capacitance their gamma(s) (Fig. 1; Held et al., TCAD 2018).
     double power = 0.0;
     double yield = 0.0;
     for (const auto& [l, x, y] : scratch.usage_wires) {
       double space = 0.0;
-      spaceCost(l, x, y, &space);
+      spaceCost(l, x, y, state.timing_weight, &space);
       const uint32_t r = edgeIndex(l, x, y);
       if (space > 0.0) {
         usage.emplace_back(r, space);
@@ -1825,6 +1840,9 @@ bool BonnRouteGlobal::buildCandidate(
     }
     if (use_yield_) {
       usage.emplace_back(yield_resource_, yield);
+    }
+    if (use_timing_ && state.timing_weight > 0.0) {
+      usage.emplace_back(timing_resource_, state.timing_weight * power);
     }
   }
   std::ranges::sort(usage);
@@ -1999,15 +2017,57 @@ void BonnRouteGlobal::zeroSpaceResources(const Candidate& candidate,
 //    layers, so x0 <= d on every layer.
 // NDR nets use w(n, e) = their NDR factor for the space resource and the
 // default-wire power / yield models.
+bool BonnRouteGlobal::netUsesSpace(const NetState& state) const
+{
+  if (!use_space_) {
+    return false;
+  }
+  return use_power_ || use_yield_ || (use_timing_ && state.timing_weight > 0.0);
+}
+
 void BonnRouteGlobal::initSpaceModels()
 {
   num_edges_ = static_cast<uint32_t>(num_layers_) * x_size_ * y_size_;
   power_resource_ = num_edges_;
   yield_resource_ = num_edges_ + 1;
+  timing_resource_ = num_edges_ + 2;
+  use_space_ = params_.extra_space || params_.timing_extra_space;
   use_power_ = params_.extra_space && params_.power_target > 0.0;
   use_yield_ = params_.extra_space && params_.yield_target > 0.0;
+  use_timing_ = params_.timing_extra_space && params_.timing_target > 0.0;
   space_grid_.step = params_.extra_space_step;
-  space_grid_.max = params_.extra_space ? params_.extra_space_max : 0.0;
+  space_grid_.max = use_space_ ? params_.extra_space_max : 0.0;
+
+  if (use_timing_) {
+    if (timing_weights_.size() == states_.size()) {
+      for (size_t i = 0; i < states_.size(); i++) {
+        states_[i].timing_weight = std::max(0.0, timing_weights_[i]);
+      }
+    } else {
+      std::vector<bonnroute::TimingNetInput> inputs;
+      inputs.reserve(states_.size());
+      for (size_t i = 0; i < states_.size(); i++) {
+        GRNet* net = states_[i].net;
+        odb::dbNet* db_net = net != nullptr ? net->getDbNet() : nullptr;
+        const bool is_clock = db_net != nullptr
+                              && db_net->getSigType() == odb::dbSigType::CLOCK;
+        const double slack = net != nullptr
+                                 ? static_cast<double>(net->getSlack())
+                                 : bonnroute::kUnconstrainedSlack;
+        inputs.push_back({static_cast<int>(i), slack, is_clock});
+      }
+      bonnroute::TimingWeightConfig config;
+      config.critical_share = params_.timing_critical_share;
+      config.slack_margin_ps = params_.timing_slack_margin_ps;
+      config.weight_exponent = params_.timing_weight_exponent;
+      config.clock_weight = params_.timing_clock_weight;
+      const std::vector<bonnroute::NetTimingInfo> infos
+          = bonnroute::computeNetTimingWeights(inputs, config);
+      for (size_t i = 0; i < states_.size(); i++) {
+        states_[i].timing_weight = infos[i].weight;
+      }
+    }
+  }
   const Design* design = grid_graph_->getDesign();
   double defect = std::numeric_limits<double>::max();
   for (int l = std::max(0, min_layer_); l < num_layers_; l++) {
@@ -2034,7 +2094,7 @@ void BonnRouteGlobal::initSpaceModels()
         grid_graph_->getLibDBU(),
         params_.coupling_fraction,
         defect));
-    if (params_.extra_space && params_.verbose && l >= min_layer_) {
+    if (use_space_ && params_.verbose && l >= min_layer_) {
       const bonnroute::SpaceLayerModel& m = space_model_.back();
       logger_->report(
           "BonnRoute extra space model {}: gap {:.0f}, growth {:.0f} DBU per "
@@ -2052,16 +2112,28 @@ void BonnRouteGlobal::initSpaceModels()
 double BonnRouteGlobal::spaceCost(const int layer,
                                   const int x,
                                   const int y,
+                                  const double timing_weight,
                                   double* space) const
 {
-  const bonnroute::SpaceLayerModel& m = space_model_[layer];
-  const double length = edgeLength(layer, x, y);
   const double p = use_power_ ? price(power_resource_) : 0.0;
   const double q = use_yield_ ? price(yield_resource_) : 0.0;
-  const double shape = length * (p * m.powerShape() + q * m.yieldShape());
+  const double t = (use_timing_ && timing_weight > 0.0)
+                       ? price(timing_resource_) * timing_weight
+                       : 0.0;
+  if (p == 0.0 && q == 0.0 && t == 0.0) {
+    if (space != nullptr) {
+      *space = 0.0;
+    }
+    return 0.0;
+  }
+  const bonnroute::SpaceLayerModel& m = space_model_[layer];
+  const double length = edgeLength(layer, x, y);
+  const double cap_price = p + t;
+  const double shape
+      = length * (cap_price * m.powerShape() + q * m.yieldShape());
   const double constant
       = length
-        * (p * m.ground_capacitance
+        * (cap_price * m.ground_capacitance
            + q * m.defect_size * m.defect_size / (2.0 * m.wire_width));
   bonnroute::SpaceGrid grid = space_grid_;
   if (layer < min_layer_) {
@@ -2077,22 +2149,28 @@ double BonnRouteGlobal::spaceCost(const int layer,
 
 // Sec. 2.1: "For the objective function, we do not have an upper bound a
 // priori, but we can guess a value that we expect to be achievable and
-// adapt it if needed." The power and yield bounds start at their targets
-// times the congestion-free value without extra space. A bound grows when
-// its resource's average load lambda_r exceeds the larger of 1 and the
+// adapt it if needed." The power, yield and timing bounds start at their
+// targets times the congestion-free value without extra space. A bound grows
+// when its resource's average load lambda_r exceeds the larger of 1 and the
 // largest edge load by more than 5%: then the bound is not achievable
 // alongside the edge capacities. The log price is rescaled to the new bound
 // (ln y_r = eps * sum of g_n^r); prices of this resource may then fall, so
 // the reuse certificates based on earlier oracle values are dropped.
 std::string BonnRouteGlobal::resourceLoads(const int done) const
 {
-  if (!params_.extra_space) {
+  if (!use_space_) {
     return "";
   }
   const double scale = params_.epsilon * done;
-  return fmt::format(", power load {:.3f}, yield load {:.3f}",
-                     use_power_ ? log_price_[power_resource_] / scale : 0.0,
-                     use_yield_ ? log_price_[yield_resource_] / scale : 0.0);
+  std::string out
+      = fmt::format(", power load {:.3f}, yield load {:.3f}",
+                    use_power_ ? log_price_[power_resource_] / scale : 0.0,
+                    use_yield_ ? log_price_[yield_resource_] / scale : 0.0);
+  if (use_timing_) {
+    out += fmt::format(", timing load {:.3f}",
+                       log_price_[timing_resource_] / scale);
+  }
+  return out;
 }
 
 void BonnRouteGlobal::adaptResourceBounds(const int done)
@@ -2107,9 +2185,11 @@ void BonnRouteGlobal::adaptResourceBounds(const int done)
   }
   const double reference = std::max(1.0, edge / scale);
   bool changed = false;
-  for (const uint32_t r : {power_resource_, yield_resource_}) {
+  for (const uint32_t r :
+       {power_resource_, yield_resource_, timing_resource_}) {
     if ((r == power_resource_ && !use_power_)
-        || (r == yield_resource_ && !use_yield_)) {
+        || (r == yield_resource_ && !use_yield_)
+        || (r == timing_resource_ && !use_timing_)) {
       continue;
     }
     const double lambda = log_price_[r] / scale;
@@ -2123,11 +2203,14 @@ void BonnRouteGlobal::adaptResourceBounds(const int done)
     bound_adaptations_++;
     changed = true;
     if (params_.verbose) {
+      const char* label = r == power_resource_
+                              ? "power"
+                              : (r == yield_resource_ ? "yield" : "timing");
       logger_->report(
           "BonnRoute phase {:3d}: {} bound raised by {:.3f} (load {:.3f}, "
           "edge load {:.3f}).",
           done,
-          r == power_resource_ ? "power" : "yield",
+          label,
           factor,
           lambda,
           edge / scale);
@@ -2252,6 +2335,8 @@ void BonnRouteGlobal::trimAndExportSpace()
   double power0 = 0.0;
   double yield = 0.0;
   double yield0 = 0.0;
+  double timing_cap = 0.0;
+  double timing_cap0 = 0.0;
   int64_t edges = 0;
   for (const int index : order_) {
     const NetState& state = states_[index];
@@ -2281,6 +2366,7 @@ void BonnRouteGlobal::trimAndExportSpace()
     zeroSpaceResources(chosen, p0, y0);
     power0 += p0;
     yield0 += y0;
+    double net_p = 0.0;
     forEachWireEdge(chosen, [&](int l, int x, int y) {
       const uint32_t r = edgeIndex(l, x, y);
       const auto it = std::ranges::lower_bound(
@@ -2288,9 +2374,14 @@ void BonnRouteGlobal::trimAndExportSpace()
       const double sp
           = (it != trimmed.end() && it->first == r) ? it->second : 0.0;
       const double length = edgeLength(l, x, y);
-      power += length * space_model_[l].powerPerLength(sp);
+      net_p += length * space_model_[l].powerPerLength(sp);
       yield += length * space_model_[l].yieldPerLength(sp);
     });
+    power += net_p;
+    if (state.timing_weight > 0.0) {
+      timing_cap0 += state.timing_weight * p0;
+      timing_cap += state.timing_weight * net_p;
+    }
     if (!ns.edges.empty()) {
       extra_space_.push_back(std::move(ns));
     }
@@ -2310,6 +2401,13 @@ void BonnRouteGlobal::trimAndExportSpace()
         yield,
         yield0 > 0.0 ? 100.0 * (yield - yield0) / yield0 : 0.0,
         bound_adaptations_);
+    if (use_timing_ && timing_cap0 > 0.0) {
+      logger_->report(
+          "BonnRoute timing extra space: weighted critical wire cap {:.4g} fF "
+          "({:+.2f}% vs. no extra space).",
+          timing_cap,
+          100.0 * (timing_cap - timing_cap0) / timing_cap0);
+    }
   }
 }
 
@@ -2423,9 +2521,10 @@ void BonnRouteGlobal::pilot(std::vector<double>* stack_counts)
   const int num_nets = static_cast<int>(order_.size());
   // Congestion-free objective: guess for the objective resource bound.
   std::vector<double> objective(num_nets, 0.0);
-  const bool space = params_.extra_space;
+  const bool space = use_space_;
   base_power_.assign(space ? num_nets : 0, 0.0);
   base_yield_.assign(space ? num_nets : 0, 0.0);
+  base_timing_.assign(space ? num_nets : 0, 0.0);
   // Via columns (x, y, low, high) of each net's congestion-free tree.
   std::vector<std::vector<std::array<int, 4>>> columns(
       stack_counts != nullptr ? num_nets : 0);
@@ -2452,6 +2551,7 @@ void BonnRouteGlobal::pilot(std::vector<double>* stack_counts)
     objective[i] = r.ok ? r.candidate.objective : 0.0;
     if (space && r.ok) {
       zeroSpaceResources(r.candidate, base_power_[i], base_yield_[i]);
+      base_timing_[i] = states_[order_[i]].timing_weight * base_power_[i];
     }
     states_[order_[i]].log_base_objective
         = r.ok && r.candidate.objective > 0.0 ? std::log(r.candidate.objective)
@@ -3112,8 +3212,8 @@ void BonnRouteGlobal::resourceSharing()
       }
       break;
     }
-    if (params_.extra_space && params_.resource_adapt
-        && (done == 1 || done % 25 == 0) && done < params_.phases) {
+    if (use_space_ && params_.resource_adapt && (done == 1 || done % 25 == 0)
+        && done < params_.phases) {
       adaptResourceBounds(done);
     }
     if (params_.adapt_objective && (done == 1 || done % 25 == 0)
@@ -3315,8 +3415,8 @@ void BonnRouteGlobal::resourceSharingConcurrent(
       }
       break;
     }
-    if (params_.extra_space && params_.resource_adapt
-        && (done == 1 || done % 25 == 0) && done < params_.phases) {
+    if (use_space_ && params_.resource_adapt && (done == 1 || done % 25 == 0)
+        && done < params_.phases) {
       adaptResourceBounds(done);
     }
     if (params_.adapt_objective && (done == 1 || done % 25 == 0)
@@ -3483,7 +3583,7 @@ void BonnRouteGlobal::commit()
     }
     grid_graph_->addTreeUsage(tree, state.net->getNdrCosts());
   }
-  if (params_.extra_space) {
+  if (use_space_) {
     trimAndExportSpace();
   }
   if (failed > 0) {
@@ -3561,8 +3661,9 @@ void BonnRouteGlobal::run()
     reportCapacities();
   }
   const double stacked_vias_time = lap();
-  // Edge resources, then power and yield (used with extra_space only).
-  const size_t num_resources = static_cast<size_t>(num_edges_) + 2;
+  // Edge resources, then power, yield and timing capacitance (used with
+  // extra_space / timing_extra_space only).
+  const size_t num_resources = static_cast<size_t>(num_edges_) + 3;
   capacity_.assign(num_resources, 0.0);
   norm_capacity_.assign(num_resources, params_.min_capacity);
   log_price_.assign(num_resources, 0.0);
@@ -3583,33 +3684,45 @@ void BonnRouteGlobal::run()
       }
     }
   }
-  // Power and yield never count as overflow in rounding (Sec. 2.4 repairs
-  // edge capacities); their bounds u_r normalize the prices.
-  for (const uint32_t r : {power_resource_, yield_resource_}) {
+  // Power, yield and timing never count as overflow in rounding (Sec. 2.4
+  // repairs edge capacities); their bounds u_r normalize the prices.
+  for (const uint32_t r :
+       {power_resource_, yield_resource_, timing_resource_}) {
     capacity_[r] = std::numeric_limits<double>::max();
     norm_capacity_[r] = 1e30;
   }
   initial_log_price_.clear();
-  if (params_.extra_space) {
+  if (use_space_) {
     double power = 0.0;
     double yield = 0.0;
+    double timing = 0.0;
+    int timing_nets = 0;
     for (size_t i = 0; i < base_power_.size(); i++) {
       power += base_power_[i];
       yield += base_yield_[i];
+      timing += base_timing_[i];
+      if (states_[order_[i]].timing_weight > 0.0) {
+        timing_nets++;
+      }
     }
     use_power_ = use_power_ && power > 0.0;
     use_yield_ = use_yield_ && yield > 0.0;
+    use_timing_ = use_timing_ && timing > 0.0;
     if (use_power_) {
       norm_capacity_[power_resource_] = params_.power_target * power;
     }
     if (use_yield_) {
       norm_capacity_[yield_resource_] = params_.yield_target * yield;
     }
+    if (use_timing_) {
+      norm_capacity_[timing_resource_] = params_.timing_target * timing;
+    }
     if (params_.verbose) {
       logger_->report(
           "BonnRoute extra space: step {:.2f}, max {:.2f} tracks; power "
           "bound {:.4g} fF ({:.2f} x {:.4g}), yield bound {:.4g} ({:.2f} x "
-          "{:.4g}).",
+          "{:.4g}), timing bound {:.4g} fF ({:.2f} x {:.4g}, {} weighted "
+          "nets).",
           space_grid_.step,
           space_grid_.max,
           use_power_ ? norm_capacity_[power_resource_] : 0.0,
@@ -3617,7 +3730,11 @@ void BonnRouteGlobal::run()
           power,
           use_yield_ ? norm_capacity_[yield_resource_] : 0.0,
           params_.yield_target,
-          yield);
+          yield,
+          use_timing_ ? norm_capacity_[timing_resource_] : 0.0,
+          params_.timing_target,
+          timing,
+          timing_nets);
     }
   }
   const double resources_time = lap();
@@ -3744,12 +3861,13 @@ void BonnRouteGlobal::runIncremental(BonnRouteDualState& dual_state)
   params_.stop_max_load = std::max(params_.stop_max_load, 1.0);
   params_.stop_call_ratio = std::max(params_.stop_call_ratio, 0.01);
   params_.extra_space = false;
+  params_.timing_extra_space = false;
   params_.verbose = false;
 
   initSpaceModels();
   pilot(nullptr);
 
-  const size_t num_resources = static_cast<size_t>(num_edges_) + 2;
+  const size_t num_resources = static_cast<size_t>(num_edges_) + 3;
   capacity_.assign(num_resources, 0.0);
   norm_capacity_.assign(num_resources, params_.min_capacity);
   log_price_.assign(num_resources, 0.0);
@@ -3792,7 +3910,8 @@ void BonnRouteGlobal::runIncremental(BonnRouteDualState& dual_state)
       }
     }
   }
-  for (const uint32_t r : {power_resource_, yield_resource_}) {
+  for (const uint32_t r :
+       {power_resource_, yield_resource_, timing_resource_}) {
     capacity_[r] = std::numeric_limits<double>::max();
     norm_capacity_[r] = 1e30;
   }

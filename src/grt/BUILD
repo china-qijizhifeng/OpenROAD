@@ -63,6 +63,20 @@ cc_library(
     ],
 )
 
+# Timing attributes handed from OpenSTA / global routing to BonnRoute
+# global and detailed routing (odb property format, header only).
+cc_library(
+    name = "bonnroute_timing",
+    hdrs = ["include/grt/BonnRouteTiming.h"],
+    includes = [
+        "include",
+    ],
+    visibility = [
+        "//src/drt:__subpackages__",
+        "//src/grt:__subpackages__",
+    ],
+)
+
 cc_library(
     name = "route_pt",
     hdrs = ["include/grt/RoutePt.h"],
@@ -159,6 +173,7 @@ cc_library(
     deps = [
         ":abstract-cugr",
         ":bonnroute_extra_space",
+        ":bonnroute_timing",
         ":groute",
         "//src/dbSta",
         "//src/dbSta:dbNetwork",
@@ -208,6 +223,7 @@ cc_library(
     ],
     deps = [
         ":abstract-fastroute",
+        ":bonnroute_timing",
         ":cugr",
         ":fastroute",
         ":groute",

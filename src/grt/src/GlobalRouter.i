@@ -245,6 +245,20 @@ set_bonnroute_param(const char* name, double value)
   return getGlobalRouter()->setBonnRouteParam(name, value);
 }
 
+int
+export_bonnroute_timing(double critical_share,
+                        double slack_margin_ps,
+                        double weight_exponent,
+                        double clock_weight,
+                        int critical_min_layer)
+{
+  return getGlobalRouter()->exportBonnRouteTiming(critical_share,
+                                                  slack_margin_ps,
+                                                  weight_exponent,
+                                                  clock_weight,
+                                                  critical_min_layer);
+}
+
 void
 set_thread_limit(int limit)
 {

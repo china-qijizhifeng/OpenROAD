@@ -34,6 +34,7 @@
 #include "GRTree.h"
 #include "geo.h"
 #include "grt/BonnRouteExtraSpace.h"
+#include "grt/BonnRouteTiming.h"
 
 namespace utl {
 class Logger;
@@ -147,6 +148,17 @@ struct BonnRouteParams
   double yield_target = 1.0;
   double coupling_fraction = 0.5;
   bool resource_adapt = true;
+  // Timing-driven extra space (Held et al., TCAD 2018): a criticality-weighted
+  // wire-capacitance resource that allocates GR extra space preferentially to
+  // timing-critical nets (and clock nets when timing_clock_weight > 0).
+  bool timing_extra_space = false;
+  double timing_target = 1.0;
+  double timing_critical_share = 0.10;
+  double timing_slack_margin_ps = 0.0;
+  double timing_weight_exponent = 2.0;
+  double timing_clock_weight = 1.0;
+  // Export per-net timing attributes (kTimingProperty) to ODB for DR.
+  bool timing_export = false;
   bool verbose = true;
   // Algorithm profile: 0 = 2013-improved (default), 1 = 2013-reimpl,
   // 2 = 2021 (same GR as 2013-reimpl).
@@ -183,6 +195,12 @@ class BonnRouteGlobal
                   utl::Logger* logger);
   ~BonnRouteGlobal();
 
+  // Optional per-net timing capacitance weights (parallel to `nets`);
+  // if unset when timing_extra_space is enabled, derived from GRNet slacks.
+  void setNetTimingWeights(std::vector<double> weights)
+  {
+    timing_weights_ = std::move(weights);
+  }
   // Routes every net; on return each net has a routing tree whose usage is
   // committed to the grid graph.
   void run();
@@ -272,6 +290,8 @@ class BonnRouteGlobal
     // with the objective price it bounds opt_n(y) from below (reuse
     // certificate, see resourceSharing()).
     double log_base_objective = -1e300;
+    // Critical-path capacitance weight for timing_extra_space (>= 0).
+    double timing_weight = 0.0;
     int oracle_failures = 0;
   };
   struct Scratch;
@@ -347,10 +367,15 @@ class BonnRouteGlobal
   void prepareNets();
   // Sec. 2.1 extra space: per-layer models, bounds and the edge cost.
   void initSpaceModels();
+  bool netUsesSpace(const NetState& state) const;
   // Cost of the extra space part of wire edge (layer, x, y) at the current
-  // prices: min over s of (space, power, yield) minus nothing that the
-  // plain wire cost already holds; `space` receives the minimizer.
-  double spaceCost(int layer, int x, int y, double* space) const;
+  // prices: min over s of (space, power, yield, timing) minus nothing that
+  // the plain wire cost already holds; `space` receives the minimizer.
+  double spaceCost(int layer,
+                   int x,
+                   int y,
+                   double timing_weight,
+                   double* space) const;
   // Visits every wire unit edge (layer, lower cell x, y) of a candidate.
   template <typename F>
   void forEachWireEdge(const Candidate& candidate, F&& fn) const;
@@ -548,17 +573,23 @@ class BonnRouteGlobal
   int min_layer_ = 0;
 
   std::vector<NetState> states_;
-  // Extra space (Sec. 2.1): resources num_edges_ (power) and num_edges_ + 1
-  // (yield) follow the edge resources.
+  // Extra space (Sec. 2.1 + Held et al. TCAD 2018): resources num_edges_
+  // (power), num_edges_ + 1 (yield), and num_edges_ + 2 (timing-weighted
+  // capacitance) follow the edge resources.
   uint32_t num_edges_ = 0;
   uint32_t power_resource_ = 0;
   uint32_t yield_resource_ = 0;
+  uint32_t timing_resource_ = 0;
+  bool use_space_ = false;
   bool use_power_ = false;
   bool use_yield_ = false;
+  bool use_timing_ = false;
   bonnroute::SpaceGrid space_grid_;
   std::vector<bonnroute::SpaceLayerModel> space_model_;  // per layer
+  std::vector<double> timing_weights_;  // optional per-net input weights
   std::vector<double> base_power_;  // per net order index, congestion-free
   std::vector<double> base_yield_;
+  std::vector<double> base_timing_;
   int bound_adaptations_ = 0;
   std::vector<NetSpace> extra_space_;
   std::unique_ptr<bonnroute::CapacityEstimator> estimator_;

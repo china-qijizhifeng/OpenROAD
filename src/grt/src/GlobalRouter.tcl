@@ -796,3 +796,39 @@ proc set_bonnroute_param { args } {
     utl::error GRT 761 "Unknown BonnRoute parameter $name."
   }
 }
+
+sta::define_cmd_args "export_bonnroute_timing" {
+  [-critical_share share]
+  [-slack_margin_ps margin]
+  [-weight_exponent exponent]
+  [-clock_weight weight]
+  [-min_layer layer]
+}
+
+proc export_bonnroute_timing { args } {
+  sta::parse_key_args "export_bonnroute_timing" args \
+    keys {-critical_share -slack_margin_ps -weight_exponent -clock_weight -min_layer} \
+    flags {}
+  set critical_share 0.10
+  if { [info exists keys(-critical_share)] } {
+    set critical_share $keys(-critical_share)
+  }
+  set slack_margin_ps 0.0
+  if { [info exists keys(-slack_margin_ps)] } {
+    set slack_margin_ps $keys(-slack_margin_ps)
+  }
+  set weight_exponent 2.0
+  if { [info exists keys(-weight_exponent)] } {
+    set weight_exponent $keys(-weight_exponent)
+  }
+  set clock_weight 1.0
+  if { [info exists keys(-clock_weight)] } {
+    set clock_weight $keys(-clock_weight)
+  }
+  set min_layer 0
+  if { [info exists keys(-min_layer)] } {
+    set min_layer $keys(-min_layer)
+  }
+  return [grt::export_bonnroute_timing $critical_share $slack_margin_ps \
+            $weight_exponent $clock_weight $min_layer]
+}

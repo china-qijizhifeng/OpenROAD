@@ -244,6 +244,13 @@ struct SearchRequest
   // such vertices are singletons and the cost enters the wire relaxations.
   const std::vector<std::vector<uint8_t>>* spread_tiles = nullptr;
   Cost spread_cost = 0;
+  // Minimum neighbor wire RipupLevel that triggers spread_cost (1 = any
+  // occupied track; higher values protect only critical/fixed wires).
+  RipupLevel spread_min_level = 1;
+  // Per-layer additive wire cost per DBU (Gester et al. 2013, Sec. 5.1
+  // layer-range penalty): added to preferred-direction wire and jog rates on
+  // layer z. Empty means 0 on all layers; all entries must be >= 0.
+  std::vector<Cost> layer_wire_penalty;
   // Same-net via rules (vertex search only; nullptr: none).
   const SameNetVias* same_net_vias = nullptr;
   // Vertex search: a wire or jog step that ends in the widened part of the
@@ -676,6 +683,12 @@ class PathSearch
   // including the wire spreading cost of entering j2.
   Cost wireCost(int z, int i, int j, int j2) const;
   Cost spreadCost(int z, int i, int j) const;
+  Cost layerPenalty(int z) const
+  {
+    return z < static_cast<int>(req_->layer_wire_penalty.size())
+               ? req_->layer_wire_penalty[z]
+               : 0;
+  }
   Cost jogFactor(int z, int i, int j) const;
   // Surcharge of a step of cost `base` that ends at (z, i, j).
   Cost corridorCost(int z, int i, int j, Cost base) const;
@@ -981,6 +994,12 @@ class IntervalSearch
   // Wire spreading cost of entering wire vertex (z, i, j) along its track
   // (as PathSearch::spreadCost).
   Cost spreadCost(int z, int i, int j) const;
+  Cost layerPenalty(int z) const
+  {
+    return z < static_cast<int>(req_->layer_wire_penalty.size())
+               ? req_->layer_wire_penalty[z]
+               : 0;
+  }
   // FastGridReader::level, inlined: the run cursors answer most queries
   // of a track scan without a call.
   RipupLevel level(const At a, Kind k) const

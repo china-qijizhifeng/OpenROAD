@@ -55,6 +55,7 @@
 #include "frRegionQuery.h"
 #include "gc/FlexGC.h"
 #include "grt/BonnRouteExtraSpace.h"
+#include "grt/BonnRouteTiming.h"
 #include "odb/db.h"
 #include "odb/dbTransform.h"
 #include "odb/dbTypes.h"
@@ -297,6 +298,34 @@ bool BonnRouteDRParams::set(const std::string& name, const double value)
     tail_regions = std::max(0, v);
   } else if (name == "spread_from_extra_space") {
     spread_from_extra_space = v != 0;
+  } else if (name == "spread_critical_only") {
+    spread_critical_only = v != 0;
+  } else if (name == "spread_critical_share") {
+    spread_critical_share = std::clamp(value, 0.0, 1.0);
+  } else if (name == "spread_slack_margin_ps") {
+    spread_slack_margin_ps = std::max(0.0, value);
+  } else if (name == "spread_critical_clocks") {
+    spread_critical_clocks = v != 0;
+  } else if (name == "spread_protect_critical") {
+    spread_protect_critical = v != 0;
+  } else if (name == "clock_min_layer") {
+    clock_min_layer = std::max(0, v);
+  } else if (name == "clock_layer_penalty") {
+    clock_layer_penalty = std::max(0, v);
+  } else if (name == "clock_layer_min_hpwl") {
+    clock_layer_min_hpwl = std::max(0.0, value);
+  } else if (name == "critical_min_layer") {
+    critical_min_layer = std::max(0, v);
+  } else if (name == "critical_layer_penalty") {
+    critical_layer_penalty = std::max(0, v);
+  } else if (name == "critical_layer_share") {
+    critical_layer_share = std::clamp(value, 0.0, 1.0);
+  } else if (name == "critical_layer_min_hpwl") {
+    critical_layer_min_hpwl = std::max(0.0, value);
+  } else if (name == "critical_signal_priority") {
+    critical_signal_priority = std::max(0, v);
+  } else if (name == "critical_signal_priority_share") {
+    critical_signal_priority_share = std::clamp(value, 0.0, 1.0);
   } else if (name == "spreading") {
     spreading = v != 0;
   } else if (name == "jog_factor_low") {
@@ -509,6 +538,221 @@ void BonnRouteDR::loadExtraSpace()
     if (!net.extra_space_tiles.empty()) {
       extra_space_nets_++;
       extra_space_tiles_ += static_cast<int64_t>(net.extra_space_tiles.size());
+    }
+  }
+}
+
+bool BonnRouteDR::timingAware() const
+{
+  return params_.spread_critical_only || params_.spread_protect_critical
+         || (params_.clock_min_layer > 0 && params_.clock_layer_penalty > 0)
+         || params_.critical_layer_penalty > 0
+         || params_.critical_signal_priority > 0
+         || params_.critical_signal_priority_share > 0.0;
+}
+
+void BonnRouteDR::applyLayerPenalty(NetData& net,
+                                    const int min_level,
+                                    const int penalty_mult) const
+{
+  if (min_level <= 0 || penalty_mult <= 0 || layers_.empty()) {
+    return;
+  }
+  const int nz = graph_.numLayers();
+  const Cost max_pen = br::kMaxFiniteRate / 4;
+  std::vector<Cost> penalty(nz, 0);
+  bool any = false;
+  int preferred_z = -1;
+  for (int z = 0; z < nz; z++) {
+    odb::dbTechLayer* db_layer = layers_[z].layer->getDbLayer();
+    const int level = db_layer != nullptr ? db_layer->getRoutingLevel() : z + 1;
+    if (level < min_level) {
+      const Cost p
+          = static_cast<Cost>(penalty_mult) * (min_level - level) * unit();
+      penalty[z] = std::min(p, max_pen);
+      if (penalty[z] > 0) {
+        any = true;
+      }
+    } else if (preferred_z < 0) {
+      preferred_z = z;
+    }
+  }
+  if (!any) {
+    return;
+  }
+  if (net.layer_wire_penalty.size() != static_cast<size_t>(nz)) {
+    net.layer_wire_penalty = std::move(penalty);
+  } else {
+    for (int z = 0; z < nz; z++) {
+      net.layer_wire_penalty[z]
+          = std::max(net.layer_wire_penalty[z], penalty[z]);
+    }
+  }
+  if (preferred_z >= 0) {
+    net.preferred_min_z = std::max(net.preferred_min_z, preferred_z);
+  }
+}
+
+void BonnRouteDR::loadTimingInfo()
+{
+  timing_annotated_nets_ = 0;
+  spread_critical_nets_ = 0;
+  layer_penalty_nets_ = 0;
+  timing_priority_nets_ = 0;
+
+  std::vector<int> timed_signals;
+  for (NetData& net : nets_) {
+    net.has_timing = false;
+    net.timing_slack = grt::bonnroute::kUnconstrainedSlack;
+    net.timing_criticality = 0.0;
+    net.timing_weight = 0.0;
+    net.timing_min_layer = 0;
+    net.spread_critical = false;
+    net.timing_priority = false;
+    net.preferred_min_z = -1;
+    net.layer_wire_penalty.clear();
+    if (net.skip) {
+      continue;
+    }
+    if (block_ != nullptr) {
+      odb::dbNet* db_net = block_->findNet(net.net->getName().c_str());
+      if (db_net != nullptr) {
+        odb::dbStringProperty* prop = odb::dbStringProperty::find(
+            db_net, grt::bonnroute::kTimingProperty);
+        grt::bonnroute::NetTimingInfo info;
+        if (prop != nullptr
+            && grt::bonnroute::decodeNetTiming(prop->getValue(), info)) {
+          net.has_timing = true;
+          net.timing_slack = info.slack;
+          net.timing_criticality = info.criticality;
+          net.timing_weight = info.weight;
+          net.timing_min_layer = info.min_layer;
+          timing_annotated_nets_++;
+          if (!net.net->isClock()
+              && info.slack < grt::bonnroute::kUnconstrainedSlack) {
+            timed_signals.push_back(net.id);
+          }
+        }
+      }
+    }
+  }
+
+  std::ranges::sort(timed_signals, [&](int a, int b) {
+    if (nets_[a].timing_slack != nets_[b].timing_slack) {
+      return nets_[a].timing_slack < nets_[b].timing_slack;
+    }
+    return a < b;
+  });
+  const double worst_slack
+      = timed_signals.empty() ? 0.0 : nets_[timed_signals.front()].timing_slack;
+
+  // 1. Targeted spreading selection (spread_critical_only).
+  if (params_.spread_critical_only) {
+    for (NetData& net : nets_) {
+      if (net.skip) {
+        continue;
+      }
+      if ((params_.spread_critical_clocks && net.net->isClock())
+          || !net.extra_space_tiles.empty()) {
+        net.spread_critical = true;
+      }
+    }
+    const bool has_share = params_.spread_critical_share > 0.0;
+    const bool has_margin = params_.spread_slack_margin_ps > 0.0;
+    if (!timed_signals.empty()) {
+      const size_t share_count
+          = has_share ? std::clamp(static_cast<size_t>(std::ceil(
+                                       timed_signals.size()
+                                       * params_.spread_critical_share)),
+                                   size_t{1},
+                                   timed_signals.size())
+                      : 0;
+      const double margin_cut
+          = std::max(0.0, worst_slack) + params_.spread_slack_margin_ps * 1e-12;
+      for (size_t rank = 0; rank < timed_signals.size(); rank++) {
+        NetData& net = nets_[timed_signals[rank]];
+        bool selected = false;
+        if (has_share || has_margin) {
+          selected = (has_share && rank < share_count)
+                     || (has_margin && net.timing_slack <= margin_cut);
+        } else {
+          selected = net.timing_criticality > 0.0;
+        }
+        if (selected) {
+          net.spread_critical = true;
+        }
+      }
+    }
+    for (const NetData& net : nets_) {
+      if (!net.skip && net.spread_critical) {
+        spread_critical_nets_++;
+      }
+    }
+  }
+
+  // 2. Critical-signal priority routing step.
+  if (!timed_signals.empty()
+      && (params_.critical_signal_priority > 0
+          || params_.critical_signal_priority_share > 0.0)) {
+    size_t count
+        = static_cast<size_t>(std::max(0, params_.critical_signal_priority));
+    if (params_.critical_signal_priority_share > 0.0) {
+      const size_t share_count = static_cast<size_t>(std::ceil(
+          timed_signals.size() * params_.critical_signal_priority_share));
+      count = std::max(count, share_count);
+    }
+    count = std::min(count, timed_signals.size());
+    for (size_t rank = 0; rank < count; rank++) {
+      nets_[timed_signals[rank]].timing_priority = true;
+      timing_priority_nets_++;
+    }
+  }
+
+  // 3. Per-net layer-range additive penalty (P24 Sec. 5.1).
+  const double dbu_per_um
+      = static_cast<double>(design_->getTech()->getDBUPerUU());
+  const int64_t clock_min_hpwl_dbu
+      = static_cast<int64_t>(params_.clock_layer_min_hpwl * dbu_per_um);
+  const int64_t critical_min_hpwl_dbu
+      = static_cast<int64_t>(params_.critical_layer_min_hpwl * dbu_per_um);
+  if (params_.clock_min_layer > 0 && params_.clock_layer_penalty > 0) {
+    for (NetData& net : nets_) {
+      if (!net.skip && net.net->isClock()
+          && (clock_min_hpwl_dbu <= 0 || net.hpwl >= clock_min_hpwl_dbu)) {
+        applyLayerPenalty(
+            net, params_.clock_min_layer, params_.clock_layer_penalty);
+      }
+    }
+  }
+  if (params_.critical_layer_penalty > 0 && !timed_signals.empty()) {
+    const bool has_share = params_.critical_layer_share > 0.0;
+    const size_t share_count
+        = has_share
+              ? std::clamp(
+                    static_cast<size_t>(std::ceil(
+                        timed_signals.size() * params_.critical_layer_share)),
+                    size_t{1},
+                    timed_signals.size())
+              : 0;
+    for (size_t rank = 0; rank < timed_signals.size(); rank++) {
+      NetData& net = nets_[timed_signals[rank]];
+      const bool selected
+          = has_share ? (rank < share_count) : (net.timing_criticality > 0.0);
+      if (!selected
+          || (critical_min_hpwl_dbu > 0 && net.hpwl < critical_min_hpwl_dbu)) {
+        continue;
+      }
+      const int min_level = params_.critical_min_layer > 0
+                                ? params_.critical_min_layer
+                                : net.timing_min_layer;
+      if (min_level > 0) {
+        applyLayerPenalty(net, min_level, params_.critical_layer_penalty);
+      }
+    }
+  }
+  for (const NetData& net : nets_) {
+    if (!net.skip && !net.layer_wire_penalty.empty()) {
+      layer_penalty_nets_++;
     }
   }
 }
@@ -5899,14 +6143,20 @@ void BonnRouteDR::buildRegion(const NetData& net,
   // widened part of the area.
   const bool priced = params_.corridor_cost > 0;
   auto allow = [&](int z, int tx, int ty) {
-    for (int dz = -params_.layer_dilation; dz <= params_.layer_dilation; dz++) {
+    const int z_lo = z - params_.layer_dilation;
+    const int z_hi = net.preferred_min_z >= 0
+                         ? std::max(z + params_.layer_dilation,
+                                    std::min(net.preferred_min_z + 1,
+                                             graph_.numLayers() - 1))
+                         : z + params_.layer_dilation;
+    for (int nz = z_lo; nz <= z_hi; nz++) {
       for (int dx = -around; dx <= around; dx++) {
         for (int dy = -around; dy <= around; dy++) {
-          if (net.max_layer < 0 || z + dz <= net.max_layer) {
+          if (net.max_layer < 0 || nz <= net.max_layer) {
             if (priced && (dx != 0 || dy != 0)) {
-              region.allowWidened(z + dz, tx + dx, ty + dy);
+              region.allowWidened(nz, tx + dx, ty + dy);
             } else {
-              region.allow(z + dz, tx + dx, ty + dy);
+              region.allow(nz, tx + dx, ty + dy);
             }
           }
         }
@@ -6096,17 +6346,23 @@ bool BonnRouteDR::buildPathRegion(
     last_x = x;
     last_y = y;
     const int around = params_.guide_dilation;
-    for (int dz = -params_.layer_dilation; dz <= params_.layer_dilation; dz++) {
+    const int z_lo = z - params_.layer_dilation;
+    const int z_hi = net.preferred_min_z >= 0
+                         ? std::max(z + params_.layer_dilation,
+                                    std::min(net.preferred_min_z + 1,
+                                             graph_.numLayers() - 1))
+                         : z + params_.layer_dilation;
+    for (int nz = z_lo; nz <= z_hi; nz++) {
       for (int dx = -around; dx <= around; dx++) {
         for (int dy = -around; dy <= around; dy++) {
-          if (net.max_layer < 0 || z + dz <= net.max_layer) {
+          if (net.max_layer < 0 || nz <= net.max_layer) {
             // corridor_cost: tiles beside the path are the widened part,
             // unless they are tiles of the net themselves.
             if (params_.corridor_cost > 0 && (dx != 0 || dy != 0)
-                && !plain(z + dz, x + dx, y + dy)) {
-              region.allowWidened(z + dz, x + dx, y + dy);
+                && !plain(nz, x + dx, y + dy)) {
+              region.allowWidened(nz, x + dx, y + dy);
             } else {
-              region.allow(z + dz, x + dx, y + dy);
+              region.allow(nz, x + dx, y + dy);
             }
           }
         }
@@ -6700,25 +6956,46 @@ bool BonnRouteDR::connectInRegion(
     }
   };
   std::optional<MaskGuard> mask_guard;
+  const Cost full_spread_cost
+      = static_cast<Cost>(params_.spread_cost) * layers_[0].pitch * unit();
   if (params_.spreading && extra_space_nets_ > 0) {
     // Sec. 2.1 / 4.2: keep tracks free where GR gave this net extra space.
-    if (worker.spread_mask.size() != static_cast<size_t>(graph_.numLayers())) {
-      worker.spread_mask.assign(
-          graph_.numLayers(),
-          std::vector<uint8_t>(static_cast<size_t>(tiles_x_) * tiles_y_, 0));
+    if (!net.extra_space_tiles.empty()
+        && (!params_.spread_critical_only || net.spread_critical)) {
+      if (worker.spread_mask.size()
+          != static_cast<size_t>(graph_.numLayers())) {
+        worker.spread_mask.assign(
+            graph_.numLayers(),
+            std::vector<uint8_t>(static_cast<size_t>(tiles_x_) * tiles_y_, 0));
+      }
+      for (const auto& [z, tile] : net.extra_space_tiles) {
+        worker.spread_mask[z][tile] = 1;
+      }
+      mask_guard.emplace(MaskGuard{worker, net});
+      req.spread_tiles = &worker.spread_mask;
+      req.spread_cost = full_spread_cost;
+      req.spread_min_level = 1;
+    } else if (params_.spread_protect_critical && !spread_tiles_.empty()
+               && params_.critical_ripup_level > 1) {
+      req.spread_tiles = &spread_tiles_;
+      req.spread_cost = full_spread_cost;
+      req.spread_min_level
+          = static_cast<br::RipupLevel>(params_.critical_ripup_level);
     }
-    for (const auto& [z, tile] : net.extra_space_tiles) {
-      worker.spread_mask[z][tile] = 1;
-    }
-    mask_guard.emplace(MaskGuard{worker, net});
-    req.spread_tiles = &worker.spread_mask;
-    req.spread_cost
-        = static_cast<Cost>(params_.spread_cost) * layers_[0].pitch * unit();
   } else if (params_.spreading && !spread_tiles_.empty()) {
-    req.spread_tiles = &spread_tiles_;
-    req.spread_cost
-        = static_cast<Cost>(params_.spread_cost) * layers_[0].pitch * unit();
+    if (!params_.spread_critical_only || net.spread_critical) {
+      req.spread_tiles = &spread_tiles_;
+      req.spread_cost = full_spread_cost;
+      req.spread_min_level = 1;
+    } else if (params_.spread_protect_critical
+               && params_.critical_ripup_level > 1) {
+      req.spread_tiles = &spread_tiles_;
+      req.spread_cost = full_spread_cost;
+      req.spread_min_level
+          = static_cast<br::RipupLevel>(params_.critical_ripup_level);
+    }
   }
+  req.layer_wire_penalty = net.layer_wire_penalty;
   req.discount_rate = static_cast<Cost>(params_.discount_numerator) * unit()
                       / params_.discount_denominator;
   req.jog_low_tiles = jog_low_tiles_.empty() ? nullptr : &jog_low_tiles_;
@@ -7637,6 +7914,13 @@ int64_t BonnRouteDR::collapseBridges()
                                ? z_of_fr_[jogl]
                                : -1;
             if (zl < 0 || onTracksOnly(jogl)) {
+              continue;
+            }
+            // Do not collapse an upper-layer bridge down onto a layer penalized
+            // by this net's layer-range penalty.
+            if (mode == 0
+                && zl < static_cast<int>(net.layer_wire_penalty.size())
+                && net.layer_wire_penalty[zl] > 0) {
               continue;
             }
             const odb::Point A = va.point;
@@ -11486,6 +11770,9 @@ void BonnRouteDR::main()
   if (params_.spreading && params_.spread_from_extra_space) {
     loadExtraSpace();
   }
+  if (timingAware()) {
+    loadTimingInfo();
+  }
   phases.spreading += lap();
   std::vector<char> pre_skip(nets_.size());
   for (const NetData& net : nets_) {
@@ -11561,17 +11848,31 @@ void BonnRouteDR::main()
   std::ranges::stable_sort(
       order, [&](int a, int b) { return nets_[a].hpwl < nets_[b].hpwl; });
   std::vector<int> failed_first;
-  // Sec. 5.1: critical nets (clock nets and NDR nets) first, on the whole
-  // chip.
+  // Sec. 5.1: critical nets (clock nets, NDR nets, and optionally top-N
+  // worst-slack timing-critical signal nets) first, on the whole chip.
   std::vector<int> regular;
   std::vector<int> critical;
+  std::vector<int> priority_signals;
   for (const int id : order) {
     // Sec. 5.1: also nets "that use wide wires that would be hard to route
     // when the majority of nets has already been routed" (NDR nets).
-    const bool is_critical
+    const bool is_clock_or_ndr
         = params_.critical_nets
           && (nets_[id].net->isClock() || nets_[id].wire_type != 0);
-    (is_critical ? critical : regular).push_back(id);
+    if (is_clock_or_ndr) {
+      critical.push_back(id);
+    } else if (params_.critical_nets && nets_[id].timing_priority) {
+      priority_signals.push_back(id);
+    } else {
+      regular.push_back(id);
+    }
+  }
+  if (!priority_signals.empty()) {
+    std::ranges::stable_sort(priority_signals, [&](int a, int b) {
+      return nets_[a].timing_slack < nets_[b].timing_slack;
+    });
+    critical.insert(
+        critical.end(), priority_signals.begin(), priority_signals.end());
   }
   // Sec. 3.3: rip-up level of the critical nets, set before any of their
   // shapes is committed; the parallel phases only read the level table.
@@ -12254,6 +12555,52 @@ void BonnRouteDR::main()
           spread_tile_count_,
           static_cast<int64_t>(graph_.numLayers()) * tiles_x_ * tiles_y_,
           params_.spread_utilization);
+    }
+    if (timingAware()) {
+      logger_->report(
+          "BonnRoute DR timing: {} annotated nets, {} spread-critical, {} "
+          "layer-penalized, {} priority signal nets.",
+          timing_annotated_nets_,
+          spread_critical_nets_,
+          layer_penalty_nets_,
+          timing_priority_nets_);
+      std::vector<int64_t> clk_wl(graph_.numLayers(), 0);
+      int64_t clk_total = 0;
+      for (const NetData& net : nets_) {
+        if (net.skip || !net.routed || !net.net->isClock()) {
+          continue;
+        }
+        for (const OutWire& w : net.wires) {
+          if (w.patch || w.layer < 0
+              || w.layer >= static_cast<int>(z_of_fr_.size())) {
+            continue;
+          }
+          const int z = z_of_fr_[w.layer];
+          if (z >= 0 && z < graph_.numLayers()) {
+            const int64_t len = std::abs(w.end.x() - w.begin.x())
+                                + std::abs(w.end.y() - w.begin.y());
+            clk_wl[z] += len;
+            clk_total += len;
+          }
+        }
+      }
+      if (clk_total > 0) {
+        const double dbu
+            = static_cast<double>(design_->getTech()->getDBUPerUU());
+        std::string dist;
+        for (int z = 0; z < graph_.numLayers(); z++) {
+          if (clk_wl[z] == 0) {
+            continue;
+          }
+          if (!dist.empty()) {
+            dist += ", ";
+          }
+          dist += fmt::format(
+              "{}: {:.1f}um", layers_[z].layer->getName(), clk_wl[z] / dbu);
+        }
+        logger_->report(
+            "BonnRoute DR clock WL ({:.1f}um): {}.", clk_total / dbu, dist);
+      }
     }
     if (params_.reservations) {
       logger_->report(
