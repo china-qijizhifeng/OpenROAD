@@ -32,6 +32,7 @@ class Clustering
                   std::vector<std::pair<float, float>>& means);
 
   void getClusters(std::vector<std::vector<unsigned>>& newClusters) const;
+  void setUseFastTwoCluster(bool enable) { use_fast_two_cluster_ = enable; }
 
  private:
   float Kmeans(unsigned n,
@@ -59,6 +60,7 @@ class Clustering
 
   float segment_length_ = 0.0;
   std::optional<std::pair<float, float>> branching_point_;
+  bool use_fast_two_cluster_ = false;
 };
 
 }  // namespace cts::CKMeans

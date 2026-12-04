@@ -364,6 +364,19 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "dpl_lap_parallel_test",
+    srcs = ["cpp/TestLapAndParallel.cc"],
+    deps = [
+        "//src/dpl",
+        "//src/dpl:dpl_impl",
+        "//src/odb/src/db",
+        "//src/tst:nangate45_fixture",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
 py_test(
     name = "dpl_man_tcl_check",
     srcs = ["dpl_man_tcl_check.py"],

@@ -273,6 +273,7 @@ void Opendp::detailedPlacement(const int max_displacement_x,
 
     NegotiationLegalizer negotiation(
         this, db_, logger_, debug_observer_.get(), network_.get());
+    negotiation.setNumThreads(getNumThreads());
     negotiation.setQuiet(quiet_);
     negotiation.setDisableWindowExtension(disable_window_extension);
     if (site_search_window >= 0) {
@@ -476,6 +477,17 @@ void Opendp::findDisplacementStats()
 
 ////////////////////////////////////////////////////////////////
 
+int Opendp::getNumThreads() const
+{
+  if (num_threads_ > 0) {
+    return num_threads_;
+  }
+  if (thread_count_provider_) {
+    return std::max(1, thread_count_provider_());
+  }
+  return 1;
+}
+
 void Opendp::optimizeMirroring()
 {
   // Mirroring swaps the left/right cell edges, so the cell edge spacing rules
@@ -485,8 +497,12 @@ void Opendp::optimizeMirroring()
   adjustNodesOrient();
   initGrid(isPdnAwareForCurrentBlock());
   setGridCells();
-  OptimizeMirroring opt(
-      logger_, db_, network_.get(), grid_.get(), drc_engine_.get());
+  OptimizeMirroring opt(logger_,
+                        db_,
+                        network_.get(),
+                        grid_.get(),
+                        drc_engine_.get(),
+                        getNumThreads());
   opt.run();
 }
 

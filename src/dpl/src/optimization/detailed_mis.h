@@ -4,8 +4,8 @@
 #pragma once
 
 #include <cstdint>
-#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "dpl/Opendp.h"
@@ -56,6 +56,13 @@ class DetailedMis
   void run(DetailedMgr* mgrPtr, const std::string& command);
   void run(DetailedMgr* mgrPtr, std::vector<std::string>& args);
 
+  // Fast O(n^3) Hungarian linear assignment solver (stack-allocated for
+  // n <= 32). Returns false if any row is forced onto a forbidden edge.
+  static bool solveLapHungarian(int n,
+                                const int64_t* cost,
+                                int64_t forbidden_cost,
+                                std::vector<int>& assign);
+
  private:
   struct Bucket;
 
@@ -66,9 +73,19 @@ class DetailedMis
   void clearGrid();
   void populateGrid();
   bool gatherNeighbours(Node* ndi);
+  bool gatherNeighboursFiltered(Node* ndi,
+                                int wave_id,
+                                const std::vector<int>& used_in_wave,
+                                std::vector<Node*>& out_neighbours);
   void solveMatch();
-  uint64_t getHpwl(const Node* ndi, DbuX xi, DbuY yi);
-  uint64_t getDisp(const Node* ndi, DbuX xi, DbuY yi);
+  void computeMatchAssignment(const std::vector<Node*>& nodes,
+                              const std::vector<std::pair<DbuX, DbuY>>& pos,
+                              std::vector<int>& assign) const;
+  void applyMatchAssignment(const std::vector<Node*>& nodes,
+                            const std::vector<std::pair<DbuX, DbuY>>& pos,
+                            const std::vector<int>& assign);
+  uint64_t getHpwl(const Node* ndi, DbuX xi, DbuY yi) const;
+  uint64_t getDisp(const Node* ndi, DbuX xi, DbuY yi) const;
 
   /* DetailedMisParams _params; */
 
@@ -80,6 +97,7 @@ class DetailedMis
   std::vector<Node*> candidates_;
   std::vector<bool> movable_;
   std::vector<int> colors_;
+  int numColors_ = 0;
   std::vector<Node*> neighbours_;
 
   // Grid used for binning and locating cells.
@@ -88,7 +106,7 @@ class DetailedMis
   int dimH_ = 0;
   double stepX_ = 0;
   double stepY_ = 0;
-  std::map<Node*, Bucket*> cellToBinMap_;
+  std::vector<Bucket*> cellToBin_;
 
   std::vector<int> timesUsed_;
 

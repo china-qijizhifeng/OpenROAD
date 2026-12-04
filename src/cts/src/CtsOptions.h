@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -349,6 +351,22 @@ class CtsOptions : public odb::dbBlockCallBackObj
     return "";
   }
 
+  void setNumThreads(int num_threads) { num_threads_ = num_threads; }
+  void setThreadCountProvider(std::function<int()> provider)
+  {
+    thread_count_provider_ = std::move(provider);
+  }
+  int getNumThreads() const
+  {
+    if (num_threads_ > 0) {
+      return num_threads_;
+    }
+    if (thread_count_provider_) {
+      return std::max(1, thread_count_provider_());
+    }
+    return 1;
+  }
+
  private:
   std::string clockNets_;
   std::string rootBuffer_;
@@ -417,6 +435,8 @@ class CtsOptions : public odb::dbBlockCallBackObj
   MasterCount dummy_count_;
   bool repairClockNets_ = false;
   NdrStrategy ndrStrategy_ = NdrStrategy::HALF;
+  int num_threads_ = 0;
+  std::function<int()> thread_count_provider_;
 };
 
 }  // namespace cts

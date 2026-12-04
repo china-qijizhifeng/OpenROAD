@@ -55,7 +55,6 @@ cc_library(
         "src/optimization/detailed_manager.cxx",
         "src/optimization/detailed_manager.h",
         "src/optimization/detailed_mis.cxx",
-        "src/optimization/detailed_mis.h",
         "src/optimization/detailed_orient.cxx",
         "src/optimization/detailed_orient.h",
         "src/optimization/detailed_random.cxx",
@@ -81,10 +80,14 @@ cc_library(
         "src/infrastructure/Objects.h",
         "src/infrastructure/architecture.h",
         "src/infrastructure/network.h",
+        "src/optimization/detailed_mis.h",
     ],
     includes = [
         "include",
         "src",
+    ],
+    copts = [
+        "-fopenmp",
     ],
     visibility = [
         "//src/dpl:__subpackages__",
@@ -101,6 +104,7 @@ cc_library(
         "@boost.tokenizer",
         "@boost.utility",
         "@coin-or-lemon//:lemon",
+        "@openmp",
     ],
 )
 

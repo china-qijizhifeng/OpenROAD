@@ -1,14 +1,17 @@
 #include "PlacementDRC.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -188,48 +191,60 @@ class PlacementDRC::FixedSupplyVias
           && origin_y + master->getHeight() <= grid_->getCore().yMax()) {
         return true;
       }
+      std::unique_lock<std::shared_mutex> lock(cache_mutex_);
       buildIndexes();
     }
     const int page = x.v / page_size_;
     const PhysicalPageKey page_key{master, orient.getValue(), y.v, page};
+
+    auto eval_recipe = [&](const PageRecipe& recipe) -> bool {
+      const uint64_t query_mask = uint64_t{1} << (x.v % page_size_);
+      if (recipe.unconditional_mask & query_mask) {
+        return false;
+      }
+      // Skip terminal scans when no terminal shape conflicts at this site.
+      if ((recipe.conditional_mask & query_mask) == 0) {
+        return true;
+      }
+
+      for (const RecipeEntry& entry : recipe.entries) {
+        if ((entry.mask & query_mask) == 0) {
+          continue;
+        }
+        odb::dbNet* pin_net = cell->getDbInst()->getITerm(entry.term)->getNet();
+        if (pin_net != entry.net) {
+          if (pin_net == nullptr && entry.term->getSigType().isSupply()
+              && !warned_unconnected_supply_.exchange(true)) {
+            logger_->warn(DPL,
+                          502,
+                          "Unconnected supply pin {}/{} prevents same-net PDN "
+                          "exemptions. Connect supply pins before PDN-aware "
+                          "legalization.",
+                          cell->getDbInst()->getName(),
+                          entry.term->getName());
+          }
+          return false;
+        }
+      }
+      return true;
+    };
+
+    {
+      std::shared_lock<std::shared_mutex> slock(cache_mutex_);
+      auto page_it = physical_pages_.find(page_key);
+      if (page_it != physical_pages_.end()) {
+        return eval_recipe(page_it->second);
+      }
+    }
+
+    std::unique_lock<std::shared_mutex> ulock(cache_mutex_);
     auto page_it = physical_pages_.find(page_key);
     if (page_it == physical_pages_.end()) {
       page_it = physical_pages_
                     .emplace(page_key, generatePage(master, orient, y.v, page))
                     .first;
     }
-
-    const PageRecipe& recipe = page_it->second;
-    const uint64_t query_mask = uint64_t{1} << (x.v % page_size_);
-    if (recipe.unconditional_mask & query_mask) {
-      return false;
-    }
-    // Skip terminal scans when no terminal shape conflicts at this site.
-    if ((recipe.conditional_mask & query_mask) == 0) {
-      return true;
-    }
-
-    for (const RecipeEntry& entry : recipe.entries) {
-      if ((entry.mask & query_mask) == 0) {
-        continue;
-      }
-      odb::dbNet* pin_net = cell->getDbInst()->getITerm(entry.term)->getNet();
-      if (pin_net != entry.net) {
-        if (pin_net == nullptr && entry.term->getSigType().isSupply()
-            && !warned_unconnected_supply_) {
-          logger_->warn(DPL,
-                        502,
-                        "Unconnected supply pin {}/{} prevents same-net PDN "
-                        "exemptions. Connect supply pins before PDN-aware "
-                        "legalization.",
-                        cell->getDbInst()->getName(),
-                        entry.term->getName());
-          warned_unconnected_supply_ = true;
-        }
-        return false;
-      }
-    }
-    return true;
+    return eval_recipe(page_it->second);
   }
 
   bool empty() const { return layers_.empty(); }
@@ -815,9 +830,10 @@ class PlacementDRC::FixedSupplyVias
       source_master_shapes_;
   std::unordered_map<odb::dbTechLayer*, LayerData> layers_;
   std::map<GeometryKey, std::vector<MasterShape>> master_shapes_;
-  // Lazy caches rely on placement DRC's single-threaded check() contract.
+  // Lazy caches protected by cache_mutex_ for thread-safe concurrent check().
+  mutable std::shared_mutex cache_mutex_;
   bool legal_sites_safe_{false};
-  bool warned_unconnected_supply_{false};
+  std::atomic<bool> warned_unconnected_supply_{false};
   std::unordered_map<PhysicalPageKey, PageRecipe, boost::hash<PhysicalPageKey>>
       physical_pages_;
 };

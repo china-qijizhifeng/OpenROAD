@@ -259,6 +259,12 @@ class TechChar
   // Characterization attributes
 
   void initCharacterization();
+  std::string computeCacheKeyHex() const;
+  std::string resolveCacheFilePath(const std::string& key_hex) const;
+  bool loadFromDiskCache(const std::string& cache_path,
+                         const std::string& key_hex);
+  void saveToDiskCache(const std::string& cache_path,
+                       const std::string& key_hex) const;
   bool isClkDlyCell(const std::string& cellName);
   void createDelayBufList();
   void finalizeRootSinkBuffers();
