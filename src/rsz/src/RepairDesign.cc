@@ -15,6 +15,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -42,6 +43,7 @@
 #include "sta/Mode.hh"
 #include "sta/Network.hh"
 #include "sta/NetworkClass.hh"
+#include "sta/Parasitics.hh"
 #include "sta/Path.hh"
 #include "sta/PortDirection.hh"
 #include "sta/RiseFallValues.hh"
@@ -161,87 +163,115 @@ void RepairDesign::performEarlySizingRound(int& repaired_net_count)
   sta_->searchPreamble();
   search_->findAllArrivals();
 
-  for (int i = drvrs.size() - 1; i >= 0; i--) {
-    sta::Vertex* drvr = drvrs[i];
-    sta::Pin* drvr_pin = drvr->pin();
-    debugPrint(logger_,
-               RSZ,
-               "early_sizing",
-               2,
-               "Processing driver {}",
-               network_->pathName(drvr_pin));
-    // Always get the flat net for the top level port: in a hierarchical
-    // netlist the port's term net is the top module's dbModNet, which
-    // gain buffering cannot insert buffers on.
-    sta::Net* net = network_->isTopLevelPort(drvr_pin)
-                        ? db_network_->dbToSta(
-                              db_network_->flatNet(network_->term(drvr_pin)))
-                        : db_network_->dbToSta(db_network_->flatNet(drvr_pin));
-    if (!net) {
-      continue;
+  // Process drivers in descending topological-level batches.  Drivers at the
+  // same level cannot lie in each other's fanin/fanout, so one
+  // findRequireds(level + 1) per level and one deferred delay/arrival refresh
+  // per level replace per-driver incremental STA calls.
+  std::vector<sta::Vertex*> level_tree_boundary;
+  for (int level_end = static_cast<int>(drvrs.size()) - 1; level_end >= 0;) {
+    const sta::Level level = drvrs[level_end]->level();
+    int level_start = level_end;
+    while (level_start > 0 && drvrs[level_start - 1]->level() == level) {
+      level_start--;
     }
 
-    odb::dbNet* net_db = nullptr;
-    odb::dbModNet* mod_net_db = nullptr;
-    db_network_->staToDb(net, net_db, mod_net_db);
-    search_->findRequireds(drvr->level() + 1);
+    search_->findRequireds(level + 1);
+    level_tree_boundary.clear();
 
-    if (resizer_->okToBufferNet(drvr_pin)
-        && !sta_->isClock(drvr_pin, sta_->cmdMode())
-        // Exclude tie hi/low cells and supply nets.
-        && !sta_->isConstant(drvr_pin, sta_->cmdMode())) {
+    for (int i = level_end; i >= level_start; i--) {
+      sta::Vertex* drvr = drvrs[i];
+      sta::Pin* drvr_pin = drvr->pin();
       debugPrint(logger_,
                  RSZ,
                  "early_sizing",
                  2,
-                 "  Net {} is eligible for repair.",
-                 network_->pathName(net));
-      float fanout, max_fanout, fanout_slack;
-      // Gain buffering takes max_fanout as the branching bound of the tree it
-      // builds, not as a violation limit, and relies on an unconstrained net
-      // reporting no limit so the gain criterion alone picks the branching.
-      // Feeding it the backstop would cap every net at that value instead.
-      sta_->checkFanout(
-          drvr_pin, sta_->cmdMode(), max_, fanout, max_fanout, fanout_slack);
-
-      bool repaired_net = false;
-      if (max_fanout <= 0 || max_fanout > 1e9) {
-        max_fanout = 1e9;
+                 "Processing driver {}",
+                 network_->pathName(drvr_pin));
+      // Always get the flat net for the top level port: in a hierarchical
+      // netlist the port's term net is the top module's dbModNet, which
+      // gain buffering cannot insert buffers on.
+      sta::Net* net
+          = network_->isTopLevelPort(drvr_pin)
+                ? db_network_->dbToSta(
+                      db_network_->flatNet(network_->term(drvr_pin)))
+                : db_network_->dbToSta(db_network_->flatNet(drvr_pin));
+      if (!net) {
+        continue;
       }
 
-      if (performGainBuffering(net, drvr_pin, max_fanout)) {
+      if (resizer_->okToBufferNet(drvr_pin)
+          && !sta_->isClock(drvr_pin, sta_->cmdMode())
+          // Exclude tie hi/low cells and supply nets.
+          && !sta_->isConstant(drvr_pin, sta_->cmdMode())) {
         debugPrint(logger_,
                    RSZ,
                    "early_sizing",
                    2,
-                   "  Gain buffering applied to net {}.",
+                   "  Net {} is eligible for repair.",
                    network_->pathName(net));
-        repaired_net = true;
-      }
+        float fanout, max_fanout, fanout_slack;
+        // Gain buffering takes max_fanout as the branching bound of the tree it
+        // builds, not as a violation limit, and relies on an unconstrained net
+        // reporting no limit so the gain criterion alone picks the branching.
+        // Feeding it the backstop would cap every net at that value instead.
+        sta_->checkFanout(
+            drvr_pin, sta_->cmdMode(), max_, fanout, max_fanout, fanout_slack);
 
-      if (resizer_->resizeToCapRatio(drvr_pin, false)) {
-        debugPrint(logger_,
-                   RSZ,
-                   "early_sizing",
-                   2,
-                   "  Resized driver {}.",
-                   network_->pathName(drvr_pin));
-        repaired_net = true;
-      }
+        bool repaired_net = false;
+        if (max_fanout <= 0 || max_fanout > 1e9) {
+          max_fanout = 1e9;
+        }
 
-      if (repaired_net) {
-        repaired_net_count++;
+        if (performGainBuffering(
+                net, drvr_pin, max_fanout, &level_tree_boundary)) {
+          debugPrint(logger_,
+                     RSZ,
+                     "early_sizing",
+                     2,
+                     "  Gain buffering applied to net {}.",
+                     network_->pathName(net));
+          repaired_net = true;
+        }
+
+        if (resizer_->resizeToCapRatio(drvr_pin, false)) {
+          debugPrint(logger_,
+                     RSZ,
+                     "early_sizing",
+                     2,
+                     "  Resized driver {}.",
+                     network_->pathName(drvr_pin));
+          repaired_net = true;
+        }
+
+        if (repaired_net) {
+          repaired_net_count++;
+        }
       }
     }
 
-    for (auto rf : sta::RiseFall::range()) {
-      if (!slew_user_annotated.contains(std::make_pair(drvr, rf->index()))) {
-        sta_->unsetAnnotatedSlew(drvr,
-                                 resizer_->tgt_slew_corner_,
-                                 sta::MinMaxAll::all(),
-                                 rf->asRiseFallBoth());
+    for (int i = level_end; i >= level_start; i--) {
+      sta::Vertex* drvr = drvrs[i];
+      for (auto rf : sta::RiseFall::range()) {
+        if (!slew_user_annotated.contains(std::make_pair(drvr, rf->index()))) {
+          sta_->unsetAnnotatedSlew(drvr,
+                                   resizer_->tgt_slew_corner_,
+                                   sta::MinMaxAll::all(),
+                                   rf->asRiseFallBoth());
+        }
       }
     }
+
+    if (!level_tree_boundary.empty()) {
+      sta_->ensureLevelized();
+      sta::Level max_level = 0;
+      for (sta::Vertex* vertex : level_tree_boundary) {
+        max_level = std::max(vertex->level(), max_level);
+      }
+      sta_->findDelays(max_level);
+      search_->findArrivals(max_level);
+    }
+
+    level_end = level_start - 1;
   }
   debugPrint(logger_, RSZ, "early_sizing", 1, "Early sizing round finished.");
 }
@@ -280,6 +310,7 @@ void RepairDesign::repairDesign(
 
   if (initial_sizing) {
     performEarlySizingRound(repaired_net_count);
+    sta_->findDelays();
   }
 
   // keep track of annotations which were added by us
@@ -290,10 +321,21 @@ void RepairDesign::repairDesign(
   // Forward pass: whenever we see violating input pin slew we override
   // it in the graph. This is in order to prevent second order upsizing.
   // The load pin slew will get repaired so we shouldn't propagate it
-  // downstream.
+  // downstream.  load_vertices is sorted by ascending topological level, so
+  // annotations at level L only affect delays at levels > L; once any
+  // annotation is added, refresh delays once per subsequent level boundary
+  // instead of once per vertex.
+  sta::Level last_fwd_level = -1;
+  bool any_annotated = false;
   for (auto vertex : load_vertices) {
+    const sta::Level level = vertex->level();
+    if (level != last_fwd_level) {
+      if (any_annotated) {
+        sta_->findDelays(level);
+      }
+      last_fwd_level = level;
+    }
     if (!vertex->slewAnnotated()) {
-      sta_->findDelays(vertex);
       sta::LibertyPort* port = network_->libertyPort(vertex->pin());
       if (port) {
         for (auto corner : sta_->scenes()) {
@@ -315,6 +357,7 @@ void RepairDesign::repairDesign(
                                    sta::RiseFallBoth::riseFall(),
                                    limit);
             annotations_to_clean_up.insert(vertex);
+            any_annotated = true;
             sta::PinSet* drivers = network_->drivers(vertex->pin());
             if (drivers) {
               for (const sta::Pin* drvr_pin : *drivers) {
@@ -334,6 +377,9 @@ void RepairDesign::repairDesign(
         }
       }
     }
+  }
+  if (any_annotated) {
+    sta_->findDelays();
   }
 
   debugPrint(logger_,
@@ -359,6 +405,7 @@ void RepairDesign::repairDesign(
                   repaired_net_count,
                   static_cast<int>(driver_vertices.size()));
     int max_length = resizer_->metersToDbu(max_wire_length);
+    std::unordered_set<const sta::Vertex*> dirty_drvrs;
     for (int i = driver_vertices.size() - 1; i >= 0; i--) {
       print_iteration++;
       if (verbose || (print_iteration == 1)) {
@@ -382,7 +429,8 @@ void RepairDesign::repairDesign(
                    slew_violations,
                    cap_violations,
                    fanout_violations,
-                   length_violations);
+                   length_violations,
+                   &dirty_drvrs);
     }
     estimate_parasitics_->updateParasitics();
   }
@@ -648,9 +696,11 @@ void RepairDesign::findBufferSizes()
 ///   does not change. So required times is a more stable metric for bottom-up
 ///   construction and critical path isolation.
 ///
-bool RepairDesign::performGainBuffering(sta::Net* net,
-                                        const sta::Pin* drvr_pin,
-                                        int max_fanout)
+bool RepairDesign::performGainBuffering(
+    sta::Net* net,
+    const sta::Pin* drvr_pin,
+    int max_fanout,
+    std::vector<sta::Vertex*>* deferred_boundary)
 {
   struct EnqueuedPin
   {
@@ -870,13 +920,20 @@ bool RepairDesign::performGainBuffering(sta::Net* net,
   }
 
   // 5. Incremental timing update
-  sta_->ensureLevelized();
-  sta::Level max_level = 0;
-  for (auto vertex : tree_boundary) {
-    max_level = std::max(vertex->level(), max_level);
+  if (repaired_net) {
+    if (deferred_boundary != nullptr) {
+      deferred_boundary->insert(
+          deferred_boundary->end(), tree_boundary.begin(), tree_boundary.end());
+    } else {
+      sta_->ensureLevelized();
+      sta::Level max_level = 0;
+      for (auto vertex : tree_boundary) {
+        max_level = std::max(vertex->level(), max_level);
+      }
+      sta_->findDelays(max_level);
+      search_->findArrivals(max_level);
+    }
   }
-  sta_->findDelays(max_level);
-  search_->findArrivals(max_level);
 
   return repaired_net;
 }
@@ -991,18 +1048,86 @@ bool RepairDesign::repairDriverSlew(const sta::Scene* corner,
   return false;
 }
 
-void RepairDesign::repairDriver(sta::Vertex* drvr,
-                                bool check_slew,
-                                bool check_cap,
-                                bool check_fanout,
-                                int max_length,  // dbu
-                                bool resize_drvr,
-                                sta::Scene* corner_w_load_slew_viol,
-                                int& repaired_net_count,
-                                int& slew_violations,
-                                int& cap_violations,
-                                int& fanout_violations,
-                                int& length_violations)
+bool RepairDesign::canExceedMaxWireLength(const sta::Net* net,
+                                          const sta::Pin* drvr_pin,
+                                          const int max_length) const
+{
+  if (max_length <= 0) {
+    return false;
+  }
+  if (parasitics_src_ != est::ParasiticsSrc::kPlacement
+      && parasitics_src_ != est::ParasiticsSrc::kNone) {
+    return true;
+  }
+  // For placement Steiner trees with <= 8 other pins, FLUTE produces a minimal
+  // rectilinear Steiner tree whose total wire length is bounded above by the
+  // star length from the driver to all other pins on the net.  If that upper
+  // bound does not exceed max_length, maxLoadWireLength() cannot violate.
+  const odb::Point drvr_loc = db_network_->location(drvr_pin);
+  int other_pins = 0;
+  int64_t star_length = 0;
+  std::unique_ptr<sta::NetConnectedPinIterator> pin_iter(
+      network_->connectedPinIterator(net));
+  while (pin_iter->hasNext()) {
+    const sta::Pin* pin = pin_iter->next();
+    if (pin == drvr_pin) {
+      continue;
+    }
+    ++other_pins;
+    if (other_pins > 8) {
+      return true;
+    }
+    const odb::Point pin_loc = db_network_->location(pin);
+    star_length += odb::Point::manhattanDistance(drvr_loc, pin_loc);
+    if (star_length > max_length) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void RepairDesign::markUpstreamDriversDirty(
+    const sta::Pin* drvr_pin,
+    std::unordered_set<const sta::Vertex*>& dirty_drvrs) const
+{
+  sta::Instance* inst = network_->instance(drvr_pin);
+  if (inst == nullptr) {
+    return;
+  }
+  std::unique_ptr<sta::InstancePinIterator> pin_iter(
+      network_->pinIterator(inst));
+  while (pin_iter->hasNext()) {
+    const sta::Pin* pin = pin_iter->next();
+    if (network_->isDriver(pin)) {
+      if (const sta::Vertex* sibling_drvr = graph_->pinDrvrVertex(pin)) {
+        dirty_drvrs.insert(sibling_drvr);
+      }
+      continue;
+    }
+    if (sta::PinSet* drivers = network_->drivers(pin)) {
+      for (const sta::Pin* up_drvr_pin : *drivers) {
+        if (const sta::Vertex* up_drvr = graph_->pinDrvrVertex(up_drvr_pin)) {
+          dirty_drvrs.insert(up_drvr);
+        }
+      }
+    }
+  }
+}
+
+void RepairDesign::repairDriver(
+    sta::Vertex* drvr,
+    bool check_slew,
+    bool check_cap,
+    bool check_fanout,
+    int max_length,  // dbu
+    bool resize_drvr,
+    sta::Scene* corner_w_load_slew_viol,
+    int& repaired_net_count,
+    int& slew_violations,
+    int& cap_violations,
+    int& fanout_violations,
+    int& length_violations,
+    std::unordered_set<const sta::Vertex*>* dirty_drvrs)
 {
   sta::Pin* drvr_pin = drvr->pin();
   sta::Net* net = db_network_->findFlatNet(drvr_pin);
@@ -1034,7 +1159,8 @@ void RepairDesign::repairDriver(sta::Vertex* drvr,
               slew_violations,
               cap_violations,
               fanout_violations,
-              length_violations);
+              length_violations,
+              dirty_drvrs);
   }
 
   if (debug) {
@@ -1042,20 +1168,22 @@ void RepairDesign::repairDriver(sta::Vertex* drvr,
   }
 }
 
-void RepairDesign::repairNet(sta::Net* net,
-                             const sta::Pin* drvr_pin,
-                             sta::Vertex* drvr,
-                             bool check_slew,
-                             bool check_cap,
-                             bool check_fanout,
-                             int max_length,  // dbu
-                             bool resize_drvr,
-                             sta::Scene* corner_w_load_slew_viol,
-                             int& repaired_net_count,
-                             int& slew_violations,
-                             int& cap_violations,
-                             int& fanout_violations,
-                             int& length_violations)
+void RepairDesign::repairNet(
+    sta::Net* net,
+    const sta::Pin* drvr_pin,
+    sta::Vertex* drvr,
+    bool check_slew,
+    bool check_cap,
+    bool check_fanout,
+    int max_length,  // dbu
+    bool resize_drvr,
+    sta::Scene* corner_w_load_slew_viol,
+    int& repaired_net_count,
+    int& slew_violations,
+    int& cap_violations,
+    int& fanout_violations,
+    int& length_violations,
+    std::unordered_set<const sta::Vertex*>* dirty_drvrs)
 {
   // Hands off special nets.
   if (!db_network_->isSpecial(net)) {
@@ -1067,6 +1195,7 @@ void RepairDesign::repairNet(sta::Net* net,
                sdc_network_->pathName(drvr_pin));
     const sta::Scene* corner = sta_->cmdScene();
     bool repaired_net = false;
+    bool fanout_repaired = false;
 
     // Fanout is addressed by creating region repeaters
     if (check_fanout) {
@@ -1077,6 +1206,7 @@ void RepairDesign::repairNet(sta::Net* net,
       if (max_fanout > 0.0 && fanout_slack < 0.0) {
         fanout_violations++;
         repaired_net = true;
+        fanout_repaired = true;
 
         debugPrint(logger_, RSZ, "repair_net", 3, "fanout violation");
         LoadRegion region = findLoadRegions(net, drvr_pin, max_fanout);
@@ -1095,8 +1225,21 @@ void RepairDesign::repairNet(sta::Net* net,
     float max_cap = sta::INF;
     bool repair_cap = false, repair_load_slew = false, repair_wire = false;
 
+    bool need_dcalc = true;
+    if (dirty_drvrs != nullptr
+        && parasitics_src_ == est::ParasiticsSrc::kPlacement && !fanout_repaired
+        && corner_w_load_slew_viol == nullptr && !dirty_drvrs->contains(drvr)) {
+      const sta::Scene* first_corner = sta_->scenes().front();
+      if (first_corner->parasitics(max_)->findPiElmore(
+              drvr_pin, sta::RiseFall::rise(), max_)
+          != nullptr) {
+        need_dcalc = false;
+      }
+    }
     estimate_parasitics_->ensureWireParasitic(drvr_pin, net);
-    graph_delay_calc_->findDelays(drvr);
+    if (need_dcalc) {
+      graph_delay_calc_->findDelays(drvr);
+    }
 
     if (check_slew) {
       bool slew_violation = false;
@@ -1142,6 +1285,9 @@ void RepairDesign::repairNet(sta::Net* net,
         if (slew_slack1 < 0.0f) {
           if (repairDriverSlew(corner1, drvr_pin)) {
             resize_count_++;
+            if (dirty_drvrs != nullptr) {
+              markUpstreamDriversDirty(drvr_pin, *dirty_drvrs);
+            }
             estimate_parasitics_->ensureWireParasitic(drvr_pin, net);
             graph_delay_calc_->findDelays(drvr);
             checkSlew(drvr_pin, slew1, max_slew1, slew_slack1, corner1);
@@ -1221,8 +1367,12 @@ void RepairDesign::repairNet(sta::Net* net,
       }
     }
 
-    // For tristate nets all we can do is resize the driver.
-    if (!resizer_->isTristateDriver(drvr_pin)) {
+    // For tristate nets all we can do is resize the driver.  Skip building a
+    // Steiner BufferedNet when there is no cap/slew violation and wire length
+    // cannot exceed max_length.
+    if (!resizer_->isTristateDriver(drvr_pin)
+        && (repair_cap || repair_load_slew
+            || canExceedMaxWireLength(net, drvr_pin, max_length))) {
       BufferedNetPtr bnet = resizer_->makeBufferedNet(drvr_pin, corner);
 
       if (!bnet) {

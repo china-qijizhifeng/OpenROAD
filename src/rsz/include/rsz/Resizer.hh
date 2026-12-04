@@ -1042,6 +1042,9 @@ class Resizer : public sta::dbStaState, public sta::dbNetworkObserver
   // findRequireds(), and (on restore) invalidate vertex ordering.
   void journalBegin();
   void journalEnd();
+  // Commit an already timing-synchronized ECO transaction without repeating
+  // incremental parasitics/STA updates.
+  void journalCommit();
   void journalRestore();
   void journalMakeBuffer(sta::Instance* buffer);
   void initForJournalRestore();
@@ -1144,7 +1147,7 @@ class Resizer : public sta::dbStaState, public sta::dbNetworkObserver
   // drive cell (because larger ones would give us a longer length).
   float max_wire_length_ = 0;
   float worst_slack_nets_percent_ = 10;
-  std::map<const sta::Net*, sta::Slack> net_slack_map_;
+  std::unordered_map<const sta::Net*, sta::Slack> net_slack_map_;
 
   std::unordered_map<sta::LibertyCell*, std::optional<float>>
       cell_leakage_cache_;

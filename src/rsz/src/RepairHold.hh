@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <optional>
 #include <unordered_set>
+#include <vector>
 
 #include "db_sta/dbNetwork.hh"
 #include "db_sta/dbSta.hh"
@@ -107,6 +109,46 @@ class RepairHold : public sta::dbStaState
     int buffers = 0;
     int resizes = 0;
   };
+  struct HoldInsertionCandidate
+  {
+    sta::Vertex* drvr = nullptr;
+    sta::PinSeq load_pins;
+    bool loads_have_out_port = false;
+    odb::Point buffer_loc;
+  };
+  std::optional<HoldInsertionCandidate> findHoldCandidateAtDriver(
+      sta::Vertex* path_vertex,
+      sta::Vertex* path_load,
+      sta::Mode* mode,
+      sta::LibertyCell* buffer_cell,
+      double setup_margin,
+      double hold_margin,
+      bool allow_setup_violations,
+      bool group_only,
+      sta::Slack group_hold_slack);
+  bool tryCommitSingleHoldCandidate(const HoldInsertionCandidate& candidate,
+                                    sta::LibertyCell* buffer_cell,
+                                    double setup_margin,
+                                    bool allow_setup_violations);
+  void tryCommitBatchHoldCandidates(
+      const std::vector<HoldInsertionCandidate>& candidates,
+      size_t start,
+      size_t count,
+      sta::LibertyCell* buffer_cell,
+      double setup_margin,
+      bool allow_setup_violations);
+  void repairHoldChunk(const sta::VertexSeq& hold_failures,
+                       size_t chunk_start,
+                       size_t chunk_size,
+                       sta::LibertyCell* buffer_cell,
+                       double setup_margin,
+                       double hold_margin,
+                       bool allow_setup_violations,
+                       int max_buffer_count);
+  sta::Pin* insertHoldBufferOnly(sta::Vertex* drvr,
+                                 const sta::PinSeq& load_pins,
+                                 sta::LibertyCell* buffer_cell,
+                                 const odb::Point& loc);
   HoldMoveStats makeHoldDelay(sta::Vertex* drvr,
                               sta::PinSeq& load_pins,
                               bool loads_have_out_port,
