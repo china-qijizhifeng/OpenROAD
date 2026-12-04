@@ -32,6 +32,7 @@ cc_library(
     includes = [
         "include",
     ],
+    copts = ["-fopenmp"],
     deps = [
         "//:ord",
         "//src/odb/src/db",
@@ -41,6 +42,7 @@ cc_library(
         "@boost.polygon",
         "@boost.property_tree",
         "@boost.stacktrace",
+        "@openmp",
         "@tcl_lang//:tcl",
     ],
 )

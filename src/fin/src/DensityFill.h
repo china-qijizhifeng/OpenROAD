@@ -39,9 +39,6 @@ class DensityFill
   void loadConfig(const char* cfg_filename, odb::dbTech* tech);
   void readAndExpandLayers(odb::dbTech* tech,
                            boost::property_tree::ptree& tree);
-  void fillLayer(odb::dbBlock* block,
-                 odb::dbTechLayer* layer,
-                 const odb::Rect& fill_bounds);
 
   odb::dbDatabase* db_;
   odb::PtrMap<odb::dbTechLayer, DensityFillLayerConfig> layers_;
