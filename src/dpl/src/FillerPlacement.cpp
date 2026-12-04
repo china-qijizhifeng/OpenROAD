@@ -161,7 +161,8 @@ void Opendp::fillerPlacement(const dbMasterSeq& filler_masters,
 
 #pragma omp parallel num_threads(num_threads)
     {
-      std::map<odb::dbTechLayer*, std::map<DbuY, GapFillers>> local_cache;
+      std::unordered_map<odb::dbTechLayer*, std::map<DbuY, GapFillers>>
+          local_cache;
 
       auto find_gap_fillers
           = [&](odb::dbTechLayer* implant,
