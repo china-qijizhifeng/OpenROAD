@@ -826,16 +826,50 @@ void EstimateParasitics::updateParasitics()
       }
       for (const sta::Net* net : parasitics_invalid_) {
         invalidateDriverCache(net);
-        if (isSkipNet(net)) {
-          continue;
+      }
+      const int threads
+          = logger_->debugCheck(EST, "est_rc", 1) ? 1 : sta_->threadCount();
+      if (threads > 1 && parasitics_invalid_.size() >= 32) {
+        auto& routes = global_router_->getRoutes();
+        std::vector<std::pair<odb::dbNet*, grt::GRoute*>> work;
+        std::vector<odb::dbNet*> db_nets;
+        work.reserve(parasitics_invalid_.size());
+        db_nets.reserve(parasitics_invalid_.size());
+        for (const sta::Net* net : parasitics_invalid_) {
+          if (isSkipNet(net)) {
+            continue;
+          }
+          odb::dbNet* db_net = db_network_->staToDb(net);
+          auto iter = routes.find(db_net);
+          if (iter != routes.end() && !iter->second.empty()) {
+            work.emplace_back(db_net, &iter->second);
+            db_nets.push_back(db_net);
+          }
         }
-        debugPrint(logger_,
-                   EST,
-                   "estimate_parasitics",
-                   1,
-                   "net {} para is estimated for GR or DR",
-                   sdc_network_->pathName(net));
-        estimateGlobalRouteRC(db_network_->staToDb(net));
+        if (work.size() >= 32) {
+          if (!ensureParasiticsForThreads(db_nets)) {
+            ensureParasiticsForThreads();
+          }
+          estimateRoutesInParallel(
+              work, threads, /*partial=*/false, /*ensure_all=*/false);
+        } else {
+          for (auto& [db_net, route] : work) {
+            estimateGlobalRouteRC(db_net);
+          }
+        }
+      } else {
+        for (const sta::Net* net : parasitics_invalid_) {
+          if (isSkipNet(net)) {
+            continue;
+          }
+          debugPrint(logger_,
+                     EST,
+                     "estimate_parasitics",
+                     1,
+                     "net {} para is estimated for GR or DR",
+                     sdc_network_->pathName(net));
+          estimateGlobalRouteRC(db_network_->staToDb(net));
+        }
       }
       break;
     }

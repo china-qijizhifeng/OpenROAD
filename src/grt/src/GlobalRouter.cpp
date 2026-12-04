@@ -861,39 +861,43 @@ void GlobalRouter::initEngineWithExistingRouting()
     // Adopt the existing routing into CUGR's demand, like FastRoute's
     // findNetsObstructions: real wires for detailed-routed nets, guide
     // routes otherwise. updateNet releases a net's demand on reroute.
-    int from_wires = 0;
-    int from_guides = 0;
-    int failed = 0;
-    for (odb::dbNet* db_net : block_->getNets()) {
+    std::vector<odb::dbNet*> nets_to_adopt;
+    std::vector<char> net_is_routed;
+    std::vector<const GRoute*> fallback_routes;
+    auto block_nets = block_->getNets();
+    nets_to_adopt.reserve(block_nets.size());
+    net_is_routed.reserve(block_nets.size());
+    fallback_routes.reserve(block_nets.size());
+    for (odb::dbNet* db_net : block_nets) {
       const bool is_routed = isDetailedRouted(db_net);
       auto it = routes_.find(db_net);
       if (!is_routed && it == routes_.end()) {
         continue;  // nothing to adopt (e.g. single-pin nets)
       }
-      if (is_routed
-          && cugr_->restoreNetRoute(db_net,
-                                    makeRouteFromWires(db_net, max_layer))) {
-        from_wires++;
-      } else if (it != routes_.end()
-                 && cugr_->restoreNetRoute(db_net, it->second)) {
-        from_guides++;
-        debugPrint(logger_,
-                   GRT,
-                   "repair_antennas",
-                   2,
-                   "net {} adopted from guides (routed: {})",
-                   db_net->getConstName(),
-                   is_routed);
-      } else {
-        failed++;
-        debugPrint(logger_,
-                   GRT,
-                   "repair_antennas",
-                   2,
-                   "net {} adoption failed",
-                   db_net->getConstName());
+      nets_to_adopt.push_back(db_net);
+      net_is_routed.push_back(is_routed ? 1 : 0);
+      fallback_routes.push_back(it != routes_.end() ? &it->second : nullptr);
+    }
+
+    std::vector<GRoute> wire_routes(nets_to_adopt.size());
+    const int threads = std::max(1, num_threads_);
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 32) \
+    if (threads > 1 && nets_to_adopt.size() >= 128)
+    for (size_t i = 0; i < nets_to_adopt.size(); ++i) {
+      if (net_is_routed[i]) {
+        wire_routes[i] = makeRouteFromWires(nets_to_adopt[i], max_layer);
       }
     }
+
+    int from_wires = 0;
+    int from_guides = 0;
+    int failed = 0;
+    cugr_->adoptInitialRoutes(nets_to_adopt,
+                              wire_routes,
+                              fallback_routes,
+                              from_wires,
+                              from_guides,
+                              failed);
     debugPrint(logger_,
                GRT,
                "repair_antennas",
@@ -959,8 +963,14 @@ int GlobalRouter::repairAntennas(odb::dbMTerm* diode_mterm,
         GRT, 1255, "local_jumpers and diode_only are mutually exclusive.");
   }
   ensureEngineSelected();
-  if (!initialized_ || haveDetailedRoutes()) {
+  if (block_ == nullptr) {
+    block_ = db_->getChip()->getBlock();
+  }
+  const bool has_detailed_routes = haveDetailedRoutes();
+  bool engine_needs_init = !initialized_ || has_detailed_routes;
+  if (!has_detailed_routes && engine_needs_init) {
     initEngineWithExistingRouting();
+    engine_needs_init = false;
   }
   if (repair_antennas_ == nullptr) {
     repair_antennas_
@@ -1093,6 +1103,10 @@ int GlobalRouter::repairAntennas(odb::dbMTerm* diode_mterm,
       updateDbCongestion();
     }
     if (violations && !jumper_only) {
+      if (engine_needs_init && (!keep_wires || !initialized_)) {
+        initEngineWithExistingRouting();
+        engine_needs_init = false;
+      }
       keeping_detailed_wires_ = keep_wires;
       IncrementalGRoute incr_groute(this, block_);
       repair_antennas_->repairAntennas(diode_mterm);

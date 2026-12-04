@@ -91,7 +91,7 @@ struct BonnRouteDRParams
   // holds at most 16 sequences and a later chunk at most the remaining
   // budget divided by the mean effort of the pass's sequences so far, so a
   // chunk ends near the budget.
-  bool ripup_boxes = false;
+  bool ripup_boxes = true;
   int ripup_box_margin = 4;
   int ripup_box_chunk = 64;
   // ripup_box_chunk_retry: a sequence that failed at the limit of its box
@@ -357,7 +357,7 @@ struct BonnRouteDRParams
   // checkerboard with incremental FastGrid updates; 2: parallel checkerboard
   // with batched ShapeGrid reservations + parallel FastGrid rebuild on touched
   // layers.
-  int offtrack_parallel_setup = 0;
+  int offtrack_parallel_setup = 2;
   // M3 statistics (verbose log, results unchanged): circuit classes with
   // one signature component left out, pin-key classes, and the blockage
   // grid lines of both grids.

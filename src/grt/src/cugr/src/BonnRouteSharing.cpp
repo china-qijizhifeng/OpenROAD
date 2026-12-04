@@ -1210,25 +1210,27 @@ void BonnRouteGlobal::resourceSharingConcurrent(
   };
   std::ranges::stable_sort(order,
                            [&](int a, int b) { return work(a) > work(b); });
-  std::atomic<int64_t> reuses{0};
+  int64_t total_reuses = 0;
   double best_lambda_max = std::numeric_limits<double>::infinity();
   int plateau_phases = 0;
   phases_done_ = 0;
   for (int phase = 0; phase < params_.phases; phase++) {
     const SteadyClock::time_point phase_start = SteadyClock::now();
-    const int64_t reuses_before = reuses.load();
     if (goal) {
       updateGoalBounds(phase % params_.landmark_refresh == 0);
     }
-    std::atomic<int64_t> phase_calls{0};
-#pragma omp parallel for num_threads(threads) schedule(dynamic, 1)
+    const double log_obj_bound = std::log(objective_bound_);
+    int64_t phase_calls = 0;
+    int64_t phase_reuses = 0;
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 1) \
+    reduction(+ : phase_calls, phase_reuses)
     for (int i = 0; i < num_nets; i++) {
       NetState& state = states_[order[i]];
       bool reuse = false;
       if (state.last >= 0) {
         const double now = logCost(state.candidates[state.last]);
         const double log_objective_bound = loadRelaxed(log_objective_price_)
-                                           - std::log(objective_bound_)
+                                           - log_obj_bound
                                            + state.log_base_objective;
         const double bound = std::max(state.last_log_cost, log_objective_bound);
         reuse = now - bound <= log_tolerance;
@@ -1258,12 +1260,13 @@ void BonnRouteGlobal::resourceSharingConcurrent(
         }
       }
       if (reuse) {
-        reuses++;
+        phase_reuses++;
       }
       Candidate& chosen = state.candidates[state.last];
       chosen.count++;
       applyPricesConcurrent(chosen);
     }
+    total_reuses += phase_reuses;
     oracle_calls_ += phase_calls;
     // Between phases no thread runs: renormalize here only. Within one
     // phase a log price grows by its normalized load, far below the
@@ -1277,7 +1280,7 @@ void BonnRouteGlobal::resourceSharingConcurrent(
     const double lambda_max = maxEdgeLoad(done);
     const char* stop_reason = nullptr;
     const bool stop_now = checkEarlyStop(done,
-                                         phase_calls.load(),
+                                         phase_calls,
                                          num_nets,
                                          lambda_max,
                                          best_lambda_max,
@@ -1289,8 +1292,8 @@ void BonnRouteGlobal::resourceSharingConcurrent(
           "max edge load {:.3f} (concurrent prices).",
           done,
           secondsBetween(phase_start, SteadyClock::now()),
-          phase_calls.load(),
-          reuses.load() - reuses_before,
+          phase_calls,
+          phase_reuses,
           lambda_max);
     }
     if (params_.verbose
@@ -1302,7 +1305,7 @@ void BonnRouteGlobal::resourceSharingConcurrent(
           "BonnRoute phase {:3d}: oracle calls {:7d}, max edge load {:.3f}, "
           "objective load {:.3f}{} (concurrent prices).",
           done,
-          phase_calls.load(),
+          phase_calls,
           lambda_max,
           lambda_obj,
           resourceLoads(done));
@@ -1315,7 +1318,7 @@ void BonnRouteGlobal::resourceSharingConcurrent(
             done,
             params_.phases,
             stop_reason,
-            phase_calls.load(),
+            phase_calls,
             lambda_max);
       }
       break;
@@ -1329,7 +1332,7 @@ void BonnRouteGlobal::resourceSharingConcurrent(
       adaptObjectiveBound(done, initial_log_objective);
     }
   }
-  reuses_ += reuses;
+  reuses_ += total_reuses;
   for (const Scratch& sc : scratch) {
     search_pops_ += sc.pops;
     search_settled_ += sc.settled;

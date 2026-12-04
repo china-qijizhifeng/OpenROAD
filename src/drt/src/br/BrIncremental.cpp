@@ -533,7 +533,8 @@ void BonnRouteDRImpl::syncNets(SyncStats& stats)
   // Nets whose routing fingerprint changed (or that BonnRoute routed in
   // the previous call) are compared shape by shape with the routing space;
   // only shapes that differ are removed or inserted.
-  std::vector<int> reread;
+  std::vector<int> present_ids;
+  present_ids.reserve(block->getNets().size());
   std::vector<uint64_t> fp(nets_.size(), 0);
   std::vector<char> seen(nets_.size(), 0);
   for (const auto& up : block->getNets()) {
@@ -549,8 +550,18 @@ void BonnRouteDRImpl::syncNets(SyncStats& stats)
       id = it->second;
     }
     seen[id] = 1;
-    NetData& data = nets_[id];
-    fp[id] = routingFingerprint(net);
+    present_ids.push_back(id);
+  }
+  const int threads = std::max(1, static_cast<int>(workers_.size()));
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 64) \
+    if (threads > 1 && present_ids.size() >= 128)
+  for (size_t k = 0; k < present_ids.size(); ++k) {
+    const int id = present_ids[k];
+    fp[id] = routingFingerprint(nets_[id].net);
+  }
+  std::vector<int> reread;
+  for (const int id : present_ids) {
+    const NetData& data = nets_[id];
     if (fp[id] != data.routing_fp || data.routed || !data.shapes.empty()) {
       reread.push_back(id);
     }
@@ -572,11 +583,15 @@ void BonnRouteDRImpl::syncNets(SyncStats& stats)
     std::vector<RShape> remove;
     std::vector<RShape> insert;
   };
-  std::vector<Delta> deltas;
+  std::vector<Delta> deltas(reread.size());
   int64_t changed_shapes = 0;
-  for (const int id : reread) {
-    NetData& data = nets_[id];
-    Delta d{id, {}, {}, {}};
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 32) \
+    reduction(+ : changed_shapes) if (threads > 1 && reread.size() >= 64)
+  for (size_t k = 0; k < reread.size(); ++k) {
+    const int id = reread[k];
+    const NetData& data = nets_[id];
+    Delta& d = deltas[k];
+    d.id = id;
     routingShapes(data.net, d.now);
     std::vector<RShape> old;
     if (data.input_present) {
@@ -589,7 +604,6 @@ void BonnRouteDRImpl::syncNets(SyncStats& stats)
     std::ranges::set_difference(old, now, std::back_inserter(d.remove), less);
     std::ranges::set_difference(now, old, std::back_inserter(d.insert), less);
     changed_shapes += static_cast<int64_t>(d.remove.size() + d.insert.size());
-    deltas.push_back(std::move(d));
   }
   // Many changes: update the shape grid only and rebuild the fast grid once.
   const bool bulk = changed_shapes > 200000;

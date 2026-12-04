@@ -192,59 +192,209 @@ void CpuFftBackend::solve(BinGridSpan density,
   float** field_x_p = field_x_rows.data();
   float** field_y_p = field_y_rows.data();
 
-  transform(density_p, -1, false, false);
+  const int total_bins = bin_cnt_x_ * bin_cnt_y_;
+  if (num_threads_ <= 1 || total_bins < 4096) {
+    transform(density_p, -1, false, false);
 
-  // Normalizations required to perform the inverse operation
-  for (int i = 1; i < bin_cnt_x_; i++) {
-    density_p[i][0] *= 0.5;
-  }
-  for (int i = 1; i < bin_cnt_y_; i++) {
-    density_p[0][i] *= 0.5;
-  }
-  for (int i = 0; i < bin_cnt_x_; i++) {
-    for (int j = 0; j < bin_cnt_y_; j++) {
-      density_p[i][j] *= 4.0 / bin_cnt_x_ / bin_cnt_y_;
+    // Normalizations required to perform the inverse operation
+    for (int i = 1; i < bin_cnt_x_; i++) {
+      density_p[i][0] *= 0.5;
     }
-  }
-
-  // Solve the PDE in the new basis
-#pragma omp parallel for num_threads(num_threads_) if (bin_cnt_x_ * bin_cnt_y_ \
-                                                           >= 4096)
-  for (int i = 0; i < bin_cnt_x_; i++) {
-    float wx = wx_[i];
-    float wx2 = wx_square_[i];
-
-    for (int j = 0; j < bin_cnt_y_; j++) {
-      float wy = wy_[j];
-      float wy2 = wy_square_[j];
-
-      float density_value = density_p[i][j];
-      float phi_value = 0;
-      float electro_x = 0, electro_y = 0;
-
-      if (i == 0 && j == 0) {
-        // Removes the DC component
-        phi_value = electro_x = electro_y = 0.0f;
-      } else {
-        phi_value = density_value / (wx2 + wy2);
-        electro_x = phi_value * wx;
-        electro_y = phi_value * wy;
-      }
-
-      if (compute_phi) {
-        phi_p[i][j] = phi_value;
-      }
-      field_x_p[i][j] = electro_x;
-      field_y_p[i][j] = electro_y;
+    for (int i = 1; i < bin_cnt_y_; i++) {
+      density_p[0][i] *= 0.5;
     }
+    for (int i = 0; i < bin_cnt_x_; i++) {
+      for (int j = 0; j < bin_cnt_y_; j++) {
+        density_p[i][j] *= 4.0 / bin_cnt_x_ / bin_cnt_y_;
+      }
+    }
+
+    // Solve the PDE in the new basis
+    for (int i = 0; i < bin_cnt_x_; i++) {
+      float wx = wx_[i];
+      float wx2 = wx_square_[i];
+      for (int j = 0; j < bin_cnt_y_; j++) {
+        float wy = wy_[j];
+        float wy2 = wy_square_[j];
+        float density_value = density_p[i][j];
+        float phi_value = 0;
+        float electro_x = 0, electro_y = 0;
+        if (i == 0 && j == 0) {
+          phi_value = electro_x = electro_y = 0.0f;
+        } else {
+          phi_value = density_value / (wx2 + wy2);
+          electro_x = phi_value * wx;
+          electro_y = phi_value * wy;
+        }
+        if (compute_phi) {
+          phi_p[i][j] = phi_value;
+        }
+        field_x_p[i][j] = electro_x;
+        field_y_p[i][j] = electro_y;
+      }
+    }
+
+    if (compute_phi) {
+      transform(phi_p, 1, false, false);
+    }
+    transform(field_x_p, 1, true, false);
+    transform(field_y_p, 1, false, true);
+    return;
   }
 
-  // Inverse DCT
+  // Fused single-region multi-field parallel Poisson solver:
+  // 1) Pre-initialize read-only Ooura tables once.
+  // 2) Keep L1-resident 4-column per-thread scratch (zero full-grid transpose
+  //    copies).
+  // 3) Fuse normalization + PDE solve into one parallel pass.
+  // 4) Run inverse transforms for field_x, field_y (and phi) concurrently in
+  //    the same OpenMP region (2-3x more parallel tasks, 1 team spawn).
+  const int n = std::max(bin_cnt_x_, bin_cnt_y_);
+  if (n > (work_area_[0] << 2)) {
+    makewt(n >> 2, work_area_.data(), cs_table_.data());
+  }
+  if (n > work_area_[1]) {
+    makect(n, work_area_.data(), cs_table_.data() + work_area_[0]);
+  }
+
+  const int num_out = compute_phi ? 3 : 2;
+  transform_scratch_.resize(
+      static_cast<size_t>(num_threads_) * 4 * bin_cnt_x_);
+
+  float** out_rows[3];
+  bool out_sine_x[3];
+  bool out_sine_y[3];
+  int idx_out = 0;
   if (compute_phi) {
-    transform(phi_p, 1, false, false);
+    out_rows[idx_out] = phi_p;
+    out_sine_x[idx_out] = false;
+    out_sine_y[idx_out] = false;
+    idx_out++;
   }
-  transform(field_x_p, 1, true, false);
-  transform(field_y_p, 1, false, true);
+  out_rows[idx_out] = field_x_p;
+  out_sine_x[idx_out] = true;
+  out_sine_y[idx_out] = false;
+  idx_out++;
+  out_rows[idx_out] = field_y_p;
+  out_sine_x[idx_out] = false;
+  out_sine_y[idx_out] = true;
+
+  const int col_blocks = (bin_cnt_y_ + 3) / 4;
+  const double norm_scale = 4.0 / bin_cnt_x_ / bin_cnt_y_;
+
+#pragma omp parallel num_threads(num_threads_)
+  {
+    float* scratch
+        = transform_scratch_.data()
+          + static_cast<size_t>(omp_get_thread_num()) * 4 * bin_cnt_x_;
+
+    // Stage 1: Forward row DCT on density.
+#pragma omp for schedule(static)
+    for (int x = 0; x < bin_cnt_x_; ++x) {
+      ddct(bin_cnt_y_, -1, density_p[x], work_area_.data(), cs_table_.data());
+    }
+
+    // Stage 2: Forward column DCT using L1-resident 4-column scratch.
+#pragma omp for schedule(static)
+    for (int cb = 0; cb < col_blocks; ++cb) {
+      const int j = cb * 4;
+      const int width = std::min(4, bin_cnt_y_ - j);
+      for (int x = 0; x < bin_cnt_x_; ++x) {
+        const float* row = density_p[x] + j;
+        for (int k = 0; k < width; ++k) {
+          scratch[k * bin_cnt_x_ + x] = row[k];
+        }
+      }
+      for (int k = 0; k < width; ++k) {
+        ddct(bin_cnt_x_,
+             -1,
+             scratch + k * bin_cnt_x_,
+             work_area_.data(),
+             cs_table_.data());
+      }
+      for (int x = 0; x < bin_cnt_x_; ++x) {
+        float* row = density_p[x] + j;
+        for (int k = 0; k < width; ++k) {
+          row[k] = scratch[k * bin_cnt_x_ + x];
+        }
+      }
+    }
+
+    // Stage 3: Fused normalization + PDE solve.
+#pragma omp for schedule(static)
+    for (int i = 0; i < bin_cnt_x_; ++i) {
+      const float wx = wx_[i];
+      const float wx2 = wx_square_[i];
+      const float* den_row = density_p[i];
+      float* fx_row = field_x_p[i];
+      float* fy_row = field_y_p[i];
+      float* phi_row = compute_phi ? phi_p[i] : nullptr;
+      for (int j = 0; j < bin_cnt_y_; ++j) {
+        float density_value = den_row[j];
+        if (i >= 1 && j == 0) {
+          density_value *= 0.5;
+        }
+        if (i == 0 && j >= 1) {
+          density_value *= 0.5;
+        }
+        density_value *= norm_scale;
+        float phi_value = 0.0f;
+        float electro_x = 0.0f;
+        float electro_y = 0.0f;
+        if (i != 0 || j != 0) {
+          const float wy = wy_[j];
+          const float wy2 = wy_square_[j];
+          phi_value = density_value / (wx2 + wy2);
+          electro_x = phi_value * wx;
+          electro_y = phi_value * wy;
+        }
+        if (compute_phi) {
+          phi_row[j] = phi_value;
+        }
+        fx_row[j] = electro_x;
+        fy_row[j] = electro_y;
+      }
+    }
+
+    // Stage 4: Concurrent inverse row transforms across all output fields.
+#pragma omp for schedule(static)
+    for (int idx = 0; idx < num_out * bin_cnt_x_; ++idx) {
+      const int f = idx / bin_cnt_x_;
+      const int x = idx % bin_cnt_x_;
+      auto row_fn = out_sine_y[f] ? ddst : ddct;
+      row_fn(bin_cnt_y_, 1, out_rows[f][x], work_area_.data(), cs_table_.data());
+    }
+
+    // Stage 5: Concurrent inverse column transforms across all output fields.
+#pragma omp for schedule(static)
+    for (int idx = 0; idx < num_out * col_blocks; ++idx) {
+      const int f = idx / col_blocks;
+      const int cb = idx % col_blocks;
+      const int j = cb * 4;
+      const int width = std::min(4, bin_cnt_y_ - j);
+      float** rows = out_rows[f];
+      auto col_fn = out_sine_x[f] ? ddst : ddct;
+      for (int x = 0; x < bin_cnt_x_; ++x) {
+        const float* row = rows[x] + j;
+        for (int k = 0; k < width; ++k) {
+          scratch[k * bin_cnt_x_ + x] = row[k];
+        }
+      }
+      for (int k = 0; k < width; ++k) {
+        col_fn(bin_cnt_x_,
+               1,
+               scratch + k * bin_cnt_x_,
+               work_area_.data(),
+               cs_table_.data());
+      }
+      for (int x = 0; x < bin_cnt_x_; ++x) {
+        float* row = rows[x] + j;
+        for (int k = 0; k < width; ++k) {
+          row[k] = scratch[k * bin_cnt_x_ + x];
+        }
+      }
+    }
+  }
 }
 
 }  // namespace

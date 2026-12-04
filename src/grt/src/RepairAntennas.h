@@ -262,8 +262,16 @@ class RepairAntennas
                    int site_width,
                    r_tree& fixed_insts,
                    odb::dbTechLayer* violation_layer);
-  void getFixedInstances(r_tree& fixed_insts, int& fixed_inst_count);
-  void getPlacementBlockages(r_tree& fixed_insts, int& fixed_inst_count);
+  struct RowInfo
+  {
+    odb::Rect bbox;
+    odb::dbOrientType orient;
+  };
+  void buildRowIndex();
+  void getFixedInstances(std::vector<value>& fixed_values,
+                         int& fixed_inst_count);
+  void getPlacementBlockages(std::vector<value>& fixed_values,
+                             int& fixed_inst_count);
   void setDiodesAndGatesPlacementStatus(
       odb::dbPlacementStatus placement_status);
   void setInstsPlacementStatus(std::vector<odb::dbInst*>& insts_to_restore);
@@ -309,6 +317,8 @@ class RepairAntennas
   utl::Logger* logger_;
   odb::dbBlock* block_;
   std::vector<odb::dbInst*> diode_insts_;
+  std::vector<RowInfo> row_index_;
+  int max_row_height_{0};
   AntennaViolations antenna_violations_;
   int unique_diode_index_;
   int illegal_diode_placement_count_;

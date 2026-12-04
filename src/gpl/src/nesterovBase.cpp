@@ -1173,12 +1173,46 @@ void BinGrid::scatterDensityAreaInPlace(
     return;
   }
 
-  // Bound private-grid memory to 64 MiB. More workers eventually cost more
-  // clearing/reduction bandwidth than they save in this memory-bound kernel.
+  // Use per-worker private grids when total scratch stays within 64 MiB; for
+  // large bin grids (e.g. 1024x1024+) or high core counts (32-64T), fall back
+  // to lock-free atomic int64_t accumulation (bit-identical integer addition,
+  // zero scratch clear/reduce bandwidth, no thread-count ceiling).
   const size_t bytes_per_worker = 2 * count * sizeof(int64_t);
+  const size_t max_private_workers
+      = (64 * 1024 * 1024) / std::max<size_t>(1, bytes_per_worker);
+  if (static_cast<size_t>(parallel_threads) > max_private_workers
+      && count >= 65536) {
+#pragma omp parallel num_threads(parallel_threads)
+    {
+      for (const auto& cells : row_lists) {
+#pragma omp for schedule(dynamic, 128)
+        for (size_t i = 0; i < cells.rows.size(); ++i) {
+          const size_t r = cells.rows[i];
+          const auto& c = *cells.columns;
+          const auto kind = c.at<GCellColumns::kind>(r);
+          int64_t* output
+              = kind == CellKind::kFiller ? fillers.data() : instances.data();
+          const DensityRect rect{c.at<GCellColumns::dLx>(r),
+                                 c.at<GCellColumns::dLy>(r),
+                                 c.at<GCellColumns::dUx>(r),
+                                 c.at<GCellColumns::dUy>(r),
+                                 c.at<GCellColumns::densityScale>(r)};
+          grid.forEachOverlap(rect, [&](size_t b, float area) {
+            if (kind == CellKind::kMacro) {
+              area *= targets[b];
+            }
+            const int64_t delta = static_cast<int64_t>(area);
+#pragma omp atomic update
+            output[b] += delta;
+          });
+        }
+      }
+    }
+    return;
+  }
+
   const int workers = std::min<size_t>(
-      parallel_threads,
-      std::max<size_t>(1, (64 * 1024 * 1024) / bytes_per_worker));
+      parallel_threads, std::max<size_t>(1, max_private_workers));
   scatter_scratch_.resize(static_cast<size_t>(workers) * 2 * count);
 #pragma omp parallel num_threads(workers)
   {
@@ -3884,16 +3918,57 @@ void NesterovBase::updateGradients(PointColumns& sumGrads,
   combineGradientsColumns<false>(sumGrads, wireLengthGrads, densityGrads);
 #endif
   const size_t numGCells = nb_gcells_.size();
+  const bool need_grad_sum = log_->debugCheck(GPL, "updateGrad", 1);
+  const int threads = nbc_->getNumThreads();
 
-  // Serial reduce for determinism (float addition order).
-  for (size_t i = 0; i < numGCells; i++) {
-    wireLengthGradSum_ += std::fabs(wireLengthGrads[i].x);
-    wireLengthGradSum_ += std::fabs(wireLengthGrads[i].y);
+  // Fixed-block deterministic parallel reduction (invariant to thread count).
+  constexpr size_t kBlock = 1024;
+  const size_t num_blocks = (numGCells + kBlock - 1) / kBlock;
+  if (num_blocks >= 4) {
+    std::vector<float> wl_blocks(num_blocks, 0.0f);
+    std::vector<float> den_blocks(num_blocks, 0.0f);
+    std::vector<float> grad_blocks(need_grad_sum ? num_blocks : 0, 0.0f);
+#pragma omp parallel for num_threads(threads) schedule(static) if (threads > 1)
+    for (size_t blk = 0; blk < num_blocks; ++blk) {
+      const size_t begin = blk * kBlock;
+      const size_t end = std::min(begin + kBlock, numGCells);
+      float wl_local = 0.0f;
+      float den_local = 0.0f;
+      float grad_local = 0.0f;
+      for (size_t i = begin; i < end; ++i) {
+        wl_local += std::fabs(wireLengthGrads[i].x);
+        wl_local += std::fabs(wireLengthGrads[i].y);
+        den_local += std::fabs(densityGrads[i].x);
+        den_local += std::fabs(densityGrads[i].y);
+        if (need_grad_sum) {
+          grad_local += std::fabs(sumGrads[i].x) + std::fabs(sumGrads[i].y);
+        }
+      }
+      wl_blocks[blk] = wl_local;
+      den_blocks[blk] = den_local;
+      if (need_grad_sum) {
+        grad_blocks[blk] = grad_local;
+      }
+    }
+    for (size_t blk = 0; blk < num_blocks; ++blk) {
+      wireLengthGradSum_ += wl_blocks[blk];
+      densityGradSum_ += den_blocks[blk];
+      if (need_grad_sum) {
+        gradSum += grad_blocks[blk];
+      }
+    }
+  } else {
+    for (size_t i = 0; i < numGCells; i++) {
+      wireLengthGradSum_ += std::fabs(wireLengthGrads[i].x);
+      wireLengthGradSum_ += std::fabs(wireLengthGrads[i].y);
 
-    densityGradSum_ += std::fabs(densityGrads[i].x);
-    densityGradSum_ += std::fabs(densityGrads[i].y);
+      densityGradSum_ += std::fabs(densityGrads[i].x);
+      densityGradSum_ += std::fabs(densityGrads[i].y);
 
-    gradSum += std::fabs(sumGrads[i].x) + std::fabs(sumGrads[i].y);
+      if (need_grad_sum) {
+        gradSum += std::fabs(sumGrads[i].x) + std::fabs(sumGrads[i].y);
+      }
+    }
   }
 
   debugPrint(log_,
@@ -5814,21 +5889,41 @@ static float getDistance(const PointColumns& a,
                          PointColumns& scratch,
                          int threads)
 {
-  scratch.resize(a.size());
-#pragma omp parallel for num_threads(threads)
-  for (size_t i = 0; i < a.size(); ++i) {
-    const float dx = a.x()[i] - b.x()[i];
-    const float dy = a.y()[i] - b.y()[i];
-    scratch.x()[i] = dx * dx;
-    scratch.y()[i] = dy * dy;
+  const size_t n = a.size();
+  if (n == 0) {
+    return 0.0f;
+  }
+  const float* ax = a.x().data();
+  const float* ay = a.y().data();
+  const float* bx = b.x().data();
+  const float* by = b.y().data();
+
+  // Fixed-block deterministic parallel reduction: eliminates the full-array
+  // scratch write/read round-trip while remaining 100% invariant to thread count.
+  constexpr size_t kBlock = 1024;
+  const size_t num_blocks = (n + kBlock - 1) / kBlock;
+  scratch.resize(num_blocks);
+  float* block_sums = scratch.x().data();
+#pragma omp parallel for num_threads(threads) schedule(static) \
+    if (threads > 1 && num_blocks >= 4)
+  for (size_t blk = 0; blk < num_blocks; ++blk) {
+    const size_t begin = blk * kBlock;
+    const size_t end = std::min(begin + kBlock, n);
+    float local_sum = 0.0f;
+    for (size_t i = begin; i < end; ++i) {
+      const float dx = ax[i] - bx[i];
+      const float dy = ay[i] - by[i];
+      local_sum += dx * dx;
+      local_sum += dy * dy;
+    }
+    block_sums[blk] = local_sum;
   }
   float sumDistance = 0.0f;
-  for (size_t i = 0; i < a.size(); i++) {
-    sumDistance += scratch.x()[i];
-    sumDistance += scratch.y()[i];
+  for (size_t blk = 0; blk < num_blocks; ++blk) {
+    sumDistance += block_sums[blk];
   }
 
-  return std::sqrt(sumDistance / (2.0 * a.size()));
+  return std::sqrt(sumDistance / (2.0 * n));
 }
 
 static float getSecondNorm(const PointColumns& a)

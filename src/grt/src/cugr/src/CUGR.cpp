@@ -1,5 +1,6 @@
 #include "CUGR.h"
 
+#include <omp.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -384,21 +385,28 @@ void CUGR::init(const int min_routing_layer,
              constants_.via_demand_enabled ? "enabled" : "disabled");
   // Instantiate the global routing netlist
   const std::vector<CUGRNet>& base_nets = design_->getAllNets();
-  gr_nets_.reserve(base_nets.size());
-  int index = 0;
-  for (const CUGRNet& base_net : base_nets) {
+  const size_t num_nets = base_nets.size();
+  gr_nets_.resize(num_nets);
+  net_indices_.resize(num_nets);
+  const int threads = std::max(1, num_threads_);
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 64) \
+    if (threads > 1 && num_nets >= 256)
+  for (size_t i = 0; i < num_nets; ++i) {
+    net_indices_[i] = static_cast<int>(i);
+    const CUGRNet& base_net = base_nets[i];
     if (!base_net.isValid()) {
-      gr_nets_.push_back(nullptr);
-      net_indices_.push_back(index);
-      index++;
       continue;
     }
-    gr_nets_.push_back(std::make_unique<GRNet>(base_net, grid_graph_.get()));
-    gr_nets_.back()->setNdrCosts(computeNdrCosts(base_net.getDbNet()));
-    gr_nets_.back()->setNdrWidths(computeNdrWidths(base_net.getDbNet()));
-    net_indices_.push_back(index);
-    db_net_map_[base_net.getDbNet()] = gr_nets_.back().get();
-    index++;
+    auto gr_net = std::make_unique<GRNet>(base_net, grid_graph_.get());
+    gr_net->setNdrCosts(computeNdrCosts(base_net.getDbNet()));
+    gr_net->setNdrWidths(computeNdrWidths(base_net.getDbNet()));
+    gr_nets_[i] = std::move(gr_net);
+  }
+  db_net_map_.reserve(num_nets);
+  for (size_t i = 0; i < num_nets; ++i) {
+    if (gr_nets_[i]) {
+      db_net_map_[base_nets[i].getDbNet()] = gr_nets_[i].get();
+    }
   }
   if (bonnroute_ && verbose_) {
     logger_->report(
@@ -3487,6 +3495,131 @@ bool CUGR::restoreNetRoute(odb::dbNet* db_net, const GRoute& route)
   new_net->setAdopted(true);
   grid_graph_->addTreeUsage(*new_net);
   return true;
+}
+
+void CUGR::adoptInitialRoutes(const std::vector<odb::dbNet*>& nets,
+                              const std::vector<GRoute>& primary_routes,
+                              const std::vector<const GRoute*>& fallback_routes,
+                              int& from_wires,
+                              int& from_guides,
+                              int& failed)
+{
+  from_wires = 0;
+  from_guides = 0;
+  failed = 0;
+  if (!design_ || nets.empty()) {
+    return;
+  }
+
+  struct AdoptedNet
+  {
+    GRNet* gr_net{nullptr};
+    std::shared_ptr<GRTreeNode> tree;
+    std::vector<std::pair<int, AccessPoint>> preferred_aps;
+    uint8_t source{0};  // 0 = failed, 1 = wire, 2 = guide, 3 = needs serial fallback
+  };
+
+  const size_t n = nets.size();
+  std::vector<AdoptedNet> adopted(n);
+  for (size_t i = 0; i < n; ++i) {
+    auto it = db_net_map_.find(nets[i]);
+    if (it != db_net_map_.end()) {
+      adopted[i].gr_net = it->second;
+    } else {
+      adopted[i].source = 3;
+    }
+  }
+
+  auto try_build = [&](GRNet* gr_net,
+                       const GRoute& route,
+                       std::shared_ptr<GRTreeNode>& out_tree,
+                       std::vector<std::pair<int, AccessPoint>>& out_aps) -> bool {
+    if (route.empty()) {
+      return false;
+    }
+    std::shared_ptr<GRTreeNode> tree = buildTreeFromRoute(route);
+    if (!tree) {
+      return false;
+    }
+    std::unordered_set<uint64_t> occupied;
+    GRTreeNode::preorder(tree, [&](const std::shared_ptr<GRTreeNode>& node) {
+      occupied.insert(grid_graph_->hashCell(*node));
+    });
+    const std::vector<std::vector<GRPoint>>& pin_aps
+        = gr_net->getPinAccessPoints();
+    out_aps.clear();
+    out_aps.reserve(gr_net->getNumPins());
+    for (int pin_index = 0; pin_index < gr_net->getNumPins(); pin_index++) {
+      bool covered = false;
+      for (const GRPoint& candidate : pin_aps[pin_index]) {
+        if (occupied.contains(grid_graph_->hashCell(candidate))) {
+          out_aps.emplace_back(
+              pin_index,
+              AccessPoint{
+                  .point = candidate,
+                  .layers = {candidate.getLayerIdx(), candidate.getLayerIdx()}});
+          covered = true;
+          break;
+        }
+      }
+      if (!covered) {
+        return false;
+      }
+    }
+    out_tree = std::move(tree);
+    return true;
+  };
+
+  const int threads = std::max(1, num_threads_);
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 32) \
+    if (threads > 1 && n >= 128)
+  for (size_t i = 0; i < n; ++i) {
+    if (adopted[i].source == 3 || adopted[i].gr_net == nullptr) {
+      continue;
+    }
+    if (!primary_routes[i].empty()
+        && try_build(adopted[i].gr_net,
+                     primary_routes[i],
+                     adopted[i].tree,
+                     adopted[i].preferred_aps)) {
+      adopted[i].source = 1;
+    } else if (fallback_routes[i] != nullptr
+               && try_build(adopted[i].gr_net,
+                            *fallback_routes[i],
+                            adopted[i].tree,
+                            adopted[i].preferred_aps)) {
+      adopted[i].source = 2;
+    }
+  }
+
+  for (size_t i = 0; i < n; ++i) {
+    if (adopted[i].source == 1 || adopted[i].source == 2) {
+      GRNet* gr_net = adopted[i].gr_net;
+      for (const auto& [pin_idx, ap] : adopted[i].preferred_aps) {
+        gr_net->addPreferredAccessPoint(pin_idx, ap);
+      }
+      gr_net->setRoutingTree(std::move(adopted[i].tree));
+      gr_net->setAdopted(true);
+      grid_graph_->addTreeUsage(*gr_net);
+      if (adopted[i].source == 1) {
+        from_wires++;
+      } else {
+        from_guides++;
+      }
+    } else if (adopted[i].source == 3) {
+      if (!primary_routes[i].empty()
+          && restoreNetRoute(nets[i], primary_routes[i])) {
+        from_wires++;
+      } else if (fallback_routes[i] != nullptr
+                 && restoreNetRoute(nets[i], *fallback_routes[i])) {
+        from_guides++;
+      } else {
+        failed++;
+      }
+    } else {
+      failed++;
+    }
+  }
 }
 
 void CUGR::removeNet(odb::dbNet* db_net)

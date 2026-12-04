@@ -2,8 +2,15 @@
 // Copyright (c) 2020-2025, The OpenROAD Authors
 
 #include <algorithm>
+#include <map>
 #include <string>
+#include <unordered_map>
 #include <utility>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "dpl/Opendp.h"
 #include "infrastructure/Coordinates.h"
@@ -112,8 +119,195 @@ void Opendp::fillerPlacement(const dbMasterSeq& filler_masters,
   initGrid();
   setGridCells();
 
-  for (GridY row{0}; row < grid_->getRowCount(); row++) {
-    placeRowFillers(row, prefix, filler_masters_by_implant);
+  const int row_count = grid_->getRowCount().v;
+  const int num_threads = getNumThreads();
+  if (num_threads <= 1 || row_count < 16) {
+    for (GridY row{0}; row < grid_->getRowCount(); row++) {
+      placeRowFillers(row, prefix, filler_masters_by_implant);
+    }
+  } else {
+    // Pre-cache master -> implant layer once on the main thread so the
+    // parallel row planner avoids repeated ODB obstruction traversals.
+    std::unordered_map<dbMaster*, odb::dbTechLayer*> master_implant;
+    for (const auto& cell : network_->getNodes()) {
+      if (cell->getType() == Node::CELL && cell->getDbInst()) {
+        dbMaster* master = cell->getDbInst()->getMaster();
+        master_implant.try_emplace(master, getImplant(master));
+      }
+    }
+
+    struct PlannedFiller
+    {
+      dbMaster* master;
+      GridX col;
+      odb::dbOrientType orient;
+    };
+    struct RowError
+    {
+      enum class Kind { kNone, kNoImplant, kGapUnfilled } kind{Kind::kNone};
+      odb::dbTechLayer* implant{nullptr};
+      GridX gap{0};
+      GridX start{0};
+      GridX end{0};
+      DbuY row_height{0};
+    };
+
+    const DbuX site_width = grid_->getSiteWidth();
+    const GridX row_site_count = grid_->getRowSiteCount();
+    odb::dbTechLayer* default_implant
+        = filler_masters_by_implant.begin()->first;
+    std::vector<std::vector<PlannedFiller>> row_plans(row_count);
+    std::vector<RowError> row_errors(row_count);
+
+#pragma omp parallel num_threads(num_threads)
+    {
+      std::unordered_map<odb::dbTechLayer*, std::map<DbuY, GapFillers>>
+          local_cache;
+
+      auto find_gap_fillers
+          = [&](odb::dbTechLayer* implant,
+                GridX gap,
+                DbuY row_height,
+                bool& missing_implant) -> const dbMasterSeq* {
+        auto iter = filler_masters_by_implant.find(implant);
+        if (iter == filler_masters_by_implant.end()) {
+          missing_implant = true;
+          return nullptr;
+        }
+        const dbMasterSeq& masters = iter->second;
+        GapFillers& gf = local_cache[implant][row_height];
+        if (static_cast<int>(gf.size()) < gap.v + 1) {
+          gf.resize(gap.v + 1);
+        }
+        dbMasterSeq& fillers = gf[gap.v];
+        if (fillers.empty()) {
+          int width = 0;
+          dbMaster* smallest_filler = masters[masters.size() - 1];
+          const bool have_filler1 = smallest_filler->getWidth() == site_width;
+          for (dbMaster* filler_master : masters) {
+            if (DbuY{static_cast<int>(filler_master->getHeight())}
+                != row_height) {
+              continue;
+            }
+            const int filler_width = filler_master->getWidth() / site_width.v;
+            while ((width + filler_width) <= gap.v
+                   && (have_filler1 || (width + filler_width) != gap.v - 1)) {
+              fillers.push_back(filler_master);
+              width += filler_width;
+              if (width == gap.v) {
+                return &fillers;
+              }
+            }
+          }
+          fillers.clear();
+        }
+        return &fillers;
+      };
+
+#pragma omp for schedule(dynamic, 8)
+      for (int r = 0; r < row_count; ++r) {
+        const GridY row{r};
+        auto& plan = row_plans[r];
+        GridX j{0};
+        while (j < row_site_count) {
+          Pixel* pixel = grid_->gridPixel(j, row);
+          if (pixel->cell || !pixel->is_valid) {
+            ++j;
+            continue;
+          }
+          auto [site, orient] = grid_->getShortestSite(j, row);
+          GridX k = j;
+          while (k < row_site_count && grid_->gridPixel(k, row)->cell == nullptr
+                 && grid_->gridPixel(k, row)->is_valid) {
+            k++;
+          }
+
+          odb::dbTechLayer* implant = nullptr;
+          if (j > 0) {
+            auto adj = grid_->gridPixel(j - 1, row);
+            if (adj->cell && adj->cell->getDbInst()) {
+              auto it = master_implant.find(adj->cell->getDbInst()->getMaster());
+              implant = (it != master_implant.end())
+                            ? it->second
+                            : getImplant(adj->cell->getDbInst()->getMaster());
+            }
+          } else if (k < row_site_count) {
+            auto adj = grid_->gridPixel(k, row);
+            if (adj->cell && adj->cell->getDbInst()) {
+              auto it = master_implant.find(adj->cell->getDbInst()->getMaster());
+              implant = (it != master_implant.end())
+                            ? it->second
+                            : getImplant(adj->cell->getDbInst()->getMaster());
+            }
+          }
+          if (!implant) {
+            implant = default_implant;
+          }
+
+          const GridX gap = k - j;
+          const DbuY row_height{site->getHeight()};
+          bool missing_implant = false;
+          const dbMasterSeq* fillers
+              = find_gap_fillers(implant, gap, row_height, missing_implant);
+          if (missing_implant) {
+            row_errors[r] = RowError{
+                RowError::Kind::kNoImplant, implant, gap, j, k, row_height};
+            break;
+          }
+          if (fillers == nullptr || fillers->empty()) {
+            row_errors[r] = RowError{
+                RowError::Kind::kGapUnfilled, implant, gap, j, k, row_height};
+            break;
+          }
+          GridX col = j;
+          for (dbMaster* master : *fillers) {
+            plan.push_back(PlannedFiller{master, col, orient});
+            col += master->getWidth() / site_width.v;
+          }
+          j += gap;
+        }
+      }
+    }
+
+    const std::string prefix_str(prefix);
+    for (int r = 0; r < row_count; ++r) {
+      const GridY row{r};
+      const RowError& err = row_errors[r];
+      if (err.kind == RowError::Kind::kNoImplant) {
+        logger_->error(
+            DPL, 50, "No fillers found for {}.", err.implant->getName());
+      } else if (err.kind == RowError::Kind::kGapUnfilled) {
+        const DbuX x{core_.xMin() + gridToDbu(err.start, site_width)};
+        const DbuY y{core_.yMin() + grid_->gridYToDbu(row)};
+        logger_->error(DPL,
+                       2,
+                       "Could not fill gap of {} sites ({:.2f}x{:.2f} um) "
+                       "at ({:.2f}, {:.2f}) um between {} and {}",
+                       err.gap,
+                       block_->dbuToMicrons(gridToDbu(err.gap, site_width).v),
+                       block_->dbuToMicrons(err.row_height.v),
+                       block_->dbuToMicrons(x.v),
+                       block_->dbuToMicrons(y.v),
+                       gridInstName(row, err.start - 1),
+                       gridInstName(row, err.end + 1));
+      }
+      const DbuY y{core_.yMin() + grid_->gridYToDbu(row)};
+      for (const PlannedFiller& pf : row_plans[r]) {
+        std::string inst_name
+            = prefix_str + to_string(r) + "_" + to_string(pf.col.v);
+        odb::dbInst* inst
+            = odb::dbInst::makeUniqueDbInst(block_,
+                                            pf.master,
+                                            inst_name.c_str(),
+                                            /* physical_only */ true);
+        const DbuX x{core_.xMin() + gridToDbu(pf.col, site_width)};
+        inst->setOrient(pf.orient);
+        inst->setLocation(x.v, y.v);
+        inst->setPlacementStatus(dbPlacementStatus::PLACED);
+        inst->setSourceType(odb::dbSourceType::DIST);
+        filler_count_[pf.master]++;
+      }
+    }
   }
 
   int filler_count = 0;

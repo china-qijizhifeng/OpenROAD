@@ -368,7 +368,7 @@ class ShapeGrid
   // wide shapes frozen after setup live in `fixed_shapes` and are scanned
   // lock-free; dynamic wide shapes (wires, vias, reservations) live in
   // `dynamic_shapes` and are skipped without locking when dynamic_size == 0.
-  struct WideList
+  struct alignas(64) WideList
   {
     std::vector<WideShape> fixed_shapes;
     mutable std::mutex mutex;

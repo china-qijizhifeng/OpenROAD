@@ -13,6 +13,10 @@
 #include <thread>
 #include <vector>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #include "ant/AntennaChecker.hh"
 #include "ant/MakeAntennaChecker.hh"
 #include "cgt/ClockGating.h"
@@ -696,6 +700,9 @@ void OpenRoad::setThreadCount(int threads, bool print_info)
   }
 
   // place limits on tools with threads
+#ifdef _OPENMP
+  omp_set_num_threads(threads_);
+#endif
   sta_->setThreadCount(threads_);
   if (global_router_ != nullptr) {
     global_router_->setNumThreads(threads_);

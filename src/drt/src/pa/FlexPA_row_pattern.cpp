@@ -6,6 +6,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -211,9 +212,18 @@ void FlexPA::prepPatternInstRows(std::vector<std::vector<frInst*>> inst_rows)
     omp_set_num_threads(router_cfg_->MAX_THREADS);
     std::vector<RowResult> results(inst_rows.size());
     std::vector<char> reused(inst_rows.size(), 0);
+    // LPT ordering: process longest abutting cell rows first so high-density
+    // rows do not become stragglers at the end of the parallel loop.
+    std::vector<int> row_order(inst_rows.size());
+    std::iota(row_order.begin(), row_order.end(), 0);
+    std::ranges::stable_sort(row_order, [&](int a, int b) {
+      return inst_rows[a].size() > inst_rows[b].size();
+    });
     // choose access pattern of a row of insts
-#pragma omp parallel for schedule(dynamic)
-    for (int row_index = 0; row_index < (int) inst_rows.size(); row_index++) {
+#pragma omp parallel for num_threads(router_cfg_->MAX_THREADS) \
+    schedule(dynamic) reduction(+ : cnt)
+    for (int idx = 0; idx < (int) row_order.size(); idx++) {
+      const int row_index = row_order[idx];
       auto& inst_row = inst_rows[row_index];
       try {
         std::vector<RowInstInputs> inputs = makeRowInputs(inst_row);
@@ -224,15 +234,7 @@ void FlexPA::prepPatternInstRows(std::vector<std::vector<frInst*>> inst_rows)
         }
         results[row_index].insts = std::move(inputs);
         results[row_index].access_points = rowAccessPoints(inst_row);
-#pragma omp critical
-        {
-          cnt++;
-          if (router_cfg_->VERBOSE > 0) {
-            if (cnt % (cnt > 100000 ? 100000 : 10000) == 0) {
-              logger_->info(DRT, 82, "  Complete {} groups.", cnt);
-            }
-          }
-        }
+        cnt++;
       } catch (...) {
         exception.capture();
       }

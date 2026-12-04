@@ -93,7 +93,7 @@ struct BonnRouteParams
   int capacity_single_tile_layers = 2;
   double capacity_single_tile_margin = 0.25;
   // Deterministic checkerboard parallelization + L1 A* for single-tile nets.
-  bool capacity_parallel_single_tile = false;
+  bool capacity_parallel_single_tile = true;
   // Keep CUGR obstacle deduction for verbose capacity comparison.
   bool compare_cugr_capacity = false;
   // Resource sharing early stopping (primal-dual convergence).
@@ -639,11 +639,13 @@ class BonnRouteGlobal
   std::vector<double> log_price_;          // ln y_r (absolute)
   std::vector<double> initial_log_price_;  // non-empty in incremental mode
   std::vector<double> weight_;             // exp(ln y_r - shift_) / norm_cap
-  double log_objective_price_ = 0.0;
   double objective_bound_ = 1.0;
-  double objective_weight_ = 0.0;  // exp(ln y_obj - shift_) / bound
   double shift_ = 0.0;
-  double max_log_price_ = 0.0;
+  // Separate high-contention atomic/concurrent price scalars onto distinct
+  // cache lines to avoid 32-64 core false sharing in concurrent_prices mode.
+  alignas(64) double log_objective_price_ = 0.0;
+  alignas(64) double objective_weight_ = 0.0;  // exp(ln y_obj - shift_) / bound
+  alignas(64) double max_log_price_ = 0.0;
   // Per-layer via pad lengths of a single via starting at layer l
   // (lower pad on l, upper pad on l + 1).
   std::vector<double> via_pad_lower_;

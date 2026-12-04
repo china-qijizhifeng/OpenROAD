@@ -90,7 +90,7 @@ void NesterovBaseCommon::updateDensityPinLocations(const GCellRowList& cells)
   auto& py = pin_columns_->column<GPinColumns::cy>();
   const auto& ox = pin_columns_->column<GPinColumns::offsetCx>();
   const auto& oy = pin_columns_->column<GPinColumns::offsetCy>();
-#pragma omp parallel for num_threads(num_threads_)
+#pragma omp parallel for num_threads(num_threads_) schedule(guided, 64)
   for (size_t r : cells.rows) {
     const int x = (ux[r] + lx[r]) / 2, y = (uy[r] + ly[r]) / 2;
     for (size_t p : c.at<GCellColumns::gPins>(r).rows()) {
@@ -103,7 +103,7 @@ void NesterovBaseCommon::updateDensityPinLocations(const GCellRowList& cells)
 void NesterovBaseCommon::updateWireLengthForceWA_soa(float coef_x, float coef_y)
 {
   const bool use_avx2 = useAvx2Wirelength();
-#pragma omp parallel for num_threads(num_threads_)
+#pragma omp parallel for num_threads(num_threads_) schedule(guided, 64)
   for (size_t i = 0; i < gNetStor_.size(); ++i) {
     const size_t n = gNetStor_.rows()[i];
     const auto& rows = net_columns_->at<GNetColumns::gPins>(n).rows();
@@ -150,7 +150,7 @@ void NesterovBaseCommon::getWireLengthGradientsWA_cpu(
                == std::bit_cast<uint32_t>(pin_gradient_coef_x_)
         && std::bit_cast<uint32_t>(coef_y)
                == std::bit_cast<uint32_t>(pin_gradient_coef_y_);
-#pragma omp parallel for num_threads(num_threads_)
+#pragma omp parallel for num_threads(num_threads_) schedule(guided, 64)
   for (size_t i = 0; i < cells.size(); ++i) {
     if (!use_cached) {
       out[i] = getWireLengthGradientWA(cells[i], coef_x, coef_y);
@@ -198,7 +198,7 @@ FloatPoint NesterovBaseCommon::getWireLengthGradientWA_soa(SoaRef<GCell> cell,
 int64_t NesterovBaseCommon::getHpwlColumns()
 {
   int64_t hpwl = 0;
-#pragma omp parallel for num_threads(num_threads_) reduction(+ : hpwl)
+#pragma omp parallel for num_threads(num_threads_) schedule(guided, 64) reduction(+ : hpwl)
   for (size_t i = 0; i < gNetStor_.size(); ++i) {
     const size_t n = gNetStor_.rows()[i];
     const auto& rows = net_columns_->at<GNetColumns::gPins>(n).rows();

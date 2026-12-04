@@ -173,6 +173,7 @@ class TailPipeline
   int low_ = 0;    // batches < low_ are fully decided
   int open_items_ = 0;
   int running_ = 0;
+  int waiters_ = 0;
   bool deadlock_ = false;
   // Ready queues: decisions by (batch, position); searches by (batch,
   // -cost, position).
@@ -465,6 +466,7 @@ class TailLookahead
   // Items searched under R3, by p = index in order_ - queue_head_ (-1: none).
   std::vector<int> early_;
   int running_ = 0;
+  int waiters_ = 0;
   bool deadlock_ = false;
   // Ready queues of the current batch: decisions by position; searches by
   // (-cost, position).

@@ -211,6 +211,7 @@ TailPipeline::Stats TailPipeline::run(const std::vector<int>& order,
   low_ = 0;
   open_items_ = 0;
   running_ = 0;
+  waiters_ = 0;
   deadlock_ = false;
   ready_decide_ = {};
   ready_search_ = {};
@@ -250,7 +251,9 @@ TailPipeline::Stats TailPipeline::run(const std::vector<int>& order,
           break;
         }
         const double wait_start = now();
+        waiters_++;
         wake_.wait(lock);
+        waiters_--;
         mine.idle += now() - wait_start;
         continue;
       }
@@ -285,6 +288,9 @@ TailPipeline::Stats TailPipeline::run(const std::vector<int>& order,
       const double task_seconds = now() - task_start;
       lock.lock();
       running_--;
+      const size_t ready_before
+          = ready_decide_.size() + ready_search_.size();
+      const size_t batches_before = batches_.size();
       if (decide) {
         mine.decide_busy += task_seconds;
         items_[x].decision = decision;
@@ -294,9 +300,21 @@ TailPipeline::Stats TailPipeline::run(const std::vector<int>& order,
         items_[x].found = result_found;
         searched(x);
       }
+      if (waiters_ > 0) {
+        const size_t ready_after
+            = ready_decide_.size() + ready_search_.size();
+        const bool batch_changed = batches_.size() != batches_before;
+        if (finished() || batch_changed || ready_after > ready_before + 1
+            || (decide && waiters_ > 1)) {
+          wake_.notify_all();
+        } else {
+          wake_.notify_one();
+        }
+      }
+    }
+    if (waiters_ > 0) {
       wake_.notify_all();
     }
-    wake_.notify_all();
   });
   stats.wall = now() - start;
   if (deadlock_) {
@@ -520,6 +538,7 @@ TailLookahead::Stats TailLookahead::run(const std::vector<int>& order,
   early_.assign(batch_, -1);
   sizes_.emplace(policy_);
   running_ = 0;
+  waiters_ = 0;
   deadlock_ = false;
   ready_decide_ = {};
   ready_search_ = {};
@@ -556,7 +575,9 @@ TailLookahead::Stats TailLookahead::run(const std::vector<int>& order,
           break;
         }
         const double wait_start = now();
+        waiters_++;
         wake_.wait(lock);
+        waiters_--;
         mine.idle += now() - wait_start;
         continue;
       }
@@ -585,6 +606,9 @@ TailLookahead::Stats TailLookahead::run(const std::vector<int>& order,
       const double task_seconds = now() - task_start;
       lock.lock();
       line.change(running_--, now());
+      const size_t ready_before
+          = ready_decide_.size() + ready_search_.size();
+      const size_t batches_before = batches_.size();
       if (decide) {
         mine.decide_busy += task_seconds;
         items_[x].decision = decision;
@@ -594,9 +618,21 @@ TailLookahead::Stats TailLookahead::run(const std::vector<int>& order,
         items_[x].found = result_found;
         searched(x);
       }
+      if (waiters_ > 0) {
+        const size_t ready_after
+            = ready_decide_.size() + ready_search_.size();
+        const bool batch_changed = batches_.size() != batches_before;
+        if (finished() || batch_changed || ready_after > ready_before + 1
+            || (decide && waiters_ > 1)) {
+          wake_.notify_all();
+        } else {
+          wake_.notify_one();
+        }
+      }
+    }
+    if (waiters_ > 0) {
       wake_.notify_all();
     }
-    wake_.notify_all();
   });
   const double end = now();
   stats.wall = end - start;

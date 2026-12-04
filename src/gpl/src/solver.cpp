@@ -267,17 +267,13 @@ ResidualError cpuSparseSolve(int maxSolverIter,
                              utl::Logger* logger,
                              int threads)
 {
-  omp_set_num_threads(threads);
-
-  placeInstForceMatrixX.makeCompressed();
-  placeInstForceMatrixY.makeCompressed();
-
   ResidualError residual_error;
   if (threads > 1) {
 #pragma omp parallel sections num_threads(2)
     {
 #pragma omp section
       {
+        placeInstForceMatrixX.makeCompressed();
         residual_error.x = solveAxisSsorCg(placeInstForceMatrixX,
                                            fixedInstForceVecX,
                                            instLocVecX,
@@ -285,6 +281,7 @@ ResidualError cpuSparseSolve(int maxSolverIter,
       }
 #pragma omp section
       {
+        placeInstForceMatrixY.makeCompressed();
         residual_error.y = solveAxisSsorCg(placeInstForceMatrixY,
                                            fixedInstForceVecY,
                                            instLocVecY,
@@ -292,6 +289,8 @@ ResidualError cpuSparseSolve(int maxSolverIter,
       }
     }
   } else {
+    placeInstForceMatrixX.makeCompressed();
+    placeInstForceMatrixY.makeCompressed();
     residual_error.x = solveAxisSsorCg(
         placeInstForceMatrixX, fixedInstForceVecX, instLocVecX, maxSolverIter);
     residual_error.y = solveAxisSsorCg(

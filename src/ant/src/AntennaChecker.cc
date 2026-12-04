@@ -1035,7 +1035,8 @@ int AntennaChecker::Impl::analyzeNet(odb::dbNet* db_net,
                                      odb::dbMTerm* diode_mterm,
                                      float ratio_margin,
                                      Violations& antenna_violations,
-                                     NetCheck& net_check)
+                                     NetCheck& net_check,
+                                     NetGeometry* pre_geometry)
 {
   net_check.net = db_net;
   odb::dbWire* wire = db_net->getWire();
@@ -1048,8 +1049,8 @@ int AntennaChecker::Impl::analyzeNet(odb::dbNet* db_net,
         db_net, diode_mterm, ratio_margin, antenna_violations, net_check);
   }
   NetGeometryInput input = makeNetGeometryInput(db_net, wire);
-  NetGeometry* geometry;
-  {
+  NetGeometry* geometry = pre_geometry;
+  if (geometry == nullptr) {
     std::lock_guard<std::mutex> lock(net_geometries_mutex_);
     geometry = &net_geometries_[db_net];
   }
@@ -1261,14 +1262,23 @@ DesignCheck AntennaChecker::Impl::check(odb::dbNet* net, const int num_threads)
     std::ranges::sort(nets, odb::ODBPtrLess());
   }
 
+  // Pre-allocate cache slots on the main thread so the parallel loop never
+  // contends on net_geometries_mutex_.
+  net_geometries_.reserve(net_geometries_.size() + nets.size());
+  std::vector<NetGeometry*> geom_ptrs(nets.size());
+  for (size_t i = 0; i < nets.size(); ++i) {
+    geom_ptrs[i] = &net_geometries_[nets[i]];
+  }
+
   // Each net's result goes to its own slot, so the threads share nothing.
   std::vector<NetCheck> results(nets.size());
   std::vector<char> routed(nets.size(), false);
-#pragma omp parallel for num_threads(num_threads) schedule(dynamic)
+#pragma omp parallel for num_threads(num_threads) schedule(dynamic, 16)
   for (int i = 0; i < static_cast<int>(nets.size()); i++) {
     routed[i] = nets[i]->getWire() != nullptr;
     Violations antenna_violations;
-    analyzeNet(nets[i], nullptr, 0, antenna_violations, results[i]);
+    analyzeNet(
+        nets[i], nullptr, 0, antenna_violations, results[i], geom_ptrs[i]);
   }
 
   DesignCheck design;
