@@ -53,7 +53,6 @@ class CpuFftBackend : public FftBackend
   void transform(float** rows, int sign, bool sine_x, bool sine_y);
   int num_threads_ = 1;
   std::vector<float> transform_scratch_;
-  std::vector<float> transpose_scratch_;
   int bin_cnt_x_;
   int bin_cnt_y_;
 
@@ -245,8 +244,8 @@ void CpuFftBackend::solve(BinGridSpan density,
 
   // Fused single-region multi-field parallel Poisson solver:
   // 1) Pre-initialize read-only Ooura tables once.
-  // 2) Use tiled transpose for column transforms -> full bin_cnt_y_ unit-stride
-  //    parallelism with zero 4-way cache-line false sharing.
+  // 2) Keep L1-resident 4-column per-thread scratch (zero full-grid transpose
+  //    copies).
   // 3) Fuse normalization + PDE solve into one parallel pass.
   // 4) Run inverse transforms for field_x, field_y (and phi) concurrently in
   //    the same OpenMP region (2-3x more parallel tasks, 1 team spawn).
@@ -259,8 +258,8 @@ void CpuFftBackend::solve(BinGridSpan density,
   }
 
   const int num_out = compute_phi ? 3 : 2;
-  const size_t plane_size = static_cast<size_t>(bin_cnt_x_) * bin_cnt_y_;
-  transpose_scratch_.resize(static_cast<size_t>(num_out) * plane_size);
+  transform_scratch_.resize(
+      static_cast<size_t>(num_threads_) * 4 * bin_cnt_x_);
 
   float** out_rows[3];
   bool out_sine_x[3];
@@ -280,65 +279,64 @@ void CpuFftBackend::solve(BinGridSpan density,
   out_sine_x[idx_out] = false;
   out_sine_y[idx_out] = true;
 
-  constexpr int kTile = 16;
-  const int tiles_x = (bin_cnt_x_ + kTile - 1) / kTile;
-  const int tiles_y = (bin_cnt_y_ + kTile - 1) / kTile;
-  const int total_tiles = tiles_x * tiles_y;
+  const int col_blocks = (bin_cnt_y_ + 3) / 4;
   const double norm_scale = 4.0 / bin_cnt_x_ / bin_cnt_y_;
-  float* t_density = transpose_scratch_.data();
 
 #pragma omp parallel num_threads(num_threads_)
   {
+    float* scratch
+        = transform_scratch_.data()
+          + static_cast<size_t>(omp_get_thread_num()) * 4 * bin_cnt_x_;
+
     // Stage 1: Forward row DCT on density.
 #pragma omp for schedule(static)
     for (int x = 0; x < bin_cnt_x_; ++x) {
       ddct(bin_cnt_y_, -1, density_p[x], work_area_.data(), cs_table_.data());
     }
 
-    // Stage 2: Tiled transpose density (X x Y) -> t_density (Y x X).
+    // Stage 2: Forward column DCT using L1-resident 4-column scratch.
 #pragma omp for schedule(static)
-    for (int tid = 0; tid < total_tiles; ++tid) {
-      const int bx = (tid / tiles_y) * kTile;
-      const int by = (tid % tiles_y) * kTile;
-      const int ex = std::min(bx + kTile, bin_cnt_x_);
-      const int ey = std::min(by + kTile, bin_cnt_y_);
-      for (int x = bx; x < ex; ++x) {
-        const float* src = density_p[x];
-        for (int y = by; y < ey; ++y) {
-          t_density[static_cast<size_t>(y) * bin_cnt_x_ + x] = src[y];
+    for (int cb = 0; cb < col_blocks; ++cb) {
+      const int j = cb * 4;
+      const int width = std::min(4, bin_cnt_y_ - j);
+      for (int x = 0; x < bin_cnt_x_; ++x) {
+        const float* row = density_p[x] + j;
+        for (int k = 0; k < width; ++k) {
+          scratch[k * bin_cnt_x_ + x] = row[k];
+        }
+      }
+      for (int k = 0; k < width; ++k) {
+        ddct(bin_cnt_x_,
+             -1,
+             scratch + k * bin_cnt_x_,
+             work_area_.data(),
+             cs_table_.data());
+      }
+      for (int x = 0; x < bin_cnt_x_; ++x) {
+        float* row = density_p[x] + j;
+        for (int k = 0; k < width; ++k) {
+          row[k] = scratch[k * bin_cnt_x_ + x];
         }
       }
     }
 
-    // Stage 3: Forward column DCT on unit-stride rows of t_density.
-#pragma omp for schedule(static)
-    for (int y = 0; y < bin_cnt_y_; ++y) {
-      ddct(bin_cnt_x_,
-           -1,
-           t_density + static_cast<size_t>(y) * bin_cnt_x_,
-           work_area_.data(),
-           cs_table_.data());
-    }
-
-    // Stage 4: Fused transpose-back + normalization + PDE solve.
+    // Stage 3: Fused normalization + PDE solve.
 #pragma omp for schedule(static)
     for (int i = 0; i < bin_cnt_x_; ++i) {
       const float wx = wx_[i];
       const float wx2 = wx_square_[i];
+      const float* den_row = density_p[i];
       float* fx_row = field_x_p[i];
       float* fy_row = field_y_p[i];
       float* phi_row = compute_phi ? phi_p[i] : nullptr;
-      const float half_x = (i >= 1) ? 0.5f : 1.0f;
       for (int j = 0; j < bin_cnt_y_; ++j) {
-        float density_value
-            = t_density[static_cast<size_t>(j) * bin_cnt_x_ + i];
+        float density_value = den_row[j];
         if (i >= 1 && j == 0) {
           density_value *= 0.5;
         }
         if (i == 0 && j >= 1) {
           density_value *= 0.5;
         }
-        (void) half_x;
         density_value *= norm_scale;
         float phi_value = 0.0f;
         float electro_x = 0.0f;
@@ -358,7 +356,7 @@ void CpuFftBackend::solve(BinGridSpan density,
       }
     }
 
-    // Stage 5: Concurrent inverse row transforms across all output fields.
+    // Stage 4: Concurrent inverse row transforms across all output fields.
 #pragma omp for schedule(static)
     for (int idx = 0; idx < num_out * bin_cnt_x_; ++idx) {
       const int f = idx / bin_cnt_x_;
@@ -367,56 +365,32 @@ void CpuFftBackend::solve(BinGridSpan density,
       row_fn(bin_cnt_y_, 1, out_rows[f][x], work_area_.data(), cs_table_.data());
     }
 
-    // Stage 6: Concurrent tiled transpose for all output fields.
+    // Stage 5: Concurrent inverse column transforms across all output fields.
 #pragma omp for schedule(static)
-    for (int idx = 0; idx < num_out * total_tiles; ++idx) {
-      const int f = idx / total_tiles;
-      const int tid = idx % total_tiles;
-      const int bx = (tid / tiles_y) * kTile;
-      const int by = (tid % tiles_y) * kTile;
-      const int ex = std::min(bx + kTile, bin_cnt_x_);
-      const int ey = std::min(by + kTile, bin_cnt_y_);
-      float* dst = transpose_scratch_.data() + static_cast<size_t>(f) * plane_size;
-      float** src_rows = out_rows[f];
-      for (int x = bx; x < ex; ++x) {
-        const float* src = src_rows[x];
-        for (int y = by; y < ey; ++y) {
-          dst[static_cast<size_t>(y) * bin_cnt_x_ + x] = src[y];
+    for (int idx = 0; idx < num_out * col_blocks; ++idx) {
+      const int f = idx / col_blocks;
+      const int cb = idx % col_blocks;
+      const int j = cb * 4;
+      const int width = std::min(4, bin_cnt_y_ - j);
+      float** rows = out_rows[f];
+      auto col_fn = out_sine_x[f] ? ddst : ddct;
+      for (int x = 0; x < bin_cnt_x_; ++x) {
+        const float* row = rows[x] + j;
+        for (int k = 0; k < width; ++k) {
+          scratch[k * bin_cnt_x_ + x] = row[k];
         }
       }
-    }
-
-    // Stage 7: Concurrent inverse column transforms across all output fields.
-#pragma omp for schedule(static)
-    for (int idx = 0; idx < num_out * bin_cnt_y_; ++idx) {
-      const int f = idx / bin_cnt_y_;
-      const int y = idx % bin_cnt_y_;
-      auto col_fn = out_sine_x[f] ? ddst : ddct;
-      float* plane
-          = transpose_scratch_.data() + static_cast<size_t>(f) * plane_size;
-      col_fn(bin_cnt_x_,
-             1,
-             plane + static_cast<size_t>(y) * bin_cnt_x_,
-             work_area_.data(),
-             cs_table_.data());
-    }
-
-    // Stage 8: Concurrent tiled transpose back to row-major output planes.
-#pragma omp for schedule(static)
-    for (int idx = 0; idx < num_out * total_tiles; ++idx) {
-      const int f = idx / total_tiles;
-      const int tid = idx % total_tiles;
-      const int bx = (tid / tiles_y) * kTile;
-      const int by = (tid % tiles_y) * kTile;
-      const int ex = std::min(bx + kTile, bin_cnt_x_);
-      const int ey = std::min(by + kTile, bin_cnt_y_);
-      const float* src
-          = transpose_scratch_.data() + static_cast<size_t>(f) * plane_size;
-      float** dst_rows = out_rows[f];
-      for (int y = by; y < ey; ++y) {
-        const float* src_row = src + static_cast<size_t>(y) * bin_cnt_x_;
-        for (int x = bx; x < ex; ++x) {
-          dst_rows[x][y] = src_row[x];
+      for (int k = 0; k < width; ++k) {
+        col_fn(bin_cnt_x_,
+               1,
+               scratch + k * bin_cnt_x_,
+               work_area_.data(),
+               cs_table_.data());
+      }
+      for (int x = 0; x < bin_cnt_x_; ++x) {
+        float* row = rows[x] + j;
+        for (int k = 0; k < width; ++k) {
+          row[k] = scratch[k * bin_cnt_x_ + x];
         }
       }
     }

@@ -3924,11 +3924,11 @@ void NesterovBase::updateGradients(PointColumns& sumGrads,
   // Fixed-block deterministic parallel reduction (invariant to thread count).
   constexpr size_t kBlock = 1024;
   const size_t num_blocks = (numGCells + kBlock - 1) / kBlock;
-  if (threads > 1 && num_blocks >= 4) {
+  if (num_blocks >= 4) {
     std::vector<float> wl_blocks(num_blocks, 0.0f);
     std::vector<float> den_blocks(num_blocks, 0.0f);
     std::vector<float> grad_blocks(need_grad_sum ? num_blocks : 0, 0.0f);
-#pragma omp parallel for num_threads(threads) schedule(static)
+#pragma omp parallel for num_threads(threads) schedule(static) if (threads > 1)
     for (size_t blk = 0; blk < num_blocks; ++blk) {
       const size_t begin = blk * kBlock;
       const size_t end = std::min(begin + kBlock, numGCells);

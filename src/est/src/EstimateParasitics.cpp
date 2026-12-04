@@ -745,7 +745,7 @@ void EstimateParasitics::updateParasitics()
                                   || logger_->debugCheck(EST, "steiner", 1)
                               ? 1
                               : sta_->threadCount();
-      if (threads > 1 && parasitics_invalid_.size() >= 16) {
+      if (threads > 1 && parasitics_invalid_.size() >= 64) {
         std::vector<std::pair<const sta::Pin*, const sta::Net*>> work;
         work.reserve(parasitics_invalid_.size());
         for (const sta::Net* net : parasitics_invalid_) {
@@ -757,7 +757,7 @@ void EstimateParasitics::updateParasitics()
             work.emplace_back(*drivers->begin(), net);
           }
         }
-        if (work.size() >= 16) {
+        if (work.size() >= 64) {
           const int batch_threads
               = std::min(threads, static_cast<int>(work.size()));
           (void) isSkipPin(work.front().first);
@@ -778,7 +778,7 @@ void EstimateParasitics::updateParasitics()
               }
             }
           }
-#pragma omp parallel for num_threads(batch_threads) schedule(dynamic, 8)
+#pragma omp parallel for num_threads(batch_threads) schedule(dynamic, 32)
           for (int i = 0; i < static_cast<int>(work.size()); ++i) {
             auto [drvr_pin, net] = work[i];
             estimateWireParasitic(
@@ -829,7 +829,7 @@ void EstimateParasitics::updateParasitics()
       }
       const int threads
           = logger_->debugCheck(EST, "est_rc", 1) ? 1 : sta_->threadCount();
-      if (threads > 1 && parasitics_invalid_.size() >= 16) {
+      if (threads > 1 && parasitics_invalid_.size() >= 32) {
         auto& routes = global_router_->getRoutes();
         std::vector<std::pair<odb::dbNet*, grt::GRoute*>> work;
         std::vector<odb::dbNet*> db_nets;
@@ -846,7 +846,7 @@ void EstimateParasitics::updateParasitics()
             db_nets.push_back(db_net);
           }
         }
-        if (work.size() >= 16) {
+        if (work.size() >= 32) {
           if (!ensureParasiticsForThreads(db_nets)) {
             ensureParasiticsForThreads();
           }

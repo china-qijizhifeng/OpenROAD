@@ -152,11 +152,16 @@ class ThreadPool
       return;
     }
 
-    const size_t total_threads = workers_.size() + 1;
+    // Keep total concurrent executors <= workers_.size() (caller + up to
+    // workers_.size() - 1 worker threads) so callers that size per-thread
+    // resource pools to pool->threadCount() (e.g. RebufferPlannerPool) never
+    // run out of slots.
+    const size_t total_threads = workers_.size();
     const size_t chunk_size
         = std::max<size_t>(1, n / (total_threads * 4));
     const size_t num_chunks = (n + chunk_size - 1) / chunk_size;
-    const size_t num_worker_tasks = std::min(workers_.size(), num_chunks - 1);
+    const size_t num_worker_tasks
+        = std::min(workers_.size() - 1, num_chunks - 1);
 
     std::atomic<size_t> next_chunk{0};
     std::mutex exc_mutex;
@@ -230,11 +235,16 @@ class ThreadPool
       return results;
     }
 
-    const size_t total_threads = workers_.size() + 1;
+    // Keep total concurrent executors <= workers_.size() (caller + up to
+    // workers_.size() - 1 worker threads) so callers that size per-thread
+    // resource pools to pool->threadCount() (e.g. RebufferPlannerPool) never
+    // run out of slots.
+    const size_t total_threads = workers_.size();
     const size_t chunk_size
         = std::max<size_t>(1, n / (total_threads * 4));
     const size_t num_chunks = (n + chunk_size - 1) / chunk_size;
-    const size_t num_worker_tasks = std::min(workers_.size(), num_chunks - 1);
+    const size_t num_worker_tasks
+        = std::min(workers_.size() - 1, num_chunks - 1);
 
     std::vector<std::optional<Result>> staged_results(n);
     std::atomic<size_t> next_chunk{0};

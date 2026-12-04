@@ -393,10 +393,12 @@ void OptimizationPolicy::prewarmStaForPrepareStage() const
 std::unique_ptr<utl::ThreadPool> OptimizationPolicy::makeWorkerThreadPool()
     const
 {
-  // Honor OpenROAD thread budget and keep the main thread for orchestration.
-  // Zero workers fall back to caller-thread execution.
+  // Honor OpenROAD thread budget. parallelFor/parallelMap execute chunks on
+  // the calling thread plus up to threadCount()-1 workers, so passing
+  // thread_count keeps all cores active while per-thread pools sized to
+  // threadCount() match the peak concurrency. Zero workers run inline.
   const int thread_count = static_cast<int>(resizer_.staState()->threadCount());
-  const int worker_thread_count = std::max(0, thread_count - 1);
+  const int worker_thread_count = thread_count > 1 ? thread_count : 0;
   return std::make_unique<utl::ThreadPool>(worker_thread_count);
 }
 
