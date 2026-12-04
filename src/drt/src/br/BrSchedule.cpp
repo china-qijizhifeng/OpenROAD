@@ -1272,9 +1272,17 @@ void BonnRouteDRImpl::routePartitions(const std::vector<int>& order,
     // dependency_trace: one line per net of each region, in member order.
     std::vector<std::vector<std::string>> region_trace(
         params_.dependency_trace ? regions.size() : 0);
+    // LPT ordering: dispatch regions with the most nets first so heavy
+    // regions do not form long straggler tails at the partition barrier.
+    std::vector<int> region_order(regions.size());
+    std::iota(region_order.begin(), region_order.end(), 0);
+    std::ranges::stable_sort(region_order, [&](int a, int b) {
+      return members[a].size() > members[b].size();
+    });
     const double wall_start = omp_get_wtime();
 #pragma omp parallel for num_threads(threads) schedule(dynamic, 1)
-    for (int r = 0; r < static_cast<int>(regions.size()); r++) {
+    for (int idx = 0; idx < static_cast<int>(region_order.size()); idx++) {
+      const int r = region_order[idx];
       Worker& w = workers_[omp_get_thread_num()];
       const double region_start = omp_get_wtime();
       const int64_t region_settled_start = w.settled;
