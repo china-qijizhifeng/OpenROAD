@@ -673,7 +673,8 @@ extDistRC* extDistRCTable::getComputeRC(uint32_t dist)
       if (dist <= 2 * lastDist) {  // send Inf dist
 
         uint32_t cnt = measureTable_->getCnt();
-        extDistRC* rc31 = measureTable_->geti(31);
+        thread_local extDistRC rc31_tls;
+        extDistRC* rc31 = &rc31_tls;
         extDistRC* rc2 = measureTable_->get(cnt - 2);
         extDistRC* rc3 = measureTable_->get(cnt - 3);
 

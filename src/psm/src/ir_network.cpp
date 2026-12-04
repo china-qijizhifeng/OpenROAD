@@ -2066,31 +2066,75 @@ IRNetwork::Nodes IRNetwork::getDisconnectedNodes() const
     return {};
   }
 
-  const NodePtrMap<Connection> connection_map = getConnectionMap();
-  std::unordered_set<Node*> visited;
-  std::queue<Node*> pending;
-  Node* start = nodes.front();
-  visited.insert(start);
-  pending.push(start);
-  while (!pending.empty()) {
-    Node* node = pending.front();
-    pending.pop();
-    const auto connections = connection_map.find(node);
-    if (connections == connection_map.end()) {
-      continue;
+  const std::size_t num_nodes = nodes.size();
+  for (std::size_t i = 0; i < num_nodes; ++i) {
+    nodes[i]->setIndex(i);
+  }
+
+  // Build flat CSR adjacency list in two linear passes.
+  std::vector<std::size_t> offsets(num_nodes + 1, 0);
+  const auto count_edge = [&](const Connection* connection) {
+    const std::size_t idx0 = connection->getNode0()->getIndex();
+    const std::size_t idx1 = connection->getNode1()->getIndex();
+    if (idx0 < num_nodes && idx1 < num_nodes) {
+      offsets[idx0 + 1]++;
+      offsets[idx1 + 1]++;
     }
-    for (Connection* connection : connections->second) {
-      Node* neighbor = connection->getOtherNode(node);
-      if (visited.insert(neighbor).second) {
-        pending.push(neighbor);
+  };
+  if (isAssembly()) {
+    for (Connection* connection : getAllConnections()) {
+      count_edge(connection);
+    }
+  } else {
+    for (const auto& connection : connections_) {
+      count_edge(connection.get());
+    }
+  }
+  for (std::size_t i = 0; i < num_nodes; ++i) {
+    offsets[i + 1] += offsets[i];
+  }
+
+  std::vector<std::size_t> neighbors(offsets.back());
+  std::vector<std::size_t> cursor = offsets;
+  const auto fill_edge = [&](const Connection* connection) {
+    const std::size_t idx0 = connection->getNode0()->getIndex();
+    const std::size_t idx1 = connection->getNode1()->getIndex();
+    if (idx0 < num_nodes && idx1 < num_nodes) {
+      neighbors[cursor[idx0]++] = idx1;
+      neighbors[cursor[idx1]++] = idx0;
+    }
+  };
+  if (isAssembly()) {
+    for (Connection* connection : getAllConnections()) {
+      fill_edge(connection);
+    }
+  } else {
+    for (const auto& connection : connections_) {
+      fill_edge(connection.get());
+    }
+  }
+
+  std::vector<std::uint8_t> visited(num_nodes, 0);
+  std::vector<std::size_t> queue;
+  queue.reserve(num_nodes);
+  visited[0] = 1;
+  queue.push_back(0);
+  for (std::size_t head = 0; head < queue.size(); ++head) {
+    const std::size_t u = queue[head];
+    for (std::size_t ei = offsets[u]; ei < offsets[u + 1]; ++ei) {
+      const std::size_t v = neighbors[ei];
+      if (!visited[v]) {
+        visited[v] = 1;
+        queue.push_back(v);
       }
     }
   }
 
   Nodes disconnected;
-  for (Node* node : nodes) {
-    if (!visited.contains(node)) {
-      disconnected.push_back(node);
+  for (std::size_t i = 0; i < num_nodes; ++i) {
+    nodes[i]->clearIndex();
+    if (!visited[i]) {
+      disconnected.push_back(nodes[i]);
     }
   }
   return disconnected;

@@ -128,12 +128,16 @@ cc_test(
         "TestExtractor.cpp",
         "ext2dBoxTest.cpp",
     ],
+    copts = [
+        "-fopenmp",
+    ],
     deps = [
         "//src/odb/src/db",
         "//src/rcx",
         "//src/utl",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
+        "@openmp",
     ],
 )
 

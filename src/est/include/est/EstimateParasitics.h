@@ -205,6 +205,12 @@ class EstimateParasitics : public sta::dbStaState, public ParasiticsService
   void estimateGlobalRouteRC(sta::SpefWriter* spef_writer = nullptr);
   void estimateGlobalRouteRC(odb::dbNet* db_net);
   void estimateGlobalRouteParasitics(odb::dbNet* net, grt::GRoute& route);
+  // Populate OpenSTA ConcreteParasitics directly in memory from extracted ODB
+  // RC data (dbCapNode/dbRSeg/dbCCSeg) without ASCII SPEF disk I/O.
+  void estimateDetailedRouteRC(sta::SpefWriter* spef_writer = nullptr,
+                               bool keep_coupling_caps = false,
+                               float coupling_cap_factor = 1.0F,
+                               bool reduce = true);
   // With ensure_all false the caller has made the parasitic placeholders of
   // the nets in `work` (ensureParasiticsForThreads).
   void estimateRoutesInParallel(
@@ -263,6 +269,18 @@ class EstimateParasitics : public sta::dbStaState, public ParasiticsService
   size_t pendingNetCount() const;
 
  private:
+  void loadOdbNetParasitics(odb::dbNet* db_net,
+                            const sta::Net* sta_net,
+                            sta::Scene* scene,
+                            int ext_corner,
+                            sta::Parasitics* parasitics,
+                            sta::Parasitic* parasitic,
+                            sta::ArcDelayCalc* arc_delay_calc,
+                            sta::SpefWriter* spef_writer,
+                            bool preserve_cap_values,
+                            bool keep_coupling_caps,
+                            float coupling_cap_factor,
+                            bool reduce) const;
   // The nets updateParasiticsForObserver() estimated since the last
   // updateParasitics().
   std::unordered_set<const sta::Net*, NetHash> observer_estimated_nets_;
@@ -283,7 +301,7 @@ class EstimateParasitics : public sta::dbStaState, public ParasiticsService
   // Resolve one WireRC category for the current technology; a category left
   // unset for a tech falls back to the defaults (nullptr entry) independently.
   template <typename T>
-  const std::vector<T>& resolveWireRC(std::vector<T> WireRC::* category) const;
+  const std::vector<T>& resolveWireRC(std::vector<T> WireRC::*category) const;
   bool isSkipPin(const sta::Pin* pin) const;
   bool hasIdealClocks(const sta::Mode* mode) const;
   bool hasIdealClocks() const;

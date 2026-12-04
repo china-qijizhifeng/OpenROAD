@@ -538,7 +538,7 @@ int extMeasure::calcDist(const int* ll, const int* ur)
 
 SEQ* extMeasure::addSeq(const int* ll, const int* ur)
 {
-  SEQ* s = _pixelTable->salloc();
+  SEQ* s = _pixelTable->salloc(_seqPool);
   for (uint32_t ii = 0; ii < 2; ii++) {
     s->_ll[ii] = ll[ii];
     s->_ur[ii] = ur[ii];
@@ -776,10 +776,10 @@ uint32_t extMeasure::getOverlapSeq(uint32_t met,
   uint32_t len1 = 0;
 
   if (!_rotatedGs) {
-    len1 = _pixelTable->getSeq(ll, ur, _dir, met, resTable);
+    len1 = _pixelTable->getSeq(ll, ur, _dir, met, resTable, _seqPool);
   } else {
     if (_dir > 0) {  // extracting horizontal segments
-      len1 = _pixelTable->getSeq(ll, ur, _dir, met, resTable);
+      len1 = _pixelTable->getSeq(ll, ur, _dir, met, resTable, _seqPool);
     } else {
       int sll[2];
       int sur[2];
@@ -791,7 +791,7 @@ uint32_t extMeasure::getOverlapSeq(uint32_t met,
 
       uint32_t initCnt = resTable->getCnt();
 
-      len1 = _pixelTable->getSeq(sll, sur, !_dir, met, resTable);
+      len1 = _pixelTable->getSeq(sll, sur, !_dir, met, resTable, _seqPool);
 
       swap_coords(initCnt, resTable->getCnt(), resTable);
     }
@@ -889,7 +889,7 @@ uint32_t extMeasure::computeOUwith2planes(int* ll,
       continue;
     }
     len += getOverlapSeq(met2, s, resTable);
-    _pixelTable->release(s);
+    _pixelTable->release(s, _seqPool);
   }
   return len;
 }
@@ -1575,7 +1575,7 @@ uint32_t extMeasure::ouFlowStep(Array1D<SEQ*>* overTable)
       // s->type= 1;
       continue;
     }
-    _pixelTable->release(s);
+    _pixelTable->release(s, _seqPool);
   }
   return len;
 }
@@ -2016,10 +2016,45 @@ void extMeasure::createCap(int rsegId1, uint32_t rsegId2, double* capTable)
 {
   dbRSeg* rseg1 = rsegId1 > 0 ? dbRSeg::getRSeg(_block, rsegId1) : nullptr;
   dbRSeg* rseg2 = rsegId2 > 0 ? dbRSeg::getRSeg(_block, rsegId2) : nullptr;
+  const uint32_t modelCnt = _metRCTable.getCnt();
+
+  if (_updateBuf != nullptr) {
+    bool is_cc = false;
+    if (rseg1 != nullptr && rseg2 != nullptr
+        && rseg1->getNet() != rseg2->getNet()) {
+      _updateBuf->tot_cc_cnt++;
+      if (capTable[_minModelIndex] >= _extMain->_coupleThreshold) {
+        _updateBuf->tot_big_cc_cnt++;
+        is_cc = true;
+      } else {
+        _updateBuf->tot_small_cc_cnt++;
+      }
+    }
+    const uint32_t id1 = rseg1 ? rseg1->getId() : 0;
+    const uint32_t id2 = rseg2 ? rseg2->getId() : 0;
+    for (uint32_t model = 0; model < modelCnt; model++) {
+      if (is_cc) {
+        _updateBuf->cap_events.push_back({OdbUpdateBuffer::CapKind::kCcCap,
+                                          static_cast<uint8_t>(model),
+                                          false,
+                                          id1,
+                                          id2,
+                                          capTable[model]});
+      } else {
+        _rc[model]->diag_ += capTable[model];
+        _updateBuf->cap_events.push_back({OdbUpdateBuffer::CapKind::kFringe,
+                                          static_cast<uint8_t>(model),
+                                          false,
+                                          id1,
+                                          id2,
+                                          capTable[model]});
+      }
+    }
+    return;
+  }
 
   dbCCSeg* ccCap = makeCcap(rseg1, rseg2, capTable[_minModelIndex]);
 
-  uint32_t modelCnt = _metRCTable.getCnt();
   for (uint32_t model = 0; model < modelCnt; model++) {
     if (ccCap != nullptr) {
       addCCcap(ccCap, capTable[model], model);

@@ -101,6 +101,9 @@ cc_library(
         "include/rcx/rcx.h",
         "include/rcx/util.h",
     ],
+    copts = [
+        "-fopenmp",
+    ],
     includes = [
         "include",
     ],
@@ -108,6 +111,7 @@ cc_library(
         "//src/odb/src/db",
         "//src/odb/src/wireNormalizer",
         "//src/utl",
+        "@openmp",
     ],
 )
 
