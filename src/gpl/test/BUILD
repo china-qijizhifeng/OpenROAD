@@ -461,6 +461,21 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "initial_place_solver_test",
+    srcs = ["initial_place_solver_test.cc"],
+    env = GPU_ENV_OFF,
+    deps = [
+        "//src/gpl:gpl_impl",
+        "//src/odb/src/db",
+        "//src/tst:db_fixture",
+        "//src/utl",
+        "@eigen",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
 py_test(
     name = "gpl_man_tcl_check",
     srcs = ["gpl_man_tcl_check.py"],

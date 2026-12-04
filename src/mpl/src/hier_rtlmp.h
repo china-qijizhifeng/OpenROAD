@@ -121,6 +121,7 @@ class HierRTLMP
   void runCoarseShaping();
   void setRootShapes();
   void calculateChildrenTilings(Cluster* parent);
+  void calculateChildrenTilings(Cluster* parent, int available_threads);
   void calculateMacroTilings(Cluster* cluster);
   IntervalList computeWidthIntervals(const TilingList& tilings);
   TilingList generateTilingsForMacroCluster(int macro_width,

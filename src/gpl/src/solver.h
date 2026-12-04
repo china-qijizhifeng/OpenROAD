@@ -24,6 +24,8 @@ struct ResidualError
 };
 
 using Eigen::BiCGSTAB;
+using Eigen::ConjugateGradient;
+using Eigen::DiagonalPreconditioner;
 using Eigen::IdentityPreconditioner;
 
 using SMatrix = Eigen::SparseMatrix<float, Eigen::RowMajor>;

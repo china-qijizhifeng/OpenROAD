@@ -26,6 +26,7 @@
 #include "odb/dbTypes.h"
 #include "odb/geom_boost.h"
 #include "odb/isotropy.h"
+#include "omp.h"
 #include "power_cells.h"
 #include "rings.h"
 #include "shape.h"
@@ -420,7 +421,35 @@ bool Grid::repairVias(const Shape::ShapeTreeMap& global_shapes,
     return !shape->belongsTo(this);
   };
 
-  std::map<Shape*, std::unique_ptr<Shape>> replace_shapes;
+  auto needs_extension = [](const Shape* shape, const odb::Rect& target) {
+    const odb::Rect& rect = shape->getRect();
+    if (shape->isHorizontal()) {
+      return target.xMin() < rect.xMin() || target.xMax() > rect.xMax();
+    }
+    if (shape->isVertical()) {
+      return target.yMin() < rect.yMin() || target.yMax() > rect.yMax();
+    }
+    return false;
+  };
+
+  // Group extension targets per modifiable shape in original via order.
+  // Because search_shapes and obstructions are immutable during this pass,
+  // distinct shapes can be evaluated concurrently and committed serially.
+  std::map<Shape*, size_t> shape_to_idx;
+  std::vector<Shape*> candidate_shapes;
+  std::vector<std::vector<odb::Rect>> candidate_targets;
+  auto record_target = [&](Shape* shape, const odb::Rect& target) {
+    if (!needs_extension(shape, target)) {
+      return;
+    }
+    auto [it, inserted] = shape_to_idx.emplace(shape, candidate_shapes.size());
+    if (inserted) {
+      candidate_shapes.push_back(shape);
+      candidate_targets.emplace_back();
+    }
+    candidate_targets[it->second].push_back(target);
+  };
+
   for (const auto& via : vias_) {
     // ensure shapes belong to something
     const auto& lower_shape = via->getLowerShape();
@@ -441,42 +470,49 @@ bool Grid::repairVias(const Shape::ShapeTreeMap& global_shapes,
     }
 
     if (lower_belongs_to_grid && lower_shape->isModifiable()) {
-      Shape* extend_test = lower_shape.get();
-      auto find_replace = replace_shapes.find(extend_test);
-      if (find_replace != replace_shapes.end()) {
-        extend_test = find_replace->second.get();
-      }
-      auto new_lower
-          = extend_test->extendTo(upper_shape->getRect(),
-                                  search_shapes[extend_test->getLayer()],
-                                  obstructions[extend_test->getLayer()],
-                                  lower_shape.get(),
-                                  obs_filter);
-      if (new_lower != nullptr) {
-        replace_shapes[lower_shape.get()] = std::move(new_lower);
-      }
+      record_target(lower_shape.get(), upper_shape->getRect());
     }
     if (upper_belongs_to_grid && upper_shape->isModifiable()) {
-      Shape* extend_test = upper_shape.get();
-      auto find_replace = replace_shapes.find(extend_test);
-      if (find_replace != replace_shapes.end()) {
-        extend_test = find_replace->second.get();
-      }
-      auto new_upper
-          = extend_test->extendTo(lower_shape->getRect(),
-                                  search_shapes[extend_test->getLayer()],
-                                  obstructions[extend_test->getLayer()],
-                                  upper_shape.get(),
-                                  obs_filter);
-      if (new_upper != nullptr) {
-        replace_shapes[upper_shape.get()] = std::move(new_upper);
-      }
+      record_target(upper_shape.get(), lower_shape->getRect());
     }
   }
 
-  for (auto& [old_shape, new_shape] : replace_shapes) {
-    auto* component = old_shape->getGridComponent();
-    component->replaceShape(old_shape, std::move(new_shape));
+  // Ensure all queried layer keys exist before parallel read-only lookups.
+  for (Shape* shape : candidate_shapes) {
+    search_shapes[shape->getLayer()];
+    obstructions[shape->getLayer()];
+  }
+
+  const size_t num_candidates = candidate_shapes.size();
+  std::vector<std::unique_ptr<Shape>> replacements(num_candidates);
+  const bool run_parallel = num_candidates >= 16 && omp_get_max_threads() > 1;
+
+#pragma omp parallel for schedule(dynamic) if (run_parallel)
+  for (size_t i = 0; i < num_candidates; ++i) {
+    Shape* orig_shape = candidate_shapes[i];
+    const auto& layer_shapes = search_shapes.at(orig_shape->getLayer());
+    const auto& layer_obs = obstructions.at(orig_shape->getLayer());
+    std::unique_ptr<Shape> current;
+    for (const odb::Rect& target : candidate_targets[i]) {
+      const Shape* extend_test
+          = current != nullptr ? current.get() : orig_shape;
+      auto extended = extend_test->extendTo(
+          target, layer_shapes, layer_obs, orig_shape, obs_filter);
+      if (extended != nullptr) {
+        current = std::move(extended);
+      }
+    }
+    replacements[i] = std::move(current);
+  }
+
+  // Commit in deterministic Shape* order (matching std::map<Shape*, ...>).
+  bool replaced_any = false;
+  for (const auto& [old_shape, idx] : shape_to_idx) {
+    if (replacements[idx] != nullptr) {
+      auto* component = old_shape->getGridComponent();
+      component->replaceShape(old_shape, std::move(replacements[idx]));
+      replaced_any = true;
+    }
   }
 
   debugPrint(getLogger(),
@@ -485,7 +521,7 @@ bool Grid::repairVias(const Shape::ShapeTreeMap& global_shapes,
              1,
              "End via repair: {}",
              getLongName());
-  return !replace_shapes.empty();
+  return replaced_any;
 }
 
 Shape::ShapeTreeMap Grid::getShapes() const
@@ -787,31 +823,97 @@ void Grid::getIntersections(std::vector<ViaPtr>& shape_intersections,
                upper_shapes.size());
 
     // loop over lower layer shapes
-    for (const auto& lower_shape : lower_shapes) {
-      auto* lower_net = lower_shape->getNet();
-      // check for intersections in higher layer shapes
-      for (auto it = upper_shapes.qbegin(
-               bgi::intersects(lower_shape->getRect())
-               && bgi::satisfies([lower_net](const auto& other) {
-                    // not the same net, so ignore
-                    return lower_net == other->getNet();
-                  }));
-           it != upper_shapes.qend();
-           it++) {
-        const auto& upper_shape = *it;
-        if (!lower_shape->getRect().overlaps(upper_shape->getRect())) {
-          // no overlap, so ignore
-          continue;
-        }
+    std::vector<ShapePtr> lower_vec(lower_shapes.begin(), lower_shapes.end());
+    const size_t num_lower = lower_vec.size();
+    if (num_lower >= 128 && omp_get_max_threads() > 1) {
+      constexpr size_t kChunkSize = 32;
+      const size_t num_chunks = (num_lower + kChunkSize - 1) / kChunkSize;
+      // Store lightweight candidate records during parallel discovery to avoid
+      // atomic shared_ptr refcount contention and heap allocations on shared
+      // upper-layer straps; construct Via objects serially in exact order.
+      struct ViaCandidate
+      {
+        odb::Rect area;
+        size_t lower_idx;
+        const ShapePtr* upper;
+      };
+      std::vector<std::vector<ViaCandidate>> chunk_candidates(num_chunks);
 
-        const odb::Rect via_rect
-            = lower_shape->getRect().intersect(upper_shape->getRect());
-        auto* via = new Via(connect.get(),
-                            lower_shape->getNet(),
-                            via_rect,
-                            lower_shape,
-                            upper_shape);
-        shape_intersections.push_back(ViaPtr(via));
+#pragma omp parallel for schedule(dynamic)
+      for (size_t chunk = 0; chunk < num_chunks; ++chunk) {
+        const size_t begin = chunk * kChunkSize;
+        const size_t end = std::min(num_lower, begin + kChunkSize);
+        auto& out = chunk_candidates[chunk];
+        for (size_t i = begin; i < end; ++i) {
+          const auto& lower_shape = lower_vec[i];
+          auto* lower_net = lower_shape->getNet();
+          // check for intersections in higher layer shapes
+          for (auto it = upper_shapes.qbegin(
+                   bgi::intersects(lower_shape->getRect())
+                   && bgi::satisfies([lower_net](const auto& other) {
+                        // not the same net, so ignore
+                        return lower_net == other->getNet();
+                      }));
+               it != upper_shapes.qend();
+               it++) {
+            const ShapePtr* upper_ptr = &(*it);
+            const auto& upper_shape = *upper_ptr;
+            if (!lower_shape->getRect().overlaps(upper_shape->getRect())) {
+              // no overlap, so ignore
+              continue;
+            }
+
+            const odb::Rect via_rect
+                = lower_shape->getRect().intersect(upper_shape->getRect());
+            out.push_back({via_rect, i, upper_ptr});
+          }
+        }
+      }
+
+      size_t added = 0;
+      for (const auto& out : chunk_candidates) {
+        added += out.size();
+      }
+      shape_intersections.reserve(shape_intersections.size() + added);
+      Connect* conn_ptr = connect.get();
+      for (const auto& out : chunk_candidates) {
+        for (const ViaCandidate& cand : out) {
+          const auto& lower_shape = lower_vec[cand.lower_idx];
+          shape_intersections.push_back(
+              std::make_shared<Via>(conn_ptr,
+                                    lower_shape->getNet(),
+                                    cand.area,
+                                    lower_shape,
+                                    *cand.upper));
+        }
+      }
+    } else {
+      for (const auto& lower_shape : lower_vec) {
+        auto* lower_net = lower_shape->getNet();
+        // check for intersections in higher layer shapes
+        for (auto it = upper_shapes.qbegin(
+                 bgi::intersects(lower_shape->getRect())
+                 && bgi::satisfies([lower_net](const auto& other) {
+                      // not the same net, so ignore
+                      return lower_net == other->getNet();
+                    }));
+             it != upper_shapes.qend();
+             it++) {
+          const auto& upper_shape = *it;
+          if (!lower_shape->getRect().overlaps(upper_shape->getRect())) {
+            // no overlap, so ignore
+            continue;
+          }
+
+          const odb::Rect via_rect
+              = lower_shape->getRect().intersect(upper_shape->getRect());
+          shape_intersections.push_back(
+              std::make_shared<Via>(connect.get(),
+                                    lower_shape->getNet(),
+                                    via_rect,
+                                    lower_shape,
+                                    upper_shape));
+        }
       }
     }
   }
@@ -1066,10 +1168,25 @@ void Grid::makeVias(const Shape::ShapeTreeMap& global_shapes,
   }
 
   Shape::ObstructionTreeMap search_obstructions = obstructions;
-  for (const auto& [layer, shapes] : search_shapes) {
-    auto& obs = search_obstructions[layer];
-    for (auto& search_shape : shapes) {
-      obs.insert(search_shape);
+  {
+    size_t total_insert_shapes = 0;
+    std::vector<std::pair<const Shape::ShapeTree*, Shape::ObstructionTree*>>
+        obs_insert_tasks;
+    obs_insert_tasks.reserve(search_shapes.size());
+    for (const auto& [layer, shapes] : search_shapes) {
+      total_insert_shapes += shapes.size();
+      obs_insert_tasks.emplace_back(&shapes, &search_obstructions[layer]);
+    }
+    const bool parallel_obs = obs_insert_tasks.size() >= 2
+                              && total_insert_shapes >= 1024
+                              && omp_get_max_threads() > 1;
+#pragma omp parallel for schedule(dynamic) if (parallel_obs)
+    for (size_t i = 0; i < obs_insert_tasks.size(); ++i) {
+      const auto* shapes = obs_insert_tasks[i].first;
+      auto* obs = obs_insert_tasks[i].second;
+      for (const auto& search_shape : *shapes) {
+        obs->insert(search_shape);
+      }
     }
   }
 
@@ -1077,97 +1194,178 @@ void Grid::makeVias(const Shape::ShapeTreeMap& global_shapes,
   std::vector<ViaPtr> vias;
   getIntersections(vias, search_shapes);
 
-  auto remove_set_of_vias = [&vias](std::set<ViaPtr>& remove_vias) {
-    std::erase_if(vias,
-                  [&](const ViaPtr& via) { return remove_vias.contains(via); });
-    remove_vias.clear();
-  };
-
-  std::set<ViaPtr> remove_vias;
   // remove vias with obstructions in their stack
-  for (const auto& via : vias) {
-    for (auto* layer : via->getConnect()->getIntermediteLayers()) {
-      const auto& search_obs = search_obstructions[layer];
-      if (search_obs.qbegin(
-              bgi::intersects(via->getArea())
-              && bgi::satisfies(
-                  [this, layer, via](const ShapePtr& other) -> bool {
-                    if (other->shapeType() == Shape::kPadObs
-                        && other->getNet() != nullptr
-                        && other->getNet() == via->getNet()) {
-                      // the pad metal this via is landing on
-                      return false;
-                    }
-                    if (other->shapeType() != Shape::kGridObs) {
-                      return true;
-                    }
-                    // only consider obstructions on routing layers as blocking
-                    // for grid obstructions
-                    if (layer->getType() != odb::dbTechLayerType::ROUTING) {
-                      return false;
-                    }
-                    const GridObsShape* shape
-                        = static_cast<GridObsShape*>(other.get());
-                    return !shape->belongsTo(this);
-                  }))
-          != search_obs.qend()) {
-        remove_vias.insert(via);
-        via->markFailed(FailedViaReason::kObstructed);
-        break;
+  {
+    // Pre-resolve non-empty intermediate obstruction trees per Connect so
+    // unobstructed stacks skip map lookups and R-tree queries entirely.
+    using ObsLayerList = std::vector<
+        std::pair<odb::dbTechLayer*, const Shape::ObstructionTree*>>;
+    std::map<const Connect*, ObsLayerList> connect_obs_layers;
+    bool any_obs_layers = false;
+    for (const auto& conn : connect_) {
+      auto& list = connect_obs_layers[conn.get()];
+      for (auto* layer : conn->getIntermediteLayers()) {
+        auto obs_it = search_obstructions.find(layer);
+        if (obs_it != search_obstructions.end() && !obs_it->second.empty()) {
+          list.emplace_back(layer, &obs_it->second);
+          any_obs_layers = true;
+        }
       }
     }
+
+    size_t removed_count = 0;
+    if (any_obs_layers) {
+      const size_t num_vias = vias.size();
+      std::vector<uint8_t> obstructed(num_vias, 0);
+      const bool parallel_check = num_vias >= 1024 && omp_get_max_threads() > 1;
+
+#pragma omp parallel for schedule(dynamic, 64) if (parallel_check)
+      for (size_t i = 0; i < num_vias; ++i) {
+        const auto& via = vias[i];
+        auto map_it = connect_obs_layers.find(via->getConnect());
+        if (map_it == connect_obs_layers.end() || map_it->second.empty()) {
+          continue;
+        }
+        for (const auto& [layer, search_obs_ptr] : map_it->second) {
+          const auto& search_obs = *search_obs_ptr;
+          if (search_obs.qbegin(
+                  bgi::intersects(via->getArea())
+                  && bgi::satisfies(
+                      [this, layer, &via](const ShapePtr& other) -> bool {
+                        if (other->shapeType() == Shape::kPadObs
+                            && other->getNet() != nullptr
+                            && other->getNet() == via->getNet()) {
+                          // the pad metal this via is landing on
+                          return false;
+                        }
+                        if (other->shapeType() != Shape::kGridObs) {
+                          return true;
+                        }
+                        // only consider obstructions on routing layers as
+                        // blocking for grid obstructions
+                        if (layer->getType() != odb::dbTechLayerType::ROUTING) {
+                          return false;
+                        }
+                        const GridObsShape* shape
+                            = static_cast<GridObsShape*>(other.get());
+                        return !shape->belongsTo(this);
+                      }))
+              != search_obs.qend()) {
+            obstructed[i] = 1;
+            break;
+          }
+        }
+      }
+
+      size_t write_idx = 0;
+      for (size_t i = 0; i < num_vias; ++i) {
+        if (obstructed[i]) {
+          vias[i]->markFailed(FailedViaReason::kObstructed);
+          ++removed_count;
+        } else {
+          if (write_idx != i) {
+            vias[write_idx] = std::move(vias[i]);
+          }
+          ++write_idx;
+        }
+      }
+      vias.resize(write_idx);
+    }
+    debugPrint(getLogger(),
+               utl::PDN,
+               "Via",
+               2,
+               "Removing {} vias due to obstructions.",
+               removed_count);
   }
-  debugPrint(getLogger(),
-             utl::PDN,
-             "Via",
-             2,
-             "Removing {} vias due to obstructions.",
-             remove_vias.size());
-  remove_set_of_vias(remove_vias);
 
   // Remove overlapping vias and keep largest. Build the tree in one go:
   // the packing constructor is far cheaper than inserting millions of
   // vias one at a time, and nothing queries the tree while it is built.
   Via::ViaTree overlapping_via_tree(vias.begin(), vias.end());
-  for (const auto& via : vias) {
-    if (via->isFailed()) {
-      continue;
+  {
+    const size_t num_vias = vias.size();
+    std::vector<uint8_t> has_overlap_candidate(num_vias, 0);
+    const bool parallel_overlap = num_vias >= 1024 && omp_get_max_threads() > 1;
+
+    // Screen overlap candidates in parallel using read-only R-tree queries;
+    // final tie-breaking runs serially below to preserve exact order-dependent
+    // equal-area resolution.
+#pragma omp parallel for schedule(dynamic, 64) if (parallel_overlap)
+    for (size_t i = 0; i < num_vias; ++i) {
+      const auto& via = vias[i];
+      if (via->isFailed()) {
+        continue;
+      }
+      if (overlapping_via_tree.qbegin(
+              bgi::intersects(via->getArea())
+              && bgi::satisfies([&via](const ViaPtr& other) -> bool {
+                   if (via == other || other->isFailed()) {
+                     return false;
+                   }
+                   if (via->getLowerLayer() != other->getLowerLayer()) {
+                     return false;
+                   }
+                   if (via->getUpperLayer() != other->getUpperLayer()) {
+                     return false;
+                   }
+                   return via->getArea().area() <= other->getArea().area();
+                 }))
+          != overlapping_via_tree.qend()) {
+        has_overlap_candidate[i] = 1;
+      }
     }
-    if (overlapping_via_tree.qbegin(
-            bgi::intersects(via->getArea())
-            && bgi::satisfies([&via](const ViaPtr& other) -> bool {
-                 if (via == other) {
-                   // ignore the same via
-                   return false;
-                 }
 
-                 if (other->isFailed()) {
-                   return false;
-                 }
+    size_t write_idx = 0;
+    size_t removed_count = 0;
+    for (size_t i = 0; i < num_vias; ++i) {
+      const auto& via = vias[i];
+      bool remove = false;
+      if (has_overlap_candidate[i] && !via->isFailed()) {
+        if (overlapping_via_tree.qbegin(
+                bgi::intersects(via->getArea())
+                && bgi::satisfies([&via](const ViaPtr& other) -> bool {
+                     if (via == other) {
+                       // ignore the same via
+                       return false;
+                     }
 
-                 if (via->getLowerLayer() != other->getLowerLayer()) {
-                   return false;
-                 }
+                     if (other->isFailed()) {
+                       return false;
+                     }
 
-                 if (via->getUpperLayer() != other->getUpperLayer()) {
-                   return false;
-                 }
+                     if (via->getLowerLayer() != other->getLowerLayer()) {
+                       return false;
+                     }
 
-                 // Remove the smaller of the two vias
-                 return via->getArea().area() <= other->getArea().area();
-               }))
-        != overlapping_via_tree.qend()) {
-      remove_vias.insert(via);
-      via->markFailed(FailedViaReason::kOverlapping);
+                     if (via->getUpperLayer() != other->getUpperLayer()) {
+                       return false;
+                     }
+
+                     // Remove the smaller of the two vias
+                     return via->getArea().area() <= other->getArea().area();
+                   }))
+            != overlapping_via_tree.qend()) {
+          via->markFailed(FailedViaReason::kOverlapping);
+          remove = true;
+          ++removed_count;
+        }
+      }
+      if (!remove) {
+        if (write_idx != i) {
+          vias[write_idx] = std::move(vias[i]);
+        }
+        ++write_idx;
+      }
     }
+    vias.resize(write_idx);
+    debugPrint(getLogger(),
+               utl::PDN,
+               "Via",
+               2,
+               "Removing {} vias due to overlaps.",
+               removed_count);
   }
-  debugPrint(getLogger(),
-             utl::PDN,
-             "Via",
-             2,
-             "Removing {} vias due to overlaps.",
-             remove_vias.size());
-  remove_set_of_vias(remove_vias);
 
   // Drop the vias this grid made last time from the shapes they attach to.
   // They are about to be replaced, and a shape that kept them would hold

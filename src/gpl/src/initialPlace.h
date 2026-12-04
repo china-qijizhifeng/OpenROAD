@@ -90,8 +90,8 @@ class InitialPlace
 
   void placeInstsInitialPositions();
   void setPlaceInstExtId();
-  void updatePinInfo();
-  void createSparseMatrix();
+  void updatePinInfo(int threads);
+  void createSparseMatrix(int threads);
   void updateCoordi();
 };
 

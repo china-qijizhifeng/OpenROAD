@@ -613,3 +613,26 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+cc_test(
+    name = "pdn_parallel_vias_unittest",
+    srcs = [
+        "cpp/PdnTest.h",
+        "cpp/TestPDNParallelVias.cpp",
+        "cpp/stubs.cpp",
+    ],
+    copts = ["-fopenmp"],
+    # grid.h, via.h, connect.h, domain.h are internal headers.
+    features = ["-layering_check"],
+    deps = [
+        "//:ord",
+        "//src/odb/src/db",
+        "//src/pdn",
+        "//src/tst",
+        "//src/tst:physical_builder",
+        "//src/utl",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+        "@openmp",
+    ],
+)
