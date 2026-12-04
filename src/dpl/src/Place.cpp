@@ -392,7 +392,7 @@ void Opendp::place()
       = (drc_engine_ && drc_engine_->hasCellEdgeSpacingTable()) ? 32 : 16;
   constexpr int kDrcHaloY = 2;
   const int min_tile_w = std::max(128, 2 * drc_halo_x + 64);
-  constexpr int kMinTileH = 24;
+  constexpr int kMinTileH = 12;
   const int nx = std::max(1, grid_w / min_tile_w);
   const int ny = std::max(1, grid_h / kMinTileH);
 
