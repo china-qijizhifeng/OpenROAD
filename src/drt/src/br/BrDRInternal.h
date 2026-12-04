@@ -458,7 +458,7 @@ class BonnRouteDRImpl
 
   // Per-thread search state (Sec. 5.1: nets in disjoint areas are routed
   // in parallel).
-  struct Worker
+  struct alignas(64) Worker
   {
     // partition_check: the accesses of the net being routed, its phase, and
     // the statistics of the units finished on this worker.

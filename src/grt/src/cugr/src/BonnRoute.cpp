@@ -121,7 +121,12 @@ void BonnRouteGlobal::prepareNets()
 {
   states_.clear();
   states_.resize(nets_.size());
-  for (size_t i = 0; i < nets_.size(); i++) {
+  order_.clear();
+  const int threads = std::max(1, params_.threads);
+  const size_t n = nets_.size();
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 32) \
+    if (threads > 1 && n >= 128)
+  for (size_t i = 0; i < n; i++) {
     NetState& state = states_[i];
     GRNet* net = nets_[i];
     state.net = net;
@@ -218,7 +223,12 @@ void BonnRouteGlobal::prepareNets()
                         std::max(0, ly - margin),
                         std::min(x_size_ - 1, hx + margin),
                         std::min(y_size_ - 1, hy + margin));
-    order_.push_back(static_cast<int>(i));
+  }
+  order_.reserve(n);
+  for (size_t i = 0; i < n; i++) {
+    if (!states_[i].trivial) {
+      order_.push_back(static_cast<int>(i));
+    }
   }
 }
 

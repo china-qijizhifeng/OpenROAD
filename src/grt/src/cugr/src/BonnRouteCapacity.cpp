@@ -405,10 +405,14 @@ void CapacityEstimator::buildTrackGraph()
   }
 
   const int threads = std::max(1, options_.threads);
-#pragma omp parallel for num_threads(threads) \
-    schedule(dynamic, 1) if (threads > 1 && num_layers_ - min_layer_ > 1)
+  // Parallelize obstacle blocking across all obstacles per layer (using
+  // lock-free atomic bitset OR) so lower layers with 70-80% of obstacles scale
+  // across all cores rather than being capped by layer count (4-9).
   for (int l = min_layer_; l < num_layers_; l++) {
     const CapacityLayer& layer = grid_.layers[l];
+    if (layer.obstacles.empty()) {
+      continue;
+    }
     const int direction = layer.direction;
     TrackLayer& tracks = layers_[l];
     int min_edge_length = std::numeric_limits<int>::max();
@@ -416,7 +420,12 @@ void CapacityEstimator::buildTrackGraph()
       min_edge_length
           = std::min(min_edge_length, grid_.edgeLength(direction, e));
     }
-    for (const odb::Rect& obs : layer.obstacles) {
+    const size_t num_obs = layer.obstacles.size();
+    const bool parallel_obs = threads > 1 && num_obs >= 256;
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 128) \
+    if (parallel_obs)
+    for (size_t oi = 0; oi < num_obs; oi++) {
+      const odb::Rect& obs = layer.obstacles[oi];
       const int width = std::min(obs.dx(), obs.dy());
       const int along_lo = direction == kHorizontal ? obs.xMin() : obs.yMin();
       const int along_hi = direction == kHorizontal ? obs.xMax() : obs.yMax();
@@ -437,8 +446,14 @@ void CapacityEstimator::buildTrackGraph()
       if (v0 > v1) {
         continue;
       }
-      for (int t = t0; t <= t1; t++) {
-        tracks.block(t, v0, v1);
+      if (parallel_obs) {
+        for (int t = t0; t <= t1; t++) {
+          tracks.blockAtomic(t, v0, v1);
+        }
+      } else {
+        for (int t = t0; t <= t1; t++) {
+          tracks.block(t, v0, v1);
+        }
       }
     }
   }
