@@ -6,6 +6,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <string>
 #include <utility>
@@ -1197,26 +1198,34 @@ void FlexPA::updatePinStats(
     }
   }
 
+  int local_planar = 0;
+  int local_via = 0;
   for (auto& ap : new_aps) {
     if (ap->hasPlanarAccess()) {
-      if (is_std_cell_pin) {
-#pragma omp atomic
-        std_cell_pin_valid_planar_ap_cnt_++;
-      }
-      if (is_macro_cell_pin) {
-#pragma omp atomic
-        macro_cell_pin_valid_planar_ap_cnt_++;
-      }
+      local_planar++;
     }
     if (ap->hasAccess(frDirEnum::U)) {
-      if (is_std_cell_pin) {
+      local_via++;
+    }
+  }
+  if (local_planar > 0) {
+    if (is_std_cell_pin) {
 #pragma omp atomic
-        std_cell_pin_valid_via_ap_cnt_++;
-      }
-      if (is_macro_cell_pin) {
+      std_cell_pin_valid_planar_ap_cnt_ += local_planar;
+    }
+    if (is_macro_cell_pin) {
 #pragma omp atomic
-        macro_cell_pin_valid_via_ap_cnt_++;
-      }
+      macro_cell_pin_valid_planar_ap_cnt_ += local_planar;
+    }
+  }
+  if (local_via > 0) {
+    if (is_std_cell_pin) {
+#pragma omp atomic
+      std_cell_pin_valid_via_ap_cnt_ += local_via;
+    }
+    if (is_macro_cell_pin) {
+#pragma omp atomic
+      macro_cell_pin_valid_via_ap_cnt_ += local_via;
     }
   }
 }
@@ -1558,8 +1567,27 @@ void FlexPA::genAllAccessPoints()
   ThreadException exception;
 
   const auto& unique = unique_insts_.getUniqueClasses();
-#pragma omp parallel for schedule(dynamic)
-  for (const auto& unique_class : unique) {  // NOLINT
+  // LPT ordering: schedule macros and high-pin-count classes first so complex
+  // cells do not create long straggler tails under dynamic scheduling.
+  std::vector<size_t> class_order(unique.size());
+  std::iota(class_order.begin(), class_order.end(), 0);
+  std::ranges::stable_sort(class_order, [&](size_t a, size_t b) {
+    auto* inst_a = unique[a]->getFirstInst();
+    auto* inst_b = unique[b]->getFirstInst();
+    const bool macro_a = inst_a && isMacroCell(inst_a);
+    const bool macro_b = inst_b && isMacroCell(inst_b);
+    if (macro_a != macro_b) {
+      return macro_a > macro_b;
+    }
+    const size_t terms_a = inst_a ? inst_a->getInstTerms().size() : 0;
+    const size_t terms_b = inst_b ? inst_b->getInstTerms().size() : 0;
+    return terms_a > terms_b;
+  });
+
+#pragma omp parallel for num_threads(router_cfg_->MAX_THREADS) \
+    schedule(dynamic) reduction(+ : pin_count)
+  for (size_t idx = 0; idx < class_order.size(); ++idx) {  // NOLINT
+    const auto& unique_class = unique[class_order[idx]];
     try {
       auto candidate_inst = unique_class->getFirstInst();
       // only do for core and block cells
@@ -1570,18 +1598,8 @@ void FlexPA::genAllAccessPoints()
       if (!reuseClassAccess(unique_class.get())) {
         genInstAccessPoints(candidate_inst);
       }
-      if (router_cfg_->VERBOSE <= 0) {
-        continue;
-      }
-
-      int inst_terms_cnt
-          = static_cast<int>(candidate_inst->getInstTerms().size());
-#pragma omp critical
-      for (int j = 0; j < inst_terms_cnt; j++) {
-        pin_count++;
-        if (pin_count % (pin_count > 10000 ? 10000 : 1000) == 0) {
-          logger_->info(DRT, 76, "  Complete {} pins.", pin_count);
-        }
+      if (router_cfg_->VERBOSE > 0) {
+        pin_count += static_cast<int>(candidate_inst->getInstTerms().size());
       }
     } catch (...) {
       exception.capture();

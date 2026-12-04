@@ -151,7 +151,8 @@ void FlexPA::initTrackCoords()
 void FlexPA::initAllSkipInstTerm()
 {
   const auto& unique = unique_insts_.getUniqueClasses();
-#pragma omp parallel for schedule(dynamic)
+#pragma omp parallel for num_threads(router_cfg_->MAX_THREADS) \
+    schedule(dynamic, 16)
   for (const auto& unique_class : unique) {
     initSkipInstTerm(unique_class.get());
   }

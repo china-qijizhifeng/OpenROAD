@@ -1272,6 +1272,9 @@ int TritonRoute::main()
       logger_->error(DRT, 623, "OMP threading is not working.");
     }
   }
+  // Restore configured thread count so subsequent OpenMP regions (such as
+  // FlexPA::initAllSkipInstTerm) are not pinned to 2 threads.
+  omp_set_num_threads(router_cfg_->MAX_THREADS);
 
   if (router_cfg_->DBPROCESSNODE == "GF14_13M_3Mx_2Cx_4Kx_2Hx_2Gx_LB") {
     router_cfg_->USENONPREFTRACKS = false;

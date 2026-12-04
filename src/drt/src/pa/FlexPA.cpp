@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <fstream>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string>
@@ -168,7 +169,8 @@ void FlexPA::updateDirtyInsts()
     unique_inst_patterns_[unique_class]
         = std::vector<std::unique_ptr<FlexPinAccessPattern>>();
   }
-#pragma omp parallel for schedule(dynamic)
+#pragma omp parallel for num_threads(router_cfg_->MAX_THREADS) \
+    schedule(dynamic)
   for (auto& unique_class : dirty_unique_classes_vec) {
     initSkipInstTerm(unique_class);
     auto candidate_inst = unique_class->getFirstInst();
@@ -201,8 +203,15 @@ void FlexPA::updateDirtyInsts()
     processed_insts.insert(inst_row.begin(), inst_row.end());
     inst_rows.push_back(inst_row);
   }
+  // LPT ordering: longest abutting rows first to prevent tail stragglers.
+  std::ranges::sort(inst_rows,
+                    [](const std::vector<frInst*>& a,
+                       const std::vector<frInst*>& b) {
+                      return a.size() > b.size();
+                    });
   ThreadException exception;
-#pragma omp parallel for schedule(dynamic)
+#pragma omp parallel for num_threads(router_cfg_->MAX_THREADS) \
+    schedule(dynamic)
   for (auto& inst_row : inst_rows) {
     try {
       genInstRowPattern(inst_row);
@@ -308,10 +317,28 @@ void FlexPA::prepPattern()
 
   int cnt = 0;
 
+  // LPT ordering: dispatch unique classes with the most terminals first so
+  // large multi-pin cells do not stall the tail of the dynamic schedule.
+  std::vector<size_t> class_order(unique.size());
+  std::iota(class_order.begin(), class_order.end(), 0);
+  std::ranges::stable_sort(class_order, [&](size_t a, size_t b) {
+    const auto* inst_a = unique[a]->getInsts().empty()
+                             ? nullptr
+                             : *unique[a]->getInsts().begin();
+    const auto* inst_b = unique[b]->getInsts().empty()
+                             ? nullptr
+                             : *unique[b]->getInsts().begin();
+    const size_t terms_a = inst_a ? inst_a->getInstTerms().size() : 0;
+    const size_t terms_b = inst_b ? inst_b->getInstTerms().size() : 0;
+    return terms_a > terms_b;
+  });
+
   omp_set_num_threads(router_cfg_->MAX_THREADS);
   ThreadException exception;
-#pragma omp parallel for schedule(dynamic)
-  for (auto& unique_class : unique) {
+#pragma omp parallel for num_threads(router_cfg_->MAX_THREADS) \
+    schedule(dynamic) reduction(+ : cnt)
+  for (size_t idx = 0; idx < class_order.size(); ++idx) {
+    auto& unique_class = unique[class_order[idx]];
     try {
       // only do for core and block cells
       // TODO the above comment says "block cells" but that's not what the code
@@ -328,15 +355,7 @@ void FlexPA::prepPattern()
       } else {
         prepPatternInst(candidate_inst);
       }
-#pragma omp critical
-      {
-        cnt++;
-        if (router_cfg_->VERBOSE > 0) {
-          if (cnt % (cnt > 1000 ? 1000 : 100) == 0) {
-            logger_->info(DRT, 79, "  Complete {} unique inst patterns.", cnt);
-          }
-        }
-      }
+      cnt++;
     } catch (...) {
       exception.capture();
     }

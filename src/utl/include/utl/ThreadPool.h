@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -138,25 +139,61 @@ class ThreadPool
     static_assert(std::is_void_v<Result>,
                   "ThreadPool::parallelFor requires a void result.");
 
-    std::shared_ptr<Func> shared_func
-        = std::make_shared<Func>(std::forward<F>(func));
-    std::vector<ThreadPoolFuture<void>> futures;
-    futures.reserve(items.size());
-    for (size_t index = 0; index < items.size(); ++index) {
-      const Item* item_ptr = &items[index];
-      futures.push_back(submit(
-          [shared_func, item_ptr]() { std::invoke(*shared_func, *item_ptr); }));
+    const size_t n = items.size();
+    if (n == 0) {
+      return;
     }
 
+    Func fn(std::forward<F>(func));
+    if (workers_.empty() || n == 1) {
+      for (size_t index = 0; index < n; ++index) {
+        std::invoke(fn, items[index]);
+      }
+      return;
+    }
+
+    const size_t total_threads = workers_.size() + 1;
+    const size_t chunk_size
+        = std::max<size_t>(1, n / (total_threads * 4));
+    const size_t num_chunks = (n + chunk_size - 1) / chunk_size;
+    const size_t num_worker_tasks = std::min(workers_.size(), num_chunks - 1);
+
+    std::atomic<size_t> next_chunk{0};
+    std::mutex exc_mutex;
     std::exception_ptr first_exception;
-    for (ThreadPoolFuture<void>& future : futures) {
-      try {
-        future.get();
-      } catch (...) {
-        if (first_exception == nullptr) {
-          first_exception = std::current_exception();
+    size_t first_exception_index = n;
+
+    auto run_chunks = [&]() {
+      for (size_t chunk = next_chunk.fetch_add(1, std::memory_order_relaxed);
+           chunk < num_chunks;
+           chunk = next_chunk.fetch_add(1, std::memory_order_relaxed)) {
+        const size_t begin = chunk * chunk_size;
+        const size_t end = std::min(begin + chunk_size, n);
+        for (size_t index = begin; index < end; ++index) {
+          try {
+            std::invoke(fn, items[index]);
+          } catch (...) {
+            std::lock_guard<std::mutex> lock(exc_mutex);
+            if (index < first_exception_index) {
+              first_exception_index = index;
+              first_exception = std::current_exception();
+            }
+          }
         }
       }
+    };
+
+    std::vector<ThreadPoolFuture<void>> futures;
+    futures.reserve(num_worker_tasks);
+    for (size_t w = 0; w < num_worker_tasks; ++w) {
+      futures.push_back(submit([&run_chunks]() { run_chunks(); }));
+    }
+
+    // Calling thread participates alongside workers so all P cores stay busy.
+    run_chunks();
+
+    for (ThreadPoolFuture<void>& future : futures) {
+      future.get();
     }
 
     if (first_exception != nullptr) {
@@ -178,31 +215,63 @@ class ThreadPool
     static_assert(!std::is_void_v<Result>,
                   "ThreadPool::parallelMap requires a non-void result.");
 
-    std::shared_ptr<Func> shared_func
-        = std::make_shared<Func>(std::forward<F>(func));
-    std::vector<ThreadPoolFuture<Result>> futures;
-    futures.reserve(items.size());
-    // Keep one future per input item so results can be collected in the same
-    // order that the caller provided.
-    for (size_t index = 0; index < items.size(); ++index) {
-      const Item* item_ptr = &items[index];
-      futures.push_back(submit([shared_func, item_ptr]() -> Result {
-        return std::invoke(*shared_func, *item_ptr);
-      }));
+    const size_t n = items.size();
+    if (n == 0) {
+      return {};
     }
 
-    std::vector<std::optional<Result>> staged_results;
-    staged_results.reserve(futures.size());
-    std::exception_ptr first_exception;
-    for (ThreadPoolFuture<Result>& future : futures) {
-      try {
-        staged_results.emplace_back(future.get());
-      } catch (...) {
-        if (first_exception == nullptr) {
-          first_exception = std::current_exception();
-        }
-        staged_results.emplace_back(std::nullopt);
+    Func fn(std::forward<F>(func));
+    if (workers_.empty() || n == 1) {
+      std::vector<Result> results;
+      results.reserve(n);
+      for (size_t index = 0; index < n; ++index) {
+        results.push_back(std::invoke(fn, items[index]));
       }
+      return results;
+    }
+
+    const size_t total_threads = workers_.size() + 1;
+    const size_t chunk_size
+        = std::max<size_t>(1, n / (total_threads * 4));
+    const size_t num_chunks = (n + chunk_size - 1) / chunk_size;
+    const size_t num_worker_tasks = std::min(workers_.size(), num_chunks - 1);
+
+    std::vector<std::optional<Result>> staged_results(n);
+    std::atomic<size_t> next_chunk{0};
+    std::mutex exc_mutex;
+    std::exception_ptr first_exception;
+    size_t first_exception_index = n;
+
+    auto run_chunks = [&]() {
+      for (size_t chunk = next_chunk.fetch_add(1, std::memory_order_relaxed);
+           chunk < num_chunks;
+           chunk = next_chunk.fetch_add(1, std::memory_order_relaxed)) {
+        const size_t begin = chunk * chunk_size;
+        const size_t end = std::min(begin + chunk_size, n);
+        for (size_t index = begin; index < end; ++index) {
+          try {
+            staged_results[index].emplace(std::invoke(fn, items[index]));
+          } catch (...) {
+            std::lock_guard<std::mutex> lock(exc_mutex);
+            if (index < first_exception_index) {
+              first_exception_index = index;
+              first_exception = std::current_exception();
+            }
+          }
+        }
+      }
+    };
+
+    std::vector<ThreadPoolFuture<void>> futures;
+    futures.reserve(num_worker_tasks);
+    for (size_t w = 0; w < num_worker_tasks; ++w) {
+      futures.push_back(submit([&run_chunks]() { run_chunks(); }));
+    }
+
+    run_chunks();
+
+    for (ThreadPoolFuture<void>& future : futures) {
+      future.get();
     }
 
     if (first_exception != nullptr) {
@@ -210,7 +279,7 @@ class ThreadPool
     }
 
     std::vector<Result> results;
-    results.reserve(staged_results.size());
+    results.reserve(n);
     for (std::optional<Result>& staged_result : staged_results) {
       results.push_back(std::move(*staged_result));
     }
