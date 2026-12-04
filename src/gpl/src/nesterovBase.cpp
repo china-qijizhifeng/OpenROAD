@@ -5893,17 +5893,17 @@ static float getDistance(const PointColumns& a,
   if (n == 0) {
     return 0.0f;
   }
-  const float* ax = a.x();
-  const float* ay = a.y();
-  const float* bx = b.x();
-  const float* by = b.y();
+  const float* ax = a.x().data();
+  const float* ay = a.y().data();
+  const float* bx = b.x().data();
+  const float* by = b.y().data();
 
   // Fixed-block deterministic parallel reduction: eliminates the full-array
   // scratch write/read round-trip while remaining 100% invariant to thread count.
   constexpr size_t kBlock = 1024;
   const size_t num_blocks = (n + kBlock - 1) / kBlock;
   scratch.resize(num_blocks);
-  float* block_sums = scratch.x();
+  float* block_sums = scratch.x().data();
 #pragma omp parallel for num_threads(threads) schedule(static) \
     if (threads > 1 && num_blocks >= 4)
   for (size_t blk = 0; blk < num_blocks; ++blk) {
