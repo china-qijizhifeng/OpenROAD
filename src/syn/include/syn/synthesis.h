@@ -121,6 +121,9 @@ class Synthesis : public sta::dbStaState
   // which mirrors liberty's dont_use plus any user-set entries).
   bool dontUse(const sta::LibertyCell* cell) const;
 
+  // Number of worker threads configured on the STA engine (>= 1).
+  int threadCount() const;
+
   Graph* graph() { return graph_.get(); }
 
  private:

@@ -5,6 +5,7 @@
 
 #include <fnmatch.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -279,6 +280,11 @@ void Synthesis::normalize()
 bool Synthesis::dontUse(const sta::LibertyCell* cell) const
 {
   return resizer_ && resizer_->dontUse(cell);
+}
+
+int Synthesis::threadCount() const
+{
+  return sta_ ? std::max(1, static_cast<int>(sta_->threadCount())) : 1;
 }
 
 void Synthesis::mapSequentials()

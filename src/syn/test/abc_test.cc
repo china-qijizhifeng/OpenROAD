@@ -226,4 +226,25 @@ TEST_F(AbcTest, NamingThreshold)
   EXPECT_NE(g.findOne<Name>(), nullptr);
 }
 
+TEST_F(AbcTest, SharedAigPoDedup)
+{
+  Graph g;
+  Bundle a = g.add<Input>("a", 1);
+  Bundle b = g.add<Input>("b", 1);
+  Bundle ab = g.add<And>(a, b);
+  // Same AIG net consumed by multiple non-AIG sinks should be exported as one
+  // CO without duplication.
+  g.add<Output>("y0", ab);
+  g.add<Output>("y1", ab);
+  g.add<Name>("sig", ab, 0, 1, /* tentative */ false, /* is_vector */ false);
+  roundtrip(g);
+
+  auto outputs = g.collectOutputs();
+  ASSERT_EQ(outputs.size(), 2);
+  EXPECT_EQ(outputs.at("y0").asNet(), outputs.at("y1").asNet());
+  const And* and_ = g.findOne<And>();
+  ASSERT_NE(and_, nullptr);
+  EXPECT_EQ(g.resolve(outputs.at("y0").asNet()).first, and_);
+}
+
 }  // namespace syn

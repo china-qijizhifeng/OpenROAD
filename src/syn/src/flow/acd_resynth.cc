@@ -3,12 +3,15 @@
 
 #include "flow/acd_resynth.h"
 
+#include <omp.h>
+
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
 #include <limits>
-#include <map>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -47,16 +50,27 @@ static bool isSignalOutput(odb::dbITerm* pin)
          && pin->getIoType() == odb::dbIoType::OUTPUT;
 }
 
+struct PortTruth
+{
+  const sta::LibertyPort* port = nullptr;
+  Truth6 tt = 0;
+};
+
 // Compose a cell's Liberty function over per-port truth tables
 Truth6 composeFexpr(sta::FuncExpr* f,
                     const int nvars,
-                    const std::map<sta::LibertyPort*, Truth6>& port_tt)
+                    const std::span<const PortTruth> port_tt)
 {
   using Op = sta::FuncExpr::Op;
   switch (f->op()) {
     case Op::port: {
-      auto it = port_tt.find(f->port());
-      return it == port_tt.end() ? 0 : it->second;
+      const sta::LibertyPort* target = f->port();
+      for (const PortTruth& entry : port_tt) {
+        if (entry.port == target) {
+          return entry.tt;
+        }
+      }
+      return 0;
     }
     case Op::not_:
       return mask6(nvars) & ~composeFexpr(f->left(), nvars, port_tt);
@@ -81,21 +95,41 @@ Truth6 composeFexpr(sta::FuncExpr* f,
 
 TruthTable evaluateFunction(const GateNetwork& net)
 {
+  constexpr size_t kInlinePorts = 16;
+  const Truth6 input_mask = mask6(net.ninputs);
   std::vector<Truth6> node_tt(net.nodes.size());
+  std::vector<PortTruth> overflow_inputs;
+
   for (size_t ni = 0; ni < net.nodes.size(); ni++) {
     const GateNode& node = net.nodes[ni];
-    std::map<sta::LibertyPort*, Truth6> cell_inputs;
+    std::array<PortTruth, kInlinePorts> inline_inputs;
+    overflow_inputs.clear();
+    size_t nports = 0;
+
     sta::LibertyCellPortIterator it(node.driver_port->libertyCell());
     int idx = 0;
     while (it.hasNext()) {
       sta::LibertyPort* p = it.next();
       if (p->direction()->isInput() && !p->isPwrGnd()) {
         const auto& fanin = node.fanins[idx++];
-        cell_inputs[p]
-            = fanin.first ? (cofactor_masks[fanin.second] & mask6(net.ninputs))
-                          : node_tt[fanin.second];
+        const Truth6 tt = fanin.first
+                              ? (cofactor_masks[fanin.second] & input_mask)
+                              : node_tt[fanin.second];
+        if (nports < kInlinePorts) {
+          inline_inputs[nports++] = PortTruth{.port = p, .tt = tt};
+        } else {
+          if (overflow_inputs.empty()) {
+            overflow_inputs.assign(inline_inputs.begin(), inline_inputs.end());
+          }
+          overflow_inputs.push_back(PortTruth{.port = p, .tt = tt});
+          nports++;
+        }
       }
     }
+    const std::span<const PortTruth> cell_inputs
+        = overflow_inputs.empty()
+              ? std::span<const PortTruth>(inline_inputs.data(), nports)
+              : std::span<const PortTruth>(overflow_inputs);
     node_tt[ni]
         = composeFexpr(node.driver_port->function(), net.ninputs, cell_inputs);
   }
@@ -108,8 +142,7 @@ TruthTable evaluateFunction(const GateNetwork& net)
   const int nminterms = 1 << net.ninputs;
   for (size_t i = 0; i < net.outs.size(); i++) {
     const auto& [is_pi, idx] = net.outs[i];
-    const Truth6 tt
-        = is_pi ? (cofactor_masks[idx] & mask6(net.ninputs)) : node_tt[idx];
+    const Truth6 tt = is_pi ? (cofactor_masks[idx] & input_mask) : node_tt[idx];
     for (int j = 0; j < nminterms; j++) {
       result.setValue(i, j, ((tt >> j) & 1) != 0);
     }
@@ -280,12 +313,68 @@ void Resynthesis::resynthesize(const int max_leaves,
              heads.size());
 
   stats_.heads = (long long) heads.size();
-  {
-    utl::DebugScopedTimer timer(stats_.t_enumerate);
-    for (const sta::Pin* head : heads) {
-      resynthesizePin(head);
+  num_threads_ = std::max(1, static_cast<int>(sta_->threadCount()));
+  thread_caches_.clear();
+  if (num_threads_ > 1) {
+    thread_caches_.reserve(num_threads_);
+    for (int t = 0; t < num_threads_; t++) {
+      thread_caches_.emplace_back(*match_cache_);
     }
   }
+
+  active_heads_ = heads;
+  head_best_.assign(heads.size(), std::nullopt);
+  pending_cuts_.clear();
+  pending_cuts_.reserve(kCutBatchSize);
+
+  {
+    utl::DebugScopedTimer timer(stats_.t_enumerate);
+    for (size_t hi = 0; hi < heads.size(); hi++) {
+      head_ = heads[hi];
+      current_head_idx_ = hi;
+      SmallPinSet cone;
+      cone.insert(head_, db_network_->id(head_));
+      SmallPinIntMap init_users;
+      init_users[head_] = nusers(head_);
+      expandCut(0, {head_}, 0, 0, 1, cone, init_users, init_users);
+    }
+    flushPendingCuts();
+  }
+
+  for (size_t hi = 0; hi < heads.size(); hi++) {
+    if (!head_best_[hi]) {
+      continue;
+    }
+    if (logger_->debugCheck(utl::SYN, "acd_resynth", 1)) {
+      debugPrint(logger_,
+                 utl::SYN,
+                 "acd_resynth",
+                 1,
+                 "pin best at {}: gain {}, area {:.2f} -> {:.2f}",
+                 db_network_->pathName(heads[hi]),
+                 sta::delayAsString(head_best_[hi]->gain, 6, sta_),
+                 networkArea(head_best_[hi]->original),
+                 networkArea(head_best_[hi]->replacement));
+      debugPrint(
+          logger_,
+          utl::SYN,
+          "acd_resynth",
+          1,
+          "  -{}",
+          formatGateNetwork(head_best_[hi]->original, head_best_[hi]->leaves));
+      debugPrint(logger_,
+                 utl::SYN,
+                 "acd_resynth",
+                 1,
+                 "  +{}",
+                 formatGateNetwork(head_best_[hi]->replacement,
+                                   head_best_[hi]->leaves));
+    }
+    substitutions_.push_back(std::move(*head_best_[hi]));
+  }
+  active_heads_.clear();
+  head_best_.clear();
+  thread_caches_.clear();
 
   float gain = 0;
   for (const Substitution& s : substitutions_) {
@@ -339,43 +428,59 @@ void Resynthesis::reportStats()
 
 void Resynthesis::resynthesizePin(const sta::Pin* head)
 {
+  num_threads_ = std::max(1, static_cast<int>(sta_->threadCount()));
+  thread_caches_.clear();
+  if (num_threads_ > 1) {
+    thread_caches_.reserve(num_threads_);
+    for (int t = 0; t < num_threads_; t++) {
+      thread_caches_.emplace_back(*match_cache_);
+    }
+  }
+
   head_ = head;
-  pin_best_.reset();
+  active_heads_ = {head};
+  head_best_.assign(1, std::nullopt);
+  current_head_idx_ = 0;
+  pending_cuts_.clear();
 
-  ConePins cone(PinIdLess{db_network_});
-  cone.insert(head);
-  expandCut(
-      0, {head}, 0, 0, 1, cone, {{head, nusers(head)}}, {{head, nusers(head)}});
+  SmallPinSet cone;
+  cone.insert(head, db_network_->id(head));
+  SmallPinIntMap init_users;
+  init_users[head] = nusers(head);
+  expandCut(0, {head}, 0, 0, 1, cone, init_users, init_users);
+  flushPendingCuts();
 
-  if (logger_->debugCheck(utl::SYN, "acd_resynth", 1)) {
-    if (pin_best_) {
+  if (head_best_[0]) {
+    if (logger_->debugCheck(utl::SYN, "acd_resynth", 1)) {
       debugPrint(logger_,
                  utl::SYN,
                  "acd_resynth",
                  1,
                  "pin best at {}: gain {}, area {:.2f} -> {:.2f}",
                  db_network_->pathName(head_),
-                 sta::delayAsString(pin_best_->gain, 6, sta_),
-                 networkArea(pin_best_->original),
-                 networkArea(pin_best_->replacement));
-      debugPrint(logger_,
-                 utl::SYN,
-                 "acd_resynth",
-                 1,
-                 "  -{}",
-                 formatGateNetwork(pin_best_->original, pin_best_->leaves));
-      debugPrint(logger_,
-                 utl::SYN,
-                 "acd_resynth",
-                 1,
-                 "  +{}",
-                 formatGateNetwork(pin_best_->replacement, pin_best_->leaves));
+                 sta::delayAsString(head_best_[0]->gain, 6, sta_),
+                 networkArea(head_best_[0]->original),
+                 networkArea(head_best_[0]->replacement));
+      debugPrint(
+          logger_,
+          utl::SYN,
+          "acd_resynth",
+          1,
+          "  -{}",
+          formatGateNetwork(head_best_[0]->original, head_best_[0]->leaves));
+      debugPrint(
+          logger_,
+          utl::SYN,
+          "acd_resynth",
+          1,
+          "  +{}",
+          formatGateNetwork(head_best_[0]->replacement, head_best_[0]->leaves));
     }
+    substitutions_.push_back(std::move(*head_best_[0]));
   }
-
-  if (pin_best_) {
-    substitutions_.push_back(std::move(*pin_best_));
-  }
+  active_heads_.clear();
+  head_best_.clear();
+  thread_caches_.clear();
 }
 
 bool Resynthesis::applySubstitution(const Substitution& s, ConePins& obsoleted)
@@ -605,23 +710,21 @@ bool Resynthesis::expandableDriver(odb::dbITerm* driver)
   return true;
 }
 
-bool Resynthesis::containedInMffc(
-    const ConePins& drivers_in_cone,
-    const std::unordered_map<const sta::Pin*, int>& mffc_users,
-    const sta::Pin* pin)
+bool Resynthesis::containedInMffc(const SmallPinSet& drivers_in_cone,
+                                  const SmallPinIntMap& mffc_users,
+                                  const sta::Pin* pin)
 {
   if (!drivers_in_cone.count(pin)) {
     return false;
   }
 
-  auto it = mffc_users.find(pin);
-  return it != mffc_users.end() && it->second == nusers(pin);
+  const int* users = mffc_users.find(pin);
+  return users != nullptr && *users == nusers(pin);
 }
 
-bool Resynthesis::entersMffc(
-    const ConePins& drivers_in_cone,
-    const std::unordered_map<const sta::Pin*, int>& mffc_users,
-    const sta::Pin* pin)
+bool Resynthesis::entersMffc(const SmallPinSet& drivers_in_cone,
+                             const SmallPinIntMap& mffc_users,
+                             const sta::Pin* pin)
 {
   if (isMultiOutput(pin)) {
     // The gate has a second output to answer for.  Unless that one is spoken
@@ -635,9 +738,9 @@ bool Resynthesis::entersMffc(
   return containedInMffc(drivers_in_cone, mffc_users, pin);
 }
 
-void Resynthesis::refMffc(const ConePins& drivers_in_cone,
+void Resynthesis::refMffc(const SmallPinSet& drivers_in_cone,
                           int& mffc_size,
-                          std::unordered_map<const sta::Pin*, int>& mffc_users,
+                          SmallPinIntMap& mffc_users,
                           const sta::Pin* pin)
 {
   odb::dbITerm* driver = asDriverITerm(pin);
@@ -658,20 +761,19 @@ void Resynthesis::refMffc(const ConePins& drivers_in_cone,
   }
 }
 
-void Resynthesis::collectCone(
-    const std::vector<const sta::Pin*>& leaves,
-    const ConePins& drivers_in_cone,
-    const std::unordered_map<const sta::Pin*, int>& cut_users,
-    std::vector<odb::dbInst*>& cone,
-    std::vector<const sta::Pin*>& roots,
-    GateNetwork& net)
+void Resynthesis::collectCone(const SmallPinVec& leaves,
+                              const SmallPinSet& drivers_in_cone,
+                              const SmallPinIntMap& cut_users,
+                              std::vector<odb::dbInst*>& cone,
+                              std::vector<const sta::Pin*>& roots,
+                              GateNetwork& net)
 {
   // Drivers in the order they settle in.  A driver only settles once every
   // user it has inside the cut has been walked, so this comes out as the
   // reverse of the topological order `GateNetwork` asks for.
   std::vector<const sta::Pin*> order;
-  std::unordered_set<const sta::Pin*> settled;
-  std::unordered_map<const sta::Pin*, int> done_users;
+  SmallPinIntMap settled;
+  SmallPinIntMap done_users;
 
   // Nothing inside the cut reads `head_`, so it seeds the walk rather than
   // being discovered by it, and it is an output of the cut by construction.
@@ -679,7 +781,7 @@ void Resynthesis::collectCone(
 
   auto settle = [&](const sta::Pin* driver_pin) {
     order.push_back(driver_pin);
-    settled.insert(driver_pin);
+    settled[driver_pin] = 1;
 
     // Part of the driver's fanout stays outside the cut, so it is an output
     // of it.  (`head_` is already accounted for above.)
@@ -693,7 +795,8 @@ void Resynthesis::collectCone(
     // This is also what puts a two-output gate in `cone` exactly once.
     odb::dbITerm* driver = asDriverITerm(driver_pin);
     const sta::Pin* sibling = siblingOutput(driver);
-    if (!sibling || !drivers_in_cone.count(sibling) || settled.count(sibling)) {
+    if (!sibling || !drivers_in_cone.count(sibling)
+        || settled.find(sibling) != nullptr) {
       cone.push_back(driver->getInst());
     }
   };
@@ -704,7 +807,8 @@ void Resynthesis::collectCone(
   // them too -- going back from the head alone would never reach them.  They
   // are the drivers nothing in the cut reads; one may read another, and then
   // it is not a top.
-  for (const sta::Pin* d : drivers_in_cone) {
+  for (const auto& entry : drivers_in_cone) {
+    const sta::Pin* d = entry.pin;
     if (d != head_ && cut_users.at(d) == 0) {
       settle(d);
     }
@@ -730,12 +834,12 @@ void Resynthesis::collectCone(
   }
 
   const int nnodes = (int) order.size();
-  std::unordered_map<const sta::Pin*, int> node_index;
+  SmallPinIntMap node_index;
   for (int i = 0; i < nnodes; i++) {
     node_index[order[nnodes - 1 - i]] = i;
   }
 
-  std::unordered_map<const sta::Pin*, int> leaf_index;
+  SmallPinIntMap leaf_index;
   for (int i = 0; i < (int) leaves.size(); i++) {
     leaf_index[leaves[i]] = i;
   }
@@ -762,9 +866,9 @@ void Resynthesis::collectCone(
       odb::dbITerm* input = inst->getITerm(db_network_->staToDb(port));
       assert(input);
       const sta::Pin* a = driverOf(input);
-      auto node_it = node_index.find(a);
-      node.fanins.push_back(node_it != node_index.end()
-                                ? std::make_pair(false, node_it->second)
+      const int* node_it = node_index.find(a);
+      node.fanins.push_back(node_it != nullptr
+                                ? std::make_pair(false, *node_it)
                                 : std::make_pair(true, leaf_index.at(a)));
     }
   }
@@ -781,26 +885,28 @@ void Resynthesis::collectCone(
 // down.  A gate taken in drives an output of its own, so it only pays for
 // itself where it accounts for two or more of the outputs already there --
 // which is to say, only where the fanout reconverges.
-void Resynthesis::expandForward(
-    std::vector<const sta::Pin*>& leaves,
-    ConePins& drivers_in_cone,
-    std::unordered_map<const sta::Pin*, int>& cut_users,
-    int& ngates,
-    int& nouterfans)
+void Resynthesis::expandForward(SmallPinVec& leaves,
+                                SmallPinSet& drivers_in_cone,
+                                SmallPinIntMap& cut_users,
+                                int& ngates,
+                                int& nouterfans)
 {
   while (takeInOneGate(leaves, drivers_in_cone, cut_users, ngates, nouterfans))
     ;
 }
 
-bool Resynthesis::takeInOneGate(
-    std::vector<const sta::Pin*>& leaves,
-    ConePins& drivers_in_cone,
-    std::unordered_map<const sta::Pin*, int>& cut_users,
-    int& ngates,
-    int& nouterfans)
+bool Resynthesis::takeInOneGate(SmallPinVec& leaves,
+                                SmallPinSet& drivers_in_cone,
+                                SmallPinIntMap& cut_users,
+                                int& ngates,
+                                int& nouterfans)
 {
   stats_.forward_scans++;
-  for (const sta::Pin* d : drivers_in_cone) {
+  if (nouterfans <= 1) {
+    return false;
+  }
+  for (const auto& entry : drivers_in_cone) {
+    const sta::Pin* d = entry.pin;
     // The head's users belong to somebody else's cut, and `cut_users` already
     // has the head down as spoken for -- reading it again would put it over.
     if (d == head_ || cut_users.at(d) == nusers(d)) {
@@ -827,13 +933,12 @@ bool Resynthesis::takeInOneGate(
   return false;
 }
 
-bool Resynthesis::takeInGate(
-    odb::dbInst* g,
-    std::vector<const sta::Pin*>& leaves,
-    ConePins& drivers_in_cone,
-    std::unordered_map<const sta::Pin*, int>& cut_users,
-    int& ngates,
-    int& nouterfans)
+bool Resynthesis::takeInGate(odb::dbInst* g,
+                             SmallPinVec& leaves,
+                             SmallPinSet& drivers_in_cone,
+                             SmallPinIntMap& cut_users,
+                             int& ngates,
+                             int& nouterfans)
 {
   odb::dbITerm* out = nullptr;
   for (odb::dbITerm* pin : g->getITerms()) {
@@ -850,7 +955,17 @@ bool Resynthesis::takeInGate(
   }
 
   // What `g` reads, and how often: one gate can read a driver twice.
-  std::map<const sta::Pin*, int, PinIdLess> reads(PinIdLess{db_network_});
+  // Keep sorted by PinIdLess in a small stack buffer for deterministic leaf
+  // insertion order without heap allocation.
+  struct ReadEntry
+  {
+    uint32_t id = 0;
+    const sta::Pin* pin = nullptr;
+    int count = 0;
+  };
+  std::array<ReadEntry, 16> reads_inline{};
+  std::vector<ReadEntry> reads_overflow;
+  size_t nreads = 0;
   for (odb::dbITerm* input : g->getITerms()) {
     if (!isSignalInput(input)) {
       continue;
@@ -859,22 +974,48 @@ bool Resynthesis::takeInGate(
     if (!a || a == head_) {
       return false;
     }
-    reads[a]++;
+    const uint32_t aid = db_network_->id(a);
+    ReadEntry* rptr
+        = reads_overflow.empty() ? reads_inline.data() : reads_overflow.data();
+    size_t pos = 0;
+    while (pos < nreads && rptr[pos].id < aid) {
+      pos++;
+    }
+    if (pos < nreads && rptr[pos].id == aid) {
+      rptr[pos].count++;
+    } else if (reads_overflow.empty() && nreads < reads_inline.size()) {
+      for (size_t k = nreads; k > pos; k--) {
+        reads_inline[k] = reads_inline[k - 1];
+      }
+      reads_inline[pos] = ReadEntry{.id = aid, .pin = a, .count = 1};
+      nreads++;
+    } else {
+      if (reads_overflow.empty()) {
+        reads_overflow.assign(reads_inline.begin(), reads_inline.end());
+      }
+      reads_overflow.insert(reads_overflow.begin() + pos,
+                            ReadEntry{.id = aid, .pin = a, .count = 1});
+      nreads++;
+    }
   }
+  const std::span<const ReadEntry> reads
+      = reads_overflow.empty()
+            ? std::span<const ReadEntry>(reads_inline.data(), nreads)
+            : std::span<const ReadEntry>(reads_overflow);
 
   int completed = 0;
   int fresh_leaves = 0;
-  for (const auto& [a, count] : reads) {
-    if (!drivers_in_cone.count(a)) {
-      fresh_leaves += cut_users[a] == 0;
-    } else if (cut_users.at(a) != nusers(a)
-               && cut_users.at(a) + count == nusers(a)) {
+  for (const ReadEntry& r : reads) {
+    if (!drivers_in_cone.count(r.pin)) {
+      fresh_leaves += cut_users.getOrZero(r.pin) == 0;
+    } else if (cut_users.at(r.pin) != nusers(r.pin)
+               && cut_users.at(r.pin) + r.count == nusers(r.pin)) {
       completed++;
     }
   }
 
   const sta::Pin* out_pin = db_network_->dbToSta(out);
-  const int out_users = cut_users.count(out_pin) ? cut_users.at(out_pin) : 0;
+  const int out_users = cut_users.getOrZero(out_pin);
   const bool out_was_leaf = out_users > 0;
   const bool out_is_root = out_users != nusers(out_pin);
 
@@ -885,18 +1026,18 @@ bool Resynthesis::takeInGate(
     return false;
   }
 
-  drivers_in_cone.insert(out_pin);
+  drivers_in_cone.insert(out_pin, db_network_->id(out_pin));
   if (out_was_leaf) {
-    leaves.erase(std::find(leaves.begin(), leaves.end(), out_pin));
+    leaves.eraseValue(out_pin);
   }
   cut_users[out_pin];  // an entry of its own, whatever its users
   ngates++;
-  for (const auto& [a, count] : reads) {
-    int& users = cut_users[a];
-    if (users == 0 && !drivers_in_cone.count(a)) {
-      leaves.push_back(a);
+  for (const ReadEntry& r : reads) {
+    int& users = cut_users[r.pin];
+    if (users == 0 && !drivers_in_cone.count(r.pin)) {
+      leaves.push_back(r.pin);
     }
-    users += count;
+    users += r.count;
   }
   nouterfans += delta;
   stats_.taken_in++;
@@ -913,13 +1054,13 @@ bool Resynthesis::takeInGate(
 }
 
 void Resynthesis::expandCut(int wedge,
-                            std::vector<const sta::Pin*> leaves,
+                            SmallPinVec leaves,
                             int ngates,
                             int mffc_size,
                             int nouterfans,
-                            ConePins drivers_in_cone,
-                            std::unordered_map<const sta::Pin*, int> cut_users,
-                            std::unordered_map<const sta::Pin*, int> mffc_users)
+                            SmallPinSet drivers_in_cone,
+                            SmallPinIntMap cut_users,
+                            SmallPinIntMap mffc_users)
 {
   stats_.expansions++;
   const sta::Pin* y = leaves[wedge];
@@ -936,8 +1077,8 @@ void Resynthesis::expandCut(int wedge,
   const sta::Pin* sibling = siblingOutput(driver);
   const bool gate_in_cone = sibling && drivers_in_cone.count(sibling);
 
-  leaves.erase(leaves.begin() + wedge);
-  drivers_in_cone.insert(y);
+  leaves.eraseAt(wedge);
+  drivers_in_cone.insert(y, db_network_->id(y));
 
   bool in_mffc = false;
   if (cut_users.at(y) != nusers(y)) {
@@ -985,9 +1126,9 @@ void Resynthesis::expandCut(int wedge,
   if ((int) leaves.size() <= max_leaves_) {
     // Taking gates in from below is for this cut's sake only -- the
     // enumeration goes on from where it was, so these are all copies.
-    std::vector<const sta::Pin*> f_leaves = leaves;
-    ConePins f_drivers = drivers_in_cone;
-    std::unordered_map<const sta::Pin*, int> f_cut_users = cut_users;
+    SmallPinVec f_leaves = leaves;
+    SmallPinSet f_drivers = drivers_in_cone;
+    SmallPinIntMap f_cut_users = cut_users;
     int f_ngates = ngates;
     int f_nouterfans = nouterfans;
     {
@@ -1003,7 +1144,7 @@ void Resynthesis::expandCut(int wedge,
       collectCone(f_leaves, f_drivers, f_cut_users, cone, roots, net);
       assert((int) cone.size() == f_ngates);
       assert((int) roots.size() == f_nouterfans);
-      evaluateCut(roots, f_leaves, cone, net, mffc_size);
+      evaluateCut(roots, f_leaves.toVector(), cone, net, mffc_size);
     }
   }
 
@@ -1139,85 +1280,167 @@ void Resynthesis::evaluateCut(const std::vector<const sta::Pin*>& roots,
     slack = networkSlack(logger_, problem, orig_net, corner_, fixed_slew_);
   }
 
-  GateNetwork cand;
-  long long explore_calls = 0;
-  bool solved;
-  {
-    utl::DebugScopedTimer timer(stats_.t_synthesize);
-    stats_.syntheses++;
-    solved = synthesize(problem,
-                        *match_cache_,
-                        dparams_,
-                        logger_,
-                        cand,
-                        std::numeric_limits<double>::infinity(),
-                        allow_lateral_,
-                        &explore_calls,
-                        timing_opt_effort_);
-    stats_.explores += explore_calls;
-    stats_.worst_explore = std::max(stats_.worst_explore, explore_calls);
+  pending_cuts_.push_back(CutTask{.head_idx = current_head_idx_,
+                                  .leaves = leaves,
+                                  .orig_net = orig_net,
+                                  .problem = std::move(problem),
+                                  .orig_slack = slack,
+                                  .mffc_size = mffc_size,
+                                  .cone_size = cone.size()});
+  if (pending_cuts_.size() >= kCutBatchSize) {
+    flushPendingCuts();
+  }
+}
+
+void Resynthesis::flushPendingCuts()
+{
+  if (pending_cuts_.empty()) {
+    return;
   }
 
-  if (logger_->debugCheck(utl::SYN, "acd_resynth", 2)) {
-    debugPrint(logger_,
-               utl::SYN,
-               "acd_resynth",
-               2,
-               "cut at {}: {} gates ({} in mffc), area {:.2f}, slack {} | {}",
-               db_network_->pathName(head_),
-               cone.size(),
-               mffc_size,
-               networkArea(orig_net),
-               sta::delayAsString(slack, sta_),
-               formatGateNetwork(orig_net, leaves));
+  struct CutEvalResult
+  {
+    GateNetwork cand;
+    long long explore_calls = 0;
+    float cand_slack = 0.0f;
+    bool solved = false;
+    bool equiv_ok = true;
+  };
 
-    if (solved) {
-      debugPrint(
-          logger_,
-          utl::SYN,
-          "acd_resynth",
-          2,
-          "  candidate: {} gates, area {:.2f}, slack {} ({} explored) | {}",
-          cand.nodes.size(),
-          networkArea(cand),
-          sta::delayAsString(
-              networkSlack(logger_, problem, cand, corner_, fixed_slew_), sta_),
-          explore_calls,
-          formatGateNetwork(cand, leaves));
+  const size_t n = pending_cuts_.size();
+  std::vector<CutEvalResult> results(n);
+
+  const bool use_parallel
+      = (num_threads_ > 1 && n >= 4 && !thread_caches_.empty()
+         && !logger_->debugCheck(utl::SYN, "acd", 2));
+
+  {
+    utl::DebugScopedTimer timer(stats_.t_synthesize);
+    if (!use_parallel) {
+      for (size_t i = 0; i < n; i++) {
+        const CutTask& task = pending_cuts_[i];
+        CutEvalResult& res = results[i];
+        res.solved = synthesize(task.problem,
+                                *match_cache_,
+                                dparams_,
+                                logger_,
+                                res.cand,
+                                std::numeric_limits<double>::infinity(),
+                                allow_lateral_,
+                                &res.explore_calls,
+                                timing_opt_effort_);
+        if (res.solved) {
+          if (evaluateFunction(res.cand) != task.problem.getFunction()) {
+            res.equiv_ok = false;
+          } else {
+            res.cand_slack = networkSlack(
+                logger_, task.problem, res.cand, corner_, fixed_slew_);
+          }
+        }
+      }
     } else {
-      debugPrint(logger_, utl::SYN, "acd_resynth", 2, "  candidate: none");
+#pragma omp parallel num_threads(num_threads_)
+      {
+        MatchCache& local_mc = thread_caches_[omp_get_thread_num()];
+#pragma omp for schedule(dynamic, 1)
+        for (size_t i = 0; i < n; i++) {
+          const CutTask& task = pending_cuts_[i];
+          CutEvalResult& res = results[i];
+          res.solved = synthesize(task.problem,
+                                  local_mc,
+                                  dparams_,
+                                  logger_,
+                                  res.cand,
+                                  std::numeric_limits<double>::infinity(),
+                                  allow_lateral_,
+                                  &res.explore_calls,
+                                  timing_opt_effort_);
+          if (res.solved) {
+            if (evaluateFunction(res.cand) != task.problem.getFunction()) {
+              res.equiv_ok = false;
+            } else {
+              res.cand_slack = networkSlack(
+                  logger_, task.problem, res.cand, corner_, fixed_slew_);
+            }
+          }
+        }
+      }
     }
   }
 
-  if (!solved) {
-    return;
+  // Deterministic reduction in exact enumeration order.
+  const bool debug_cuts = logger_->debugCheck(utl::SYN, "acd_resynth", 2);
+  for (size_t i = 0; i < n; i++) {
+    CutTask& task = pending_cuts_[i];
+    CutEvalResult& res = results[i];
+    stats_.syntheses++;
+    stats_.explores += res.explore_calls;
+    stats_.worst_explore = std::max(stats_.worst_explore, res.explore_calls);
+
+    const sta::Pin* head_pin = active_heads_[task.head_idx];
+    if (debug_cuts) {
+      debugPrint(logger_,
+                 utl::SYN,
+                 "acd_resynth",
+                 2,
+                 "cut at {}: {} gates ({} in mffc), area {:.2f}, slack {} | {}",
+                 db_network_->pathName(head_pin),
+                 task.cone_size,
+                 task.mffc_size,
+                 networkArea(task.orig_net),
+                 sta::delayAsString(task.orig_slack, sta_),
+                 formatGateNetwork(task.orig_net, task.leaves));
+
+      if (res.solved) {
+        const float dbg_slack
+            = res.equiv_ok
+                  ? res.cand_slack
+                  : networkSlack(
+                        logger_, task.problem, res.cand, corner_, fixed_slew_);
+        debugPrint(
+            logger_,
+            utl::SYN,
+            "acd_resynth",
+            2,
+            "  candidate: {} gates, area {:.2f}, slack {} ({} explored) | {}",
+            res.cand.nodes.size(),
+            networkArea(res.cand),
+            sta::delayAsString(dbg_slack, sta_),
+            res.explore_calls,
+            formatGateNetwork(res.cand, task.leaves));
+      } else {
+        debugPrint(logger_, utl::SYN, "acd_resynth", 2, "  candidate: none");
+      }
+    }
+
+    if (!res.solved) {
+      continue;
+    }
+
+    if (!res.equiv_ok) {
+      logger_->error(utl::SYN,
+                     62,
+                     "Resynthesized network for the cut at {} is not "
+                     "equivalent to the logic it would replace.",
+                     db_network_->pathName(head_pin));
+      continue;
+    }
+
+    if (res.cand_slack <= task.orig_slack + epsilon_) {
+      continue;
+    }
+
+    const float gain = res.cand_slack - task.orig_slack;
+    auto& best = head_best_[task.head_idx];
+    if (!best || gain > best->gain) {
+      best = Substitution{.leaves = std::move(task.leaves),
+                          .original = std::move(task.orig_net),
+                          .replacement = std::move(res.cand),
+                          .gain = gain};
+    }
   }
 
-  // A candidate that doesn't compute what the cut computes is worthless, and
-  // reading it back the way we read the netlist in says so cheaply.
-  if (evaluateFunction(cand) != problem.getFunction()) {
-    logger_->error(utl::SYN,
-                   62,
-                   "Resynthesized network for the cut at {} is not equivalent "
-                   "to the logic it would replace.",
-                   db_network_->pathName(head_));
-    return;
-  }
-
-  const float cand_slack
-      = networkSlack(logger_, problem, cand, corner_, fixed_slew_);
-
-  if (cand_slack <= slack + epsilon_) {
-    return;
-  }
-
-  float gain = cand_slack - slack;
-  if (!pin_best_ || gain > pin_best_->gain) {
-    pin_best_ = Substitution{.leaves = leaves,
-                             .original = orig_net,
-                             .replacement = cand,
-                             .gain = gain};
-  }
+  pending_cuts_.clear();
 }
 
 }  // namespace syn::acd

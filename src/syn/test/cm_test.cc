@@ -5,6 +5,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "equivalence_check.h"
 #include "gtest/gtest.h"
@@ -243,5 +244,58 @@ INSTANTIATE_TEST_SUITE_P(Cm,
                          [](const ::testing::TestParamInfo<CmTestCase>& info) {
                            return std::string(info.param.name);
                          });
+
+class CmParallelTest : public tst::Fixture
+{
+ protected:
+  void SetUp() override
+  {
+    Fixture::SetUp();
+    readLiberty(getFilePath("_main/src/syn/test/cm_test_cells.lib"));
+    synthesis_ = std::make_unique<Synthesis>(getDb(),
+                                             getSta(),
+                                             /*resizer=*/nullptr,
+                                             getLogger());
+  }
+
+  std::unique_ptr<Synthesis> synthesis_;
+};
+
+TEST_F(CmParallelTest, MultiThreadDeterminism)
+{
+  // 10x10 unsigned multiplier lowers to >500 AIG gates, exercising the
+  // level-parallel path in Mapping::prepareMatches.
+  constexpr std::string_view kMul10Ir = R"(
+%3:10 = input "a"
+%13:10 = input "b"
+%23:10 = mul %3:10 %13:10
+%33:0 = output "y" %23:10
+)";
+
+  std::istringstream gold_is{std::string(kMul10Ir)};
+  std::unique_ptr<Graph> gold = Graph::parse(gold_is);
+  bitblast(*gold);
+  gold->normalize();
+
+  auto runMapped = [&](const int threads) {
+    getSta()->setThreadCount(threads);
+    std::istringstream is{std::string(kMul10Ir)};
+    std::unique_ptr<Graph> gate = Graph::parse(is);
+    bitblast(*gate);
+    mapCombinationals(*gate, getSta()->network(), getLogger(), *synthesis_);
+    std::ostringstream dump;
+    gate->dump(dump);
+    return std::make_pair(std::move(gate), dump.str());
+  };
+
+  auto [gate1, dump1] = runMapped(1);
+  auto [gate4, dump4] = runMapped(4);
+  auto [gate8, dump8] = runMapped(8);
+
+  EXPECT_EQ(dump1, dump4);
+  EXPECT_EQ(dump1, dump8);
+  EXPECT_TRUE(equivalenceCheck(
+      *gold, *gate8, /*inputsDefined=*/true, /*allowRefinement=*/false));
+}
 
 }  // namespace syn

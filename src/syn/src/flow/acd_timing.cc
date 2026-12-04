@@ -2,9 +2,11 @@
 // Copyright (c) 2026, The OpenROAD Authors
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <limits>
+#include <span>
 #include <utility>
 
 #include "db_sta/dbNetwork.hh"
@@ -104,7 +106,10 @@ NodeArrivals outputArrival(const sta::LibertyPort* out_port,
   const sta::Pvt* pvt = corner->sdc()->operatingConditions(min_max);
   const sta::LibertyCell* cell = out_port->libertyCell();
 
-  std::vector<sta::LibertyPort*> in_ports;
+  constexpr size_t kInlinePorts = 16;
+  std::array<sta::LibertyPort*, kInlinePorts> inline_ports;
+  std::vector<sta::LibertyPort*> overflow_ports;
+  size_t num_in_ports = 0;
 
   {
     // Collect input ports
@@ -112,10 +117,23 @@ NodeArrivals outputArrival(const sta::LibertyPort* out_port,
     while (iterator.hasNext()) {
       sta::LibertyPort* p = iterator.next();
       if (p->direction()->isInput() && !p->isPwrGnd()) {
-        in_ports.push_back(p);
+        if (num_in_ports < kInlinePorts) {
+          inline_ports[num_in_ports++] = p;
+        } else {
+          if (overflow_ports.empty()) {
+            overflow_ports.assign(inline_ports.begin(), inline_ports.end());
+          }
+          overflow_ports.push_back(p);
+          num_in_ports++;
+        }
       }
     }
   }
+  const std::span<sta::LibertyPort* const> in_ports
+      = overflow_ports.empty()
+            ? std::span<sta::LibertyPort* const>(inline_ports.data(),
+                                                 num_in_ports)
+            : std::span<sta::LibertyPort* const>(overflow_ports);
 
   for (sta::TimingArcSet* arc_set : cell->timingArcSets()) {
     if (arc_set->to() == out_port && !arc_set->role()->isTimingCheck()) {

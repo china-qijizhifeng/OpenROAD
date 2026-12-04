@@ -171,4 +171,27 @@ TEST_F(AcdTest, StructureReassociatesWithTiming)
          "win";
 }
 
+TEST_F(AcdTest, EvaluateFunctionMatchesMultiOutput)
+{
+  // Verify flat port-table evaluateFunction on a 2-output network combining a
+  // synthesized gate cone and a direct PI passthrough.
+  acd::SynthesisProblem problem = makeAndOrChainProblem();
+  const acd::GateNetwork single = synthesizeFor(problem);
+
+  acd::GateNetwork multi = single;
+  multi.outs.push_back({true, 2});  // second output = PI variable 2
+
+  const acd::TruthTable tt = acd::evaluateFunction(multi);
+  ASSERT_EQ(tt.numOutputs(), 2);
+  ASSERT_EQ(tt.numVariables(), 5);
+  uint32_t out0 = 0;
+  for (int m = 0; m < (1 << 5); m++) {
+    if (tt.value(0, m)) {
+      out0 |= uint32_t{1} << m;
+    }
+    EXPECT_EQ(tt.value(1, m), ((m >> 2) & 1) != 0);
+  }
+  EXPECT_EQ(out0, kAndOrChain5);
+}
+
 }  // namespace syn

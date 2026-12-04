@@ -264,6 +264,57 @@ void buildIndex(sta::Network* network,
         });
     targets.erase(unique_range.begin(), targets.end());
   }
+
+  index.buildFastLookup();
+}
+
+void TargetIndex::buildFastLookup()
+{
+  flat_targets.clear();
+  for (auto& tbl : fast_tables) {
+    tbl.clear();
+  }
+
+  std::array<size_t, kCutMaximum + 1> arity_counts = {};
+  size_t total_targets = 0;
+  for (const auto& [key, targets] : classes) {
+    const int arity = key.first;
+    if (arity < 0 || arity > kCutMaximum || targets.empty()) {
+      continue;
+    }
+    arity_counts[arity]++;
+    total_targets += targets.size();
+  }
+
+  flat_targets.reserve(total_targets);
+  for (int a = 0; a <= kCutMaximum; a++) {
+    if (arity_counts[a] == 0) {
+      continue;
+    }
+    size_t cap = 8;
+    while (cap < arity_counts[a] * 2) {
+      cap <<= 1;
+    }
+    fast_tables[a].assign(cap, FastEntry{});
+  }
+
+  for (const auto& [key, targets] : classes) {
+    const int arity = key.first;
+    if (arity < 0 || arity > kCutMaximum || targets.empty()) {
+      continue;
+    }
+    const uint32_t offset = static_cast<uint32_t>(flat_targets.size());
+    const uint32_t count = static_cast<uint32_t>(targets.size());
+    flat_targets.insert(flat_targets.end(), targets.begin(), targets.end());
+
+    auto& tbl = fast_tables[arity];
+    const size_t mask = tbl.size() - 1;
+    size_t idx = hashTruth6(key.second) & mask;
+    while (tbl[idx].count != 0) {
+      idx = (idx + 1) & mask;
+    }
+    tbl[idx] = FastEntry{.repr = key.second, .offset = offset, .count = count};
+  }
 }
 
 }  // namespace syn::cm
