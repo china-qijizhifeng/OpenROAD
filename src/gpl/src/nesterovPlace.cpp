@@ -1582,9 +1582,10 @@ void NesterovPlace::updateNextIter(int iter)
   // For coefficient, using average regions' overflow
   updateWireLengthCoef(average_overflow_);
 
-  // Update divergence snapshot
+  // Update divergence snapshot (reuse HPWL computed in nb->updateNextIter).
   if (!npVars_.disableRevertIfDiverge) {
-    int64_t hpwl = nbc_->getHpwl();
+    int64_t hpwl = !nbVec_.empty() ? nbVec_.back()->getPrevHpwl()
+                                   : nbc_->getHpwl();
     hpwl_gauge_->Set(hpwl);
     if (hpwl < min_hpwl_ && average_overflow_unscaled_ <= 0.25) {
       min_hpwl_ = hpwl;

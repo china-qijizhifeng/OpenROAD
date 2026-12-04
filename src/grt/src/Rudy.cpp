@@ -3,6 +3,10 @@
 
 #include "grt/Rudy.h"
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #include <algorithm>
 #include <climits>
 #include <cstdint>
@@ -128,12 +132,60 @@ void Rudy::calculateRudy(std::optional<odb::PtrSet<odb::dbNet>*> selection)
 
   getResourceReductions();
 
+  std::vector<odb::dbNet*> nets;
   if (selection.has_value()) {
+    nets.reserve(selection.value()->size());
     for (auto net : *selection.value()) {
-      processNet(net);
+      if (!net->getSigType().isSupply()) {
+        nets.push_back(net);
+      }
     }
   } else {
-    for (auto net : block_->getNets()) {
+    auto block_nets = block_->getNets();
+    nets.reserve(block_nets.size());
+    for (auto net : block_nets) {
+      if (!net->getSigType().isSupply()) {
+        nets.push_back(net);
+      }
+    }
+  }
+
+  const size_t grid_size = static_cast<size_t>(tile_cnt_x_) * tile_cnt_y_;
+#ifdef _OPENMP
+  const int threads = std::max(1, omp_get_max_threads());
+#else
+  const int threads = 1;
+#endif
+  if (threads > 1 && nets.size() >= 256 && grid_size > 0) {
+    // Thread-local demand grids merged in deterministic thread order.
+    std::vector<std::vector<float>> local_demands(
+        threads, std::vector<float>(grid_size, 0.0f));
+#pragma omp parallel num_threads(threads)
+    {
+      const int tid = omp_get_thread_num();
+      float* demand_grid = local_demands[tid].data();
+#pragma omp for schedule(dynamic, 64)
+      for (size_t i = 0; i < nets.size(); ++i) {
+        const auto net_rect = nets[i]->getTermBBox();
+        visitNetTiles(net_rect, [demand_grid, this](int x, int y, float d) {
+          demand_grid[static_cast<size_t>(x) * tile_cnt_y_ + y] += d;
+        });
+      }
+    }
+    for (int x = 0; x < tile_cnt_x_; ++x) {
+      for (int y = 0; y < tile_cnt_y_; ++y) {
+        const size_t idx = static_cast<size_t>(x) * tile_cnt_y_ + y;
+        float sum = 0.0f;
+        for (int t = 0; t < threads; ++t) {
+          sum += local_demands[t][idx];
+        }
+        if (sum != 0.0f) {
+          getEditableTile(x, y).addDemand(sum);
+        }
+      }
+    }
+  } else {
+    for (auto net : nets) {
       processNet(net);
     }
   }
@@ -163,12 +215,26 @@ std::vector<std::pair<odb::dbNet*, float>> Rudy::getNetDemandInTiles(
     return net_demand;
   }
 
-  for (odb::dbNet* net : block_->getNets()) {
-    if (net->getSigType().isSupply()) {
-      continue;
+  auto block_nets = block_->getNets();
+  std::vector<odb::dbNet*> nets;
+  nets.reserve(block_nets.size());
+  for (odb::dbNet* net : block_nets) {
+    if (!net->getSigType().isSupply()) {
+      nets.push_back(net);
     }
+  }
+
+  std::vector<float> demands(nets.size(), 0.0f);
+#ifdef _OPENMP
+  const int threads = std::max(1, omp_get_max_threads());
+#else
+  const int threads = 1;
+#endif
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 64) \
+    if (threads > 1 && nets.size() >= 256)
+  for (size_t i = 0; i < nets.size(); ++i) {
     float demand = 0;
-    visitNetTiles(net->getTermBBox(),
+    visitNetTiles(nets[i]->getTermBBox(),
                   [&selected, &demand, this](int x, int y, float tile_demand) {
                     const size_t index
                         = static_cast<size_t>(x) * tile_cnt_y_ + y;
@@ -176,8 +242,11 @@ std::vector<std::pair<odb::dbNet*, float>> Rudy::getNetDemandInTiles(
                       demand += tile_demand;
                     }
                   });
-    if (demand > 0) {
-      net_demand.emplace_back(net, demand);
+    demands[i] = demand;
+  }
+  for (size_t i = 0; i < nets.size(); ++i) {
+    if (demands[i] > 0) {
+      net_demand.emplace_back(nets[i], demands[i]);
     }
   }
   return net_demand;

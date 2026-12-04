@@ -1316,6 +1316,7 @@ class NesterovBase
                       const PointColumns& curSLPSumGrads_);
 
   void updateNextIter(int iter);
+  int64_t getPrevHpwl() const { return prev_hpwl_; }
   void setTrueReprintIterHeader() { reprint_iter_header_ = true; }
   float getPhiCoef(float scaledDiffHpwl) const;
   float getStoredPhiCoef() const { return phiCoef_; }
