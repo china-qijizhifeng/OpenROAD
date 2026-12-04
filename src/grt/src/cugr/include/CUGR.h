@@ -229,6 +229,15 @@ class CUGR
   // net's routing tree from the segments and swaps the grid-graph demand
   // without scheduling a reroute. Returns false if the net must be rerouted.
   bool restoreNetRoute(odb::dbNet* db_net, const GRoute& route);
+  // Batch parallel adoption right after init(): builds routing trees and
+  // matches pin access points in parallel without reconstructing fresh GRNets,
+  // then commits GridGraph usage in deterministic net order.
+  void adoptInitialRoutes(const std::vector<odb::dbNet*>& nets,
+                          const std::vector<GRoute>& primary_routes,
+                          const std::vector<const GRoute*>& fallback_routes,
+                          int& from_wires,
+                          int& from_guides,
+                          int& failed);
 
   const std::vector<int>& getOriginalResources() const;
   void computeCongestionInformation();

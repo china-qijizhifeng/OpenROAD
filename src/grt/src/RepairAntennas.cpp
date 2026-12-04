@@ -84,7 +84,7 @@ bool RepairAntennas::checkAntennaViolations(
   arc_->makeNetWiresFromGuides(nets_to_repair);
   arc_->initAntennaRules();
   omp_set_num_threads(num_threads);
-#pragma omp parallel for schedule(dynamic)
+#pragma omp parallel for num_threads(num_threads) schedule(dynamic, 16)
   for (int i = 0; i < nets_to_repair.size(); i++) {
     odb::dbNet* db_net = nets_to_repair[i];
     checkNetViolations(db_net, diode_mterm, ratio_margin);
@@ -147,11 +147,11 @@ void RepairAntennas::destroyNetWires(
 void RepairAntennas::repairAntennas(odb::dbMTerm* diode_mterm)
 {
   int site_width = -1;
-  r_tree fixed_insts;
   odb::dbTech* tech = db_->getTech();
 
   illegal_diode_placement_count_ = 0;
   diode_insts_.clear();
+  buildRowIndex();
 
   auto rows = block_->getRows();
   for (odb::dbRow* db_row : rows) {
@@ -177,8 +177,13 @@ void RepairAntennas::repairAntennas(odb::dbMTerm* diode_mterm)
   }
   setDiodesAndGatesPlacementStatus(odb::dbPlacementStatus::FIRM);
   int fixed_inst_count = 0;
-  getFixedInstances(fixed_insts, fixed_inst_count);
-  getPlacementBlockages(fixed_insts, fixed_inst_count);
+  std::vector<value> fixed_values;
+  fixed_values.reserve(block_->getInsts().size()
+                       + block_->getBlockages().size());
+  getFixedInstances(fixed_values, fixed_inst_count);
+  getPlacementBlockages(fixed_values, fixed_inst_count);
+  // Bulk STR packing is significantly faster than incremental dynamic insert.
+  r_tree fixed_insts(fixed_values.begin(), fixed_values.end());
 
   bool repair_failures = false;
   for (auto const& net_violations : antenna_violations_) {
@@ -296,7 +301,24 @@ void RepairAntennas::insertDiode(odb::dbNet* net,
   fixed_inst_id++;
 }
 
-void RepairAntennas::getFixedInstances(r_tree& fixed_insts,
+void RepairAntennas::buildRowIndex()
+{
+  auto rows = block_->getRows();
+  row_index_.clear();
+  row_index_.reserve(rows.size());
+  max_row_height_ = 0;
+  for (odb::dbRow* row : rows) {
+    odb::Rect r = row->getBBox();
+    max_row_height_ = std::max(max_row_height_, r.dy());
+    row_index_.push_back(RowInfo{r, row->getOrient()});
+  }
+  std::ranges::stable_sort(
+      row_index_, [](const RowInfo& a, const RowInfo& b) {
+        return a.bbox.yMin() < b.bbox.yMin();
+      });
+}
+
+void RepairAntennas::getFixedInstances(std::vector<value>& fixed_values,
                                        int& fixed_inst_count)
 {
   for (odb::dbInst* inst : block_->getInsts()) {
@@ -306,14 +328,13 @@ void RepairAntennas::getFixedInstances(r_tree& fixed_insts,
       odb::dbBox* instBox = inst->getBBox();
       box b(point(instBox->xMin(), instBox->yMin()),
             point(instBox->xMax(), instBox->yMax()));
-      value v(b, fixed_inst_count);
-      fixed_insts.insert(v);
+      fixed_values.emplace_back(b, fixed_inst_count);
       fixed_inst_count++;
     }
   }
 }
 
-void RepairAntennas::getPlacementBlockages(r_tree& fixed_insts,
+void RepairAntennas::getPlacementBlockages(std::vector<value>& fixed_values,
                                            int& fixed_inst_count)
 {
   for (odb::dbBlockage* blockage : block_->getBlockages()) {
@@ -324,8 +345,7 @@ void RepairAntennas::getPlacementBlockages(r_tree& fixed_insts,
 
     box blockage_box(point(bbox.xMin(), bbox.yMin()),
                      point(bbox.xMax(), bbox.yMax()));
-    value blockage_value(blockage_box, fixed_inst_count);
-    fixed_insts.insert(blockage_value);
+    fixed_values.emplace_back(blockage_box, fixed_inst_count);
     fixed_inst_count++;
   }
 }
@@ -525,7 +545,22 @@ odb::Rect RepairAntennas::getInstRect(odb::dbInst* inst, odb::dbITerm* iterm)
 
 bool RepairAntennas::diodeInRow(odb::Rect diode_rect)
 {
-  int diode_height = diode_rect.dy();
+  const int diode_height = diode_rect.dy();
+  if (!row_index_.empty()) {
+    const int min_y = diode_rect.yMin() - max_row_height_;
+    auto it = std::lower_bound(
+        row_index_.begin(),
+        row_index_.end(),
+        min_y,
+        [](const RowInfo& r, int y) { return r.bbox.yMin() < y; });
+    for (; it != row_index_.end() && it->bbox.yMin() <= diode_rect.yMin();
+         ++it) {
+      if (it->bbox.contains(diode_rect) && diode_height == it->bbox.dy()) {
+        return true;
+      }
+    }
+    return false;
+  }
   for (odb::dbRow* row : block_->getRows()) {
     odb::Rect row_rect = row->getBBox();
     int row_height = row_rect.dy();
@@ -541,6 +576,20 @@ bool RepairAntennas::diodeInRow(odb::Rect diode_rect)
 odb::dbOrientType RepairAntennas::getRowOrient(const odb::Point& point)
 {
   odb::dbOrientType orient;
+  if (!row_index_.empty()) {
+    const int min_y = point.y() - max_row_height_;
+    auto it = std::lower_bound(
+        row_index_.begin(),
+        row_index_.end(),
+        min_y,
+        [](const RowInfo& r, int y) { return r.bbox.yMin() < y; });
+    for (; it != row_index_.end() && it->bbox.yMin() <= point.y(); ++it) {
+      if (it->bbox.overlaps(point)) {
+        orient = it->orient;
+      }
+    }
+    return orient;
+  }
   for (odb::dbRow* row : block_->getRows()) {
     odb::Rect row_rect = row->getBBox();
 

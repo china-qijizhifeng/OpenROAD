@@ -162,7 +162,8 @@ class AntennaChecker::Impl
                  odb::dbMTerm* diode_mterm,
                  float ratio_margin,
                  Violations& antenna_violations,
-                 NetCheck& net_check);
+                 NetCheck& net_check,
+                 NetGeometry* pre_geometry = nullptr);
   void saveGates(odb::dbNet* db_net,
                  LayerToGraphNodes& node_by_layer_map,
                  int node_count);
