@@ -765,16 +765,22 @@ class FlexGridGraph
   }
 
   // unsafe access, no idx check
-  void setSrc(frMIdx x, frMIdx y, frMIdx z) { srcs_[getIdx(x, y, z)] = true; }
+  void setSrc(frMIdx x, frMIdx y, frMIdx z)
+  {
+    srcs_[getIdx(x, y, z)] = srcEpoch_;
+  }
   void setSrc(const FlexMazeIdx& mi)
   {
-    srcs_[getIdx(mi.x(), mi.y(), mi.z())] = true;
+    srcs_[getIdx(mi.x(), mi.y(), mi.z())] = srcEpoch_;
   }
   // unsafe access, no idx check
-  void setDst(frMIdx x, frMIdx y, frMIdx z) { dsts_[getIdx(x, y, z)] = true; }
+  void setDst(frMIdx x, frMIdx y, frMIdx z)
+  {
+    dsts_[getIdx(x, y, z)] = dstEpoch_;
+  }
   void setDst(const FlexMazeIdx& mi)
   {
-    dsts_[getIdx(mi.x(), mi.y(), mi.z())] = true;
+    dsts_[getIdx(mi.x(), mi.y(), mi.z())] = dstEpoch_;
   }
   // unsafe access
   void setSVia(frMIdx x, frMIdx y, frMIdx z)
@@ -840,22 +846,16 @@ class FlexGridGraph
     nodes_[getIdx(x, y, z)].hasGridCostUp = true;
   }
   // unsafe access, no idx check
-  void resetSrc(frMIdx x, frMIdx y, frMIdx z)
-  {
-    srcs_[getIdx(x, y, z)] = false;
-  }
+  void resetSrc(frMIdx x, frMIdx y, frMIdx z) { srcs_[getIdx(x, y, z)] = 0; }
   void resetSrc(const FlexMazeIdx& mi)
   {
-    srcs_[getIdx(mi.x(), mi.y(), mi.z())] = false;
+    srcs_[getIdx(mi.x(), mi.y(), mi.z())] = 0;
   }
   // unsafe access, no idx check
-  void resetDst(frMIdx x, frMIdx y, frMIdx z)
-  {
-    dsts_[getIdx(x, y, z)] = false;
-  }
+  void resetDst(frMIdx x, frMIdx y, frMIdx z) { dsts_[getIdx(x, y, z)] = 0; }
   void resetDst(const FlexMazeIdx& mi)
   {
-    dsts_[getIdx(mi.x(), mi.y(), mi.z())] = false;
+    dsts_[getIdx(mi.x(), mi.y(), mi.z())] = 0;
   }
   void resetGridCost(frMIdx x, frMIdx y, frMIdx z, frDirEnum dir)
   {
@@ -1010,14 +1010,17 @@ class FlexGridGraph
   // wrong-way edge can exceed what a 32-bit path can hold.
   template <bool kWatermark>
   frCost getNextPathCostImpl(const FlexWavefrontGrid& currGrid,
-                             const frDirEnum& dir,
+                             frDirEnum dir,
+                             frMIdx currIdx,
+                             frMIdx dstIdx,
+                             frCoord edgeLength,
                              bool route_with_jumpers) const;
   template <bool kWatermark>
-  frCost getCostsImpl(frMIdx gridX,
-                      frMIdx gridY,
-                      frMIdx gridZ,
+  frCost getCostsImpl(frMIdx gridZ,
                       frDirEnum dir,
-                      frLayer* layer,
+                      frMIdx currIdx,
+                      frMIdx dstIdx,
+                      frCoord edgeLength,
                       bool considerNDR,
                       bool route_with_jumpers) const;
 
@@ -1068,22 +1071,34 @@ class FlexGridGraph
   {
     nodes_.clear();
     nodes_.shrink_to_fit();
+    prevDirs_.clear();
+    prevDirs_.shrink_to_fit();
     srcs_.clear();
     srcs_.shrink_to_fit();
     dsts_.clear();
     dsts_.shrink_to_fit();
     guides_.clear();
     guides_.shrink_to_fit();
+    prevDirEpoch_ = 1;
+    srcEpoch_ = 1;
+    dstEpoch_ = 1;
     xCoords_.clear();
     xCoords_.shrink_to_fit();
     yCoords_.clear();
     yCoords_.shrink_to_fit();
     zHeights_.clear();
     zHeights_.shrink_to_fit();
+    zBase_.clear();
+    zBase_.shrink_to_fit();
+    xStride_.clear();
+    xStride_.shrink_to_fit();
+    yStride_.clear();
+    yStride_.shrink_to_fit();
+    zLayers_.clear();
+    zLayers_.shrink_to_fit();
+    zBlockCost_.clear();
+    zBlockCost_.shrink_to_fit();
     layerRouteDirections_.clear();
-    yCoords_.shrink_to_fit();
-    yCoords_.clear();
-    yCoords_.shrink_to_fit();
     wavefront_.cleanup();
     wavefront_.fit();
   }
@@ -1188,14 +1203,22 @@ class FlexGridGraph
   frVector<Node> nodes_;
   uint64_t probe_searches_ = 0;
   uint64_t probe_pops_ = 0;
-  std::vector<bool> prevDirs_;
-  std::vector<bool> srcs_;
-  std::vector<bool> dsts_;
-  std::vector<bool> guides_;
+  std::vector<uint16_t> prevDirs_;
+  std::vector<uint16_t> srcs_;
+  std::vector<uint16_t> dsts_;
+  std::vector<uint8_t> guides_;
+  uint16_t prevDirEpoch_ = 1;
+  uint16_t srcEpoch_ = 1;
+  uint16_t dstEpoch_ = 1;
   frVector<frCoord> xCoords_;
   frVector<frCoord> yCoords_;
   frVector<frLayerNum> zCoords_;
   frVector<frCoord> zHeights_;  // accumulated Z diff
+  frVector<frMIdx> zBase_;
+  frVector<frMIdx> xStride_;
+  frVector<frMIdx> yStride_;
+  frVector<frLayer*> zLayers_;
+  frVector<uint64_t> zBlockCost_;
   std::vector<odb::dbTechLayerDir> layerRouteDirections_;
   odb::Rect dieBox_;
   frUInt4 ggDRCCost_ = 0;
@@ -1222,54 +1245,51 @@ class FlexGridGraph
   void printExpansion(const FlexWavefrontGrid& currGrid,
                       const std::string& keyword);
   // unsafe access, no idx check
+  void setPrevAstarNodeDirIdx(frMIdx idx, frDirEnum dir)
+  {
+    prevDirs_[idx]
+        = static_cast<uint16_t>((prevDirEpoch_ << 3) | static_cast<uint16_t>(dir));
+  }
   void setPrevAstarNodeDir(frMIdx x, frMIdx y, frMIdx z, frDirEnum dir)
   {
-    auto baseIdx = static_cast<std::size_t>(getIdx(x, y, z)) * 3;
-    prevDirs_[baseIdx] = ((uint16_t) dir >> 2) & 1;
-    prevDirs_[baseIdx + 1] = ((uint16_t) dir >> 1) & 1;
-    prevDirs_[baseIdx + 2] = ((uint16_t) dir) & 1;
+    setPrevAstarNodeDirIdx(getIdx(x, y, z), dir);
   }
 
   // unsafe access, no check
+  frDirEnum getPrevAstarNodeDirIdx(frMIdx idx) const
+  {
+    const uint16_t entry = prevDirs_[idx];
+    return (entry >> 3) == prevDirEpoch_
+               ? static_cast<frDirEnum>(entry & 0x7u)
+               : frDirEnum::UNKNOWN;
+  }
   frDirEnum getPrevAstarNodeDir(const FlexMazeIdx& idx) const
   {
-    auto baseIdx
-        = static_cast<std::size_t>(getIdx(idx.x(), idx.y(), idx.z())) * 3;
-    return (frDirEnum) (((uint16_t) (prevDirs_[baseIdx]) << 2)
-                        + ((uint16_t) (prevDirs_[baseIdx + 1]) << 1)
-                        + ((uint16_t) (prevDirs_[baseIdx + 2]) << 0));
+    return getPrevAstarNodeDirIdx(getIdx(idx.x(), idx.y(), idx.z()));
   }
 
   // unsafe access, no check
+  bool isSrcIdx(frMIdx idx) const { return srcs_[idx] == srcEpoch_; }
   bool isSrc(frMIdx x, frMIdx y, frMIdx z) const
   {
-    return srcs_[getIdx(x, y, z)];
+    return srcs_[getIdx(x, y, z)] == srcEpoch_;
   }
   // unsafe access, no check
+  bool isDstIdx(frMIdx idx) const { return dsts_[idx] == dstEpoch_; }
   bool isDst(frMIdx x, frMIdx y, frMIdx z) const
   {
-    return dsts_[getIdx(x, y, z)];
+    return dsts_[getIdx(x, y, z)] == dstEpoch_;
   }
   bool isDst(frMIdx x, frMIdx y, frMIdx z, frDirEnum dir) const
   {
     getNextGrid(x, y, z, dir);
-    bool b = dsts_[getIdx(x, y, z)];
-    getPrevGrid(x, y, z, dir);
-    return b;
+    return dsts_[getIdx(x, y, z)] == dstEpoch_;
   }
 
   // internal getters
   frMIdx getIdx(frMIdx xIdx, frMIdx yIdx, frMIdx zIdx) const
   {
-    auto xSize = xCoords_.size();
-    auto ySize = yCoords_.size();
-
-    frMIdx zDirModifier = (getZDir(zIdx) == odb::dbTechLayerDir::HORIZONTAL)
-                              ? (xIdx + yIdx * xSize)
-                              : (yIdx + xIdx * ySize);
-    frMIdx partialCoordinates = zIdx * xSize * ySize;
-
-    return zDirModifier + partialCoordinates;
+    return zBase_[zIdx] + xIdx * xStride_[zIdx] + yIdx * yStride_[zIdx];
   }
 
   frUInt4 addToByte(frUInt4 augend, frUInt4 summand)
@@ -1376,31 +1396,63 @@ class FlexGridGraph
                  const frLayerDirMap& zMap,
                  const odb::Rect& bbox,
                  bool initDR);
-  frCost getEstCost(const FlexMazeIdx& src,
-                    const FlexMazeIdx& dstMazeIdx1,
-                    const FlexMazeIdx& dstMazeIdx2,
-                    const frDirEnum& dir) const;
+  struct SearchDstInfo
+  {
+    frCoord dstX1 = 0;
+    frCoord dstY1 = 0;
+    frCoord dstX2 = 0;
+    frCoord dstY2 = 0;
+    frCoord dstZHeight1 = 0;
+    frCoord dstZHeight2 = 0;
+    frMIdx dstZ = -1;
+    bool checkForbiddenH = false;
+    bool checkForbiddenV = false;
+    bool belowBottom = false;
+    bool aboveTop = false;
+    frCost forbiddenCostMult = 0;
+  };
+  SearchDstInfo makeSearchDstInfo(const FlexMazeIdx& dstMazeIdx1,
+                                  const FlexMazeIdx& dstMazeIdx2) const;
+  frCost getEstCost(frMIdx nextX,
+                    frMIdx nextY,
+                    frMIdx nextZ,
+                    const SearchDstInfo& dstInfo,
+                    frDirEnum dir,
+                    frCoord edgeLength) const;
   frCost getNextPathCost(const FlexWavefrontGrid& currGrid,
-                         const frDirEnum& dir,
+                         frDirEnum dir,
+                         frMIdx currIdx,
+                         frMIdx dstIdx,
+                         frCoord edgeLength,
                          bool route_with_jumpers) const;
-  frDirEnum getLastDir(const std::bitset<WAVEFRONTBITSIZE>& buffer) const;
+  frDirEnum getLastDir(uint8_t buffer) const;
   void traceBackPath(const FlexWavefrontGrid& currGrid,
                      std::vector<FlexMazeIdx>& path,
                      std::vector<FlexMazeIdx>& root,
                      FlexMazeIdx& ccMazeIdx1,
                      FlexMazeIdx& ccMazeIdx2) const;
   void expandWavefront(FlexWavefrontGrid& currGrid,
-                       const FlexMazeIdx& dstMazeIdx1,
-                       const FlexMazeIdx& dstMazeIdx2,
+                       frMIdx currIdx,
+                       const SearchDstInfo& dstInfo,
                        const odb::Point& centerPt,
                        bool route_with_jumpers);
-  bool isExpandable(const FlexWavefrontGrid& currGrid, frDirEnum dir) const;
+  bool isExpandable(const FlexWavefrontGrid& currGrid,
+                    frMIdx currIdx,
+                    frDirEnum dir,
+                    frMIdx& nextX,
+                    frMIdx& nextY,
+                    frMIdx& nextZ,
+                    frMIdx& nextIdx) const;
   FlexMazeIdx getTailIdx(const FlexMazeIdx& currIdx,
                          const FlexWavefrontGrid& currGrid) const;
   void expand(FlexWavefrontGrid& currGrid,
-              const frDirEnum& dir,
-              const FlexMazeIdx& dstMazeIdx1,
-              const FlexMazeIdx& dstMazeIdx2,
+              frMIdx currIdx,
+              frDirEnum dir,
+              frMIdx nextX,
+              frMIdx nextY,
+              frMIdx nextZ,
+              frMIdx nextIdx,
+              const SearchDstInfo& dstInfo,
               const odb::Point& centerPt,
               bool route_with_jumpers);
   bool hasAlignedUpDefTrack(

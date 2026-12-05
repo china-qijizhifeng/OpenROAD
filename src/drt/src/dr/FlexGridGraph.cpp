@@ -90,22 +90,33 @@ void FlexGridGraph::initGrids(const frLayerCoordTrackPatternMap& xMap,
   getDim(xDim, yDim, zDim);
   const int capacity = xDim * yDim * zDim;
 
+  zBase_.resize(zDim);
+  xStride_.resize(zDim);
+  yStride_.resize(zDim);
+  zLayers_.resize(zDim);
+  zBlockCost_.resize(zDim);
+  const frMIdx planeSize = xDim * yDim;
+  for (frMIdx z = 0; z < zDim; ++z) {
+    zBase_[z] = z * planeSize;
+    const bool isHorz
+        = (layerRouteDirections_[z] == odb::dbTechLayerDir::HORIZONTAL);
+    xStride_[z] = isHorz ? 1 : yDim;
+    yStride_[z] = isHorz ? xDim : 1;
+    frLayer* layer = getTech()->getLayer(zCoords_[z]);
+    zLayers_[z] = layer;
+    zBlockCost_[z]
+        = uint64_t{router_cfg_->BLOCKCOST} * layer->getMinWidth() * 20;
+  }
+
   nodes_.clear();
   nodes_.resize(capacity, Node());
-  // new
-  prevDirs_.clear();
-  srcs_.clear();
-  dsts_.clear();
-
-  prevDirs_.resize(static_cast<std::size_t>(capacity) * 3, false);
-  srcs_.resize(capacity, false);
-  dsts_.resize(capacity, false);
-  guides_.clear();
-  if (followGuide) {
-    guides_.resize(capacity, false);
-  } else {
-    guides_.resize(capacity, true);
-  }
+  prevDirs_.assign(capacity, 0);
+  srcs_.assign(capacity, 0);
+  dsts_.assign(capacity, 0);
+  prevDirEpoch_ = 1;
+  srcEpoch_ = 1;
+  dstEpoch_ = 1;
+  guides_.assign(capacity, followGuide ? uint8_t{0} : uint8_t{1});
 }
 
 bool FlexGridGraph::outOfDieVia(frMIdx x,
@@ -587,17 +598,32 @@ void FlexGridGraph::resetStatus()
 
 void FlexGridGraph::resetSrc()
 {
-  srcs_.assign(srcs_.size(), false);
+  if (srcEpoch_ == 0xFFFFu) {
+    std::fill(srcs_.begin(), srcs_.end(), uint16_t{0});
+    srcEpoch_ = 1;
+  } else {
+    ++srcEpoch_;
+  }
 }
 
 void FlexGridGraph::resetDst()
 {
-  dsts_.assign(dsts_.size(), false);
+  if (dstEpoch_ == 0xFFFFu) {
+    std::fill(dsts_.begin(), dsts_.end(), uint16_t{0});
+    dstEpoch_ = 1;
+  } else {
+    ++dstEpoch_;
+  }
 }
 
 void FlexGridGraph::resetPrevNodeDir()
 {
-  prevDirs_.assign(prevDirs_.size(), false);
+  if (prevDirEpoch_ == 0x1FFFu) {
+    std::fill(prevDirs_.begin(), prevDirs_.end(), uint16_t{0});
+    prevDirEpoch_ = 1;
+  } else {
+    ++prevDirEpoch_;
+  }
 }
 
 // print the grid graph with edge and vertex for debug purpose
