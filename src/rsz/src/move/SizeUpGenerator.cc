@@ -298,6 +298,12 @@ sta::LibertyCell* SizeUpGenerator::upsizeCell(sta::LibertyPort* in_port,
         = swappable_drvr->driveResistance(sta::RiseFall::rise(), min_max);
     const float swappable_drive_r_fall
         = swappable_drvr->driveResistance(sta::RiseFall::fall(), min_max);
+    // Eligibility (upstream): stronger-or-equal drive on both edges before
+    // paying for Liberty gateDelay table lookups.
+    if (swappable_drive_r_rise > drive_r_rise
+        || swappable_drive_r_fall > drive_r_fall) {
+      continue;
+    }
     const float swappable_in_cap
         = in_rf != nullptr ? swappable_input->capacitance(in_rf, min_max)
                            : swappable_input->capacitance();
@@ -307,9 +313,7 @@ sta::LibertyCell* SizeUpGenerator::upsizeCell(sta::LibertyPort* in_port,
                      swappable_drvr, drvr_rf, load_cap, scene, min_max)
                : resizer_.gateDelay(swappable_drvr, load_cap, scene, min_max))
           + prev_drive * swappable_in_cap;
-    // Eligibility (upstream): stronger-or-equal drive on both edges and faster.
-    if (swappable_drive_r_rise > drive_r_rise
-        || swappable_drive_r_fall > drive_r_fall || swappable_delay >= delay) {
+    if (swappable_delay >= delay) {
       continue;
     }
     // Selection: best delay-gain per unit power among eligible candidates.

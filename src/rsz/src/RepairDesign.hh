@@ -3,8 +3,11 @@
 
 #pragma once
 
+#include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <unordered_set>
 #include <vector>
 
@@ -288,6 +291,10 @@ class RepairDesign : sta::dbStaState
   std::shared_ptr<ResizerObserver> graphics_;
 
   float r_strongest_buffer_ = 0;
+
+  using SlewLoadCapKey
+      = std::tuple<const sta::LibertyPort*, const sta::Scene*, uint64_t>;
+  std::map<SlewLoadCapKey, double> slew_load_cap_cache_;
 
   static constexpr int min_print_interval_ = 10;
   static constexpr int max_print_interval_ = 1000;

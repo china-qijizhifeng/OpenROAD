@@ -4,6 +4,7 @@
 #include "RepairDesign.hh"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -91,6 +92,7 @@ void RepairDesign::init()
     r_strongest_buffer_ = std::min(r_strongest_buffer_,
                                    resizer_->bufferDriveResistance(buffer));
   }
+  slew_load_cap_cache_.clear();
 }
 
 bool RepairDesign::rerouteEnabled() const
@@ -1484,8 +1486,14 @@ double RepairDesign::findSlewLoadCap(sta::LibertyPort* drvr_port,
                                      double slew,
                                      const sta::Scene* corner)
 {
+  const SlewLoadCapKey key{drvr_port, corner, std::bit_cast<uint64_t>(slew)};
+  if (auto it = slew_load_cap_cache_.find(key);
+      it != slew_load_cap_cache_.end()) {
+    return it->second;
+  }
   double drvr_res = drvr_port->driveResistance();
   if (drvr_res == 0.0) {
+    slew_load_cap_cache_.emplace(key, sta::INF);
     return sta::INF;
   }
   // cap1 lower bound
@@ -1511,6 +1519,7 @@ double RepairDesign::findSlewLoadCap(sta::LibertyPort* drvr_port,
       }
     }
   }
+  slew_load_cap_cache_.emplace(key, cap1);
   return cap1;
 }
 

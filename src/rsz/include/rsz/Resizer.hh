@@ -1048,6 +1048,8 @@ class Resizer : public sta::dbStaState, public sta::dbNetworkObserver
   void journalRestore();
   void journalMakeBuffer(sta::Instance* buffer);
   void initForJournalRestore();
+  void pushJournalArea();
+  void popJournalArea(bool restore);
   // An ECO undo skips the incremental area updates of the undone edits.
   void recountDesignAreaAfterUndo();
   void updateParasiticsAndTiming();
@@ -1096,6 +1098,7 @@ class Resizer : public sta::dbStaState, public sta::dbNetworkObserver
   bool core_exists_ = false;
 
   double design_area_ = 0.0;
+  std::vector<double> journal_area_stack_;
   const sta::MinMax* min_ = sta::MinMax::min();
   const sta::MinMax* max_ = sta::MinMax::max();
   sta::LibertyCellSeq buffer_cells_;
@@ -1116,6 +1119,8 @@ class Resizer : public sta::dbStaState, public sta::dbNetworkObserver
   // ...
   std::unordered_map<sta::LibertyCell*, sta::LibertyCellSeq>
       vt_equiv_cells_cache_;
+  std::unordered_map<const sta::LibertyCell*, sta::LibertyCell*>
+      better_rf_vt_cell_cache_;
 
   std::unique_ptr<CellTargetLoadMap> target_load_map_;
   sta::VertexSeq level_drvr_vertices_;

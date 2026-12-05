@@ -464,6 +464,8 @@ class Rebuffer : public sta::dbStaState
   float drvr_pin_max_slew_ = 0.0f;
   float drvr_load_high_water_mark_ = 0.0f;
   const sta::Scene* corner_ = nullptr;
+  double wire_signal_res_ = 0.0;
+  double wire_signal_cap_ = 0.0;
   sta::LibertyPort* drvr_port_ = nullptr;
   sta::Path* arrival_paths_[sta::RiseFall::index_count] = {nullptr};
 

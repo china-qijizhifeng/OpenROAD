@@ -82,17 +82,18 @@ class SteinerTree
   void validatePoint(SteinerPt pt) const;
 
   void populateSides();
+  void populateSides() const;
   void populateSides(SteinerPt from,
                      SteinerPt to,
                      const std::vector<SteinerPt>& adj1,
                      const std::vector<SteinerPt>& adj2,
-                     const std::vector<SteinerPt>& adj3);
+                     const std::vector<SteinerPt>& adj3) const;
   void populateSides(SteinerPt from,
                      SteinerPt to,
                      SteinerPt adj,
                      const std::vector<SteinerPt>& adj1,
                      const std::vector<SteinerPt>& adj2,
-                     const std::vector<SteinerPt>& adj3);
+                     const std::vector<SteinerPt>& adj3) const;
 
   // "Accessors" for SteinerPts.
   std::string name(SteinerPt pt, const sta::Network* network);
@@ -114,8 +115,9 @@ class SteinerTree
   int drvr_steiner_pt_ = 0;      // index into tree_.branch
   std::vector<PinLoc> pinlocs_;  // Initial input
   LocPinMap loc_pin_map_;        // location -> pins map
-  std::vector<SteinerPt> left_;
-  std::vector<SteinerPt> right_;
+  mutable bool sides_populated_ = false;
+  mutable std::vector<SteinerPt> left_;
+  mutable std::vector<SteinerPt> right_;
   std::vector<const sta::Pin*> point_pin_array_;
   utl::Logger* logger_;
 };

@@ -1594,33 +1594,77 @@ void EstimateParasitics::estimateWireParasiticSteiner(
       const int branch_count = tree->branchCount();
       int max_node_index = tree->getMaxIndex();
       size_t resistor_id = 1;
+      const double h_cap = is_clk ? wireClkHCapacitance(corner)
+                                  : wireSignalHCapacitance(corner);
+      const double v_cap = is_clk ? wireClkVCapacitance(corner)
+                                  : wireSignalVCapacitance(corner);
+      const double h_res = is_clk ? wireClkHResistance(corner)
+                                  : wireSignalHResistance(corner);
+      const double v_res = is_clk ? wireClkVResistance(corner)
+                                  : wireSignalVResistance(corner);
+      const double zero_cap = is_clk ? wireClkCapacitance(corner)
+                                     : wireSignalCapacitance(corner);
+      const double zero_res = is_clk ? wireClkResistance(corner)
+                                     : wireSignalResistance(corner);
+      float ndr_ratio = 1.0f;
+      if (odb::dbTechNonDefaultRule* ndr
+          = db_network_->staToDb(net)->getNonDefaultRule()) {
+        std::vector<odb::dbTechLayerRule*> layer_rules;
+        ndr->getLayerRules(layer_rules);
+        ndr_ratio = (float) layer_rules.at(0)->getWidth()
+                    / layer_rules.at(0)->getLayer()->getWidth();
+      }
+      const auto& layers = resolveWireRC(is_clk ? &WireRC::clk_layers
+                                                : &WireRC::signal_layers);
+      odb::dbTechLayer* tree_layer = layers.empty() ? nullptr : layers[0];
+      const double avg_cut_res
+          = (tree_layer != nullptr && !layer_res_.empty())
+                ? 0.0
+                : std::max(computeAverageCutResistance(corner), 1.0e-3);
+
+      auto connect_pins = [&](sta::ParasiticNode* node, SteinerPt pt) {
+        const sta::PinSeq* pins = tree->pins(pt);
+        if (!pins) {
+          return;
+        }
+        for (const sta::Pin* pin : *pins) {
+          sta::ParasiticNode* pin_node
+              = parasitics->ensureParasiticNode(parasitic, pin, network_);
+          if (connected_pins.insert(pin).second) {
+            if (tree_layer != nullptr && !layer_res_.empty()) {
+              odb::dbTechLayer* pin_layer = getPinLayer(pin);
+              insertViaResistances(pin_layer,
+                                   tree_layer,
+                                   parasitics,
+                                   parasitic,
+                                   pin_node,
+                                   node,
+                                   resistor_id,
+                                   corner,
+                                   net,
+                                   max_node_index);
+            } else {
+              parasitics->makeResistor(
+                  parasitic, resistor_id++, avg_cut_res, node, pin_node);
+            }
+          }
+        }
+      };
+
       for (int i = 0; i < branch_count; i++) {
         odb::Point pt1, pt2;
         SteinerPt steiner_pt1, steiner_pt2;
         int wire_length_dbu;
         tree->branch(i, pt1, steiner_pt1, pt2, steiner_pt2, wire_length_dbu);
         if (wire_length_dbu) {
-          double dx = dbuToMeters(abs(pt1.x() - pt2.x()))
-                      / dbuToMeters(wire_length_dbu);
-          double dy = dbuToMeters(abs(pt1.y() - pt2.y()))
-                      / dbuToMeters(wire_length_dbu);
-
-          if (is_clk) {
-            wire_cap = dx * wireClkHCapacitance(corner)
-                       + dy * wireClkVCapacitance(corner);
-            wire_res = dx * wireClkHResistance(corner)
-                       + dy * wireClkVResistance(corner);
-          } else {
-            wire_cap = dx * wireSignalHCapacitance(corner)
-                       + dy * wireSignalVCapacitance(corner);
-            wire_res = dx * wireSignalHResistance(corner)
-                       + dy * wireSignalVResistance(corner);
-          }
+          const double inv_len = 1.0 / static_cast<double>(wire_length_dbu);
+          const double dx = std::abs(pt1.x() - pt2.x()) * inv_len;
+          const double dy = std::abs(pt1.y() - pt2.y()) * inv_len;
+          wire_cap = dx * h_cap + dy * v_cap;
+          wire_res = dx * h_res + dy * v_res;
         } else {
-          wire_cap = is_clk ? wireClkCapacitance(corner)
-                            : wireSignalCapacitance(corner);
-          wire_res = is_clk ? wireClkResistance(corner)
-                            : wireSignalResistance(corner);
+          wire_cap = zero_cap;
+          wire_res = zero_res;
         }
         sta::ParasiticNode* n1 = parasitics->ensureParasiticNode(
             parasitic, net, steiner_pt1, network_);
@@ -1632,18 +1676,7 @@ void EstimateParasitics::estimateWireParasiticSteiner(
         } else {
           double length = dbuToMeters(wire_length_dbu);
           double cap = length * wire_cap;
-          double res = length * wire_res;
-
-          // Reduce resistance if the net has NDR with increased width
-          odb::dbTechNonDefaultRule* ndr
-              = db_network_->staToDb(net)->getNonDefaultRule();
-          if (ndr) {
-            std::vector<odb::dbTechLayerRule*> layer_rules;
-            ndr->getLayerRules(layer_rules);
-            float ratio = (float) layer_rules.at(0)->getWidth()
-                          / layer_rules.at(0)->getLayer()->getWidth();
-            res /= ratio;
-          }
+          double res = length * wire_res / ndr_ratio;
 
           // Make pi model for the wire.
           debugPrint(logger_,
@@ -1661,28 +1694,8 @@ void EstimateParasitics::estimateWireParasiticSteiner(
           parasitics->makeResistor(parasitic, resistor_id++, res, n1, n2);
           parasitics->incrCap(n2, cap / 2.0);
         }
-        parasiticNodeConnectPins(parasitics,
-                                 parasitic,
-                                 n1,
-                                 tree,
-                                 steiner_pt1,
-                                 resistor_id,
-                                 corner,
-                                 connected_pins,
-                                 net,
-                                 max_node_index,
-                                 is_clk);
-        parasiticNodeConnectPins(parasitics,
-                                 parasitic,
-                                 n2,
-                                 tree,
-                                 steiner_pt2,
-                                 resistor_id,
-                                 corner,
-                                 connected_pins,
-                                 net,
-                                 max_node_index,
-                                 is_clk);
+        connect_pins(n1, steiner_pt1);
+        connect_pins(n2, steiner_pt2);
       }
       if (spef_writer) {
         spef_writer->writeNet(corner, net, parasitic, parasitics);
@@ -2201,7 +2214,6 @@ SteinerTree* EstimateParasitics::makeSteinerTree(
     }
     stt::Tree ftree = stt_builder_->makeSteinerTree(x, y, drvr_idx);
     tree->setTree(ftree);
-    tree->populateSides();
     return tree;
   }
   delete tree;
