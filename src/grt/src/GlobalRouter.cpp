@@ -1045,6 +1045,17 @@ int GlobalRouter::repairAntennas(odb::dbMTerm* diode_mterm,
     std::vector<odb::dbNet*> nets_with_jumpers;
     if (!diode_only && repair_antennas_->hasNewViolations()
         && !haveDetailedRoutes(nets_to_repair)) {
+      // Only nets that currently violate or are moved by jumper/overflow
+      // updates can violate after jumper insertion; skip rechecking clean nets.
+      std::vector<odb::dbNet*> recheck_nets;
+      std::unordered_set<odb::dbNet*> recheck_seen;
+      const auto& prev_violations = repair_antennas_->getAntennaViolations();
+      recheck_nets.reserve(prev_violations.size());
+      for (const auto& [db_net, vios] : prev_violations) {
+        if (recheck_seen.insert(db_net).second) {
+          recheck_nets.push_back(db_net);
+        }
+      }
       // Run jumper insertion and clean
       repair_antennas_->jumperInsertion(routes_,
                                         grid_->getTileSize(),
@@ -1054,20 +1065,29 @@ int GlobalRouter::repairAntennas(odb::dbMTerm* diode_mterm,
 
       // Save guides first so the flush below cannot revert accepted jumpers.
       saveGuides(nets_with_jumpers);
+      for (odb::dbNet* db_net : nets_with_jumpers) {
+        if (recheck_seen.insert(db_net).second) {
+          recheck_nets.push_back(db_net);
+        }
+      }
       // Flush reroutes queued by failed re-adoptions; no IncrementalGRoute
       // scope exists here, so report congestion directly.
       if (use_cugr_ && !dirty_nets_.empty()) {
         std::vector<odb::dbNet*> moved;
         for (Net* net : updateDirtyRoutes(/*save_guides=*/true)) {
-          moved.push_back(net->getDbNet());
+          odb::dbNet* db_net = net->getDbNet();
+          moved.push_back(db_net);
+          if (recheck_seen.insert(db_net).second) {
+            recheck_nets.push_back(db_net);
+          }
         }
         add_moved_nets(moved);
         reportIncrementalCongestion();
       }
-      // run again antenna checker
+      // run again antenna checker on only violating/modified nets
       violations
           = repair_antennas_->checkAntennaViolations(routes_,
-                                                     nets_to_repair,
+                                                     recheck_nets,
                                                      getMaxRoutingLayer(),
                                                      diode_mterm,
                                                      ratio_margin,
@@ -1086,14 +1106,26 @@ int GlobalRouter::repairAntennas(odb::dbMTerm* diode_mterm,
       // moved nets if that restore falls back to incremental routing.
       if (use_cugr_ && !dirty_nets_.empty()) {
         std::vector<odb::dbNet*> moved;
+        std::vector<odb::dbNet*> recheck_nets;
+        std::unordered_set<odb::dbNet*> recheck_seen;
+        for (const auto& [db_net, vios] :
+             repair_antennas_->getAntennaViolations()) {
+          if (recheck_seen.insert(db_net).second) {
+            recheck_nets.push_back(db_net);
+          }
+        }
         for (Net* net : updateDirtyRoutes(/*save_guides=*/true)) {
-          moved.push_back(net->getDbNet());
+          odb::dbNet* db_net = net->getDbNet();
+          moved.push_back(db_net);
+          if (recheck_seen.insert(db_net).second) {
+            recheck_nets.push_back(db_net);
+          }
         }
         add_moved_nets(moved);
         reportIncrementalCongestion();
         violations
             = repair_antennas_->checkAntennaViolations(routes_,
-                                                       nets_to_repair,
+                                                       recheck_nets,
                                                        getMaxRoutingLayer(),
                                                        diode_mterm,
                                                        ratio_margin,
@@ -2273,15 +2305,23 @@ void GlobalRouter::findRoutingCugr(std::vector<Net*>& nets, bool incremental)
       }
     }
   }
-  for (Net* net : nets) {
+  const int num_nets = static_cast<int>(nets.size());
+  std::vector<GRoute> net_routes(num_nets);
+  const int threads = std::max(1, num_threads_);
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 64) \
+    if (threads > 1 && num_nets >= 256)
+  for (int i = 0; i < num_nets; ++i) {
+    net_routes[i] = cugr_->getNetRoute(nets[i]->getDbNet());
+  }
+  for (int i = 0; i < num_nets; ++i) {
+    Net* net = nets[i];
     odb::dbNet* db_net = net->getDbNet();
-    GRoute route = cugr_->getNetRoute(db_net);
-    if (route.empty()) {
+    if (net_routes[i].empty()) {
       // CUGR exports nothing for local and < 2-pin nets; drop stale
       // entries and let addRemainingGuides rebuild the local ones.
       routes_.erase(db_net);
     } else {
-      routes_[db_net] = std::move(route);
+      routes_[db_net] = std::move(net_routes[i]);
     }
     updatePinAccessPoints(net, db_net);
     updateInitialSteinerWirelength(net);

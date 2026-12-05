@@ -1,5 +1,7 @@
 #include "Design.h"
 
+#include <omp.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -90,29 +92,44 @@ void Design::readLayers()
 
 void Design::readNetlist()
 {
-  int net_index = 0;
-  for (odb::dbNet* db_net : block_->getNets()) {
+  std::vector<odb::dbNet*> raw_nets;
+  auto block_nets = block_->getNets();
+  raw_nets.reserve(block_nets.size());
+  for (odb::dbNet* db_net : block_nets) {
     if (db_net->isSpecial() || db_net->getSigType().isSupply()
         || !db_net->getSWires().empty() || db_net->isConnectedByAbutment()) {
       continue;
     }
+    raw_nets.push_back(db_net);
+  }
 
-    auto pins = makeNetPins(db_net);
-    if (pins.size() < 2) {
+  const int n = static_cast<int>(raw_nets.size());
+  std::vector<std::vector<CUGRPin>> all_pins(n);
+  const int threads = std::max(1, omp_get_max_threads());
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 64) \
+    if (threads > 1 && n >= 256)
+  for (int i = 0; i < n; ++i) {
+    all_pins[i] = makeNetPins(raw_nets[i]);
+  }
+
+  const int min_clk_layer = block_->getMinLayerForClock();
+  const int max_clk_layer = block_->getMaxLayerForClock();
+  nets_.reserve(n);
+  int net_index = 0;
+  for (int i = 0; i < n; ++i) {
+    if (all_pins[i].size() < 2) {
       continue;
     }
-
+    odb::dbNet* db_net = raw_nets[i];
     LayerRange layer_range = {.min_layer = min_routing_layer_ - 1,
                               .max_layer = max_routing_layer_ - 1};
-    const int min_clk_layer = block_->getMinLayerForClock();
-    const int max_clk_layer = block_->getMaxLayerForClock();
     if (clock_nets_.contains(db_net) && min_clk_layer > 0
         && max_clk_layer > 0) {
       layer_range.min_layer = min_clk_layer - 1;
       layer_range.max_layer = max_clk_layer - 1;
     }
 
-    nets_.emplace_back(net_index, db_net, pins, layer_range);
+    nets_.emplace_back(net_index, db_net, all_pins[i], layer_range);
     db_net_to_id_[db_net] = net_index;
     net_index++;
   }
@@ -226,53 +243,107 @@ void Design::removeNet(odb::dbNet* db_net)
 
 void Design::readInstanceObstructions()
 {
-  for (odb::dbInst* db_inst : block_->getInsts()) {
-    odb::dbTransform xform = db_inst->getTransform();
-
-    for (odb::dbITerm* iterm : db_inst->getITerms()) {
-      // get pin obstructions
-      for (odb::dbMPin* mpin : iterm->getMTerm()->getMPins()) {
-        for (odb::dbBox* box : mpin->getGeometry()) {
-          odb::dbTechLayer* tech_layer = box->getTechLayer();
-          if (tech_layer == nullptr
-              || tech_layer->getType() != odb::dbTechLayerType::ROUTING
-              || tech_layer->getRoutingLevel() > max_routing_layer_) {
-            continue;
+  std::vector<odb::dbInst*> insts;
+  auto block_insts = block_->getInsts();
+  insts.reserve(block_insts.size());
+  for (odb::dbInst* db_inst : block_insts) {
+    insts.push_back(db_inst);
+  }
+  const int n = static_cast<int>(insts.size());
+  const int threads = std::max(1, omp_get_max_threads());
+  if (threads <= 1 || n < 256) {
+    for (odb::dbInst* db_inst : insts) {
+      const odb::dbTransform xform = db_inst->getTransform();
+      for (odb::dbITerm* iterm : db_inst->getITerms()) {
+        for (odb::dbMPin* mpin : iterm->getMTerm()->getMPins()) {
+          for (odb::dbBox* box : mpin->getGeometry()) {
+            odb::dbTechLayer* tech_layer = box->getTechLayer();
+            if (tech_layer == nullptr
+                || tech_layer->getType() != odb::dbTechLayerType::ROUTING
+                || tech_layer->getRoutingLevel() > max_routing_layer_) {
+              continue;
+            }
+            const int layer_index = tech_layer->getRoutingLevel() - 1;
+            odb::Rect rect = box->getBox();
+            xform.apply(rect);
+            obstacles_.emplace_back(layer_index,
+                                    rect.xMin(),
+                                    rect.yMin(),
+                                    rect.xMax(),
+                                    rect.yMax());
           }
-
-          int layer_index = tech_layer->getRoutingLevel() - 1;
-          odb::Rect rect = box->getBox();
-          xform.apply(rect);
-
-          BoxOnLayer box_on_layer(
-              layer_index, rect.xMin(), rect.yMin(), rect.xMax(), rect.yMax());
-          obstacles_.push_back(box_on_layer);
         }
       }
-    }
-
-    // get lib obstructions
-    for (odb::dbBox* box : db_inst->getMaster()->getObstructions()) {
-      odb::dbTechLayer* tech_layer = box->getTechLayer();
-      if (tech_layer == nullptr
-          || tech_layer->getType() != odb::dbTechLayerType::ROUTING
-          || tech_layer->getRoutingLevel() > max_routing_layer_) {
-        continue;
+      for (odb::dbBox* box : db_inst->getMaster()->getObstructions()) {
+        odb::dbTechLayer* tech_layer = box->getTechLayer();
+        if (tech_layer == nullptr
+            || tech_layer->getType() != odb::dbTechLayerType::ROUTING
+            || tech_layer->getRoutingLevel() > max_routing_layer_) {
+          continue;
+        }
+        const int layer_index = tech_layer->getRoutingLevel() - 1;
+        odb::Rect rect = box->getBox();
+        xform.apply(rect);
+        obstacles_.emplace_back(
+            layer_index, rect.xMin(), rect.yMin(), rect.xMax(), rect.yMax());
       }
-
-      int layer_index = tech_layer->getRoutingLevel() - 1;
-      odb::Rect rect = box->getBox();
-      xform.apply(rect);
-
-      odb::Point lower_bound = odb::Point(rect.xMin(), rect.yMin());
-      odb::Point upper_bound = odb::Point(rect.xMax(), rect.yMax());
-      odb::Rect obstruction_rect = odb::Rect(lower_bound, upper_bound);
-      obstacles_.emplace_back(layer_index,
-                              obstruction_rect.xMin(),
-                              obstruction_rect.yMin(),
-                              obstruction_rect.xMax(),
-                              obstruction_rect.yMax());
     }
+    return;
+  }
+
+  std::vector<std::vector<BoxOnLayer>> thread_obs(threads);
+#pragma omp parallel num_threads(threads)
+  {
+    const int tid = omp_get_thread_num();
+    const int chunk_begin = (n * tid) / threads;
+    const int chunk_end = (n * (tid + 1)) / threads;
+    auto& local = thread_obs[tid];
+    local.reserve(static_cast<size_t>(chunk_end - chunk_begin) * 4);
+    for (int i = chunk_begin; i < chunk_end; ++i) {
+      odb::dbInst* db_inst = insts[i];
+      const odb::dbTransform xform = db_inst->getTransform();
+      for (odb::dbITerm* iterm : db_inst->getITerms()) {
+        for (odb::dbMPin* mpin : iterm->getMTerm()->getMPins()) {
+          for (odb::dbBox* box : mpin->getGeometry()) {
+            odb::dbTechLayer* tech_layer = box->getTechLayer();
+            if (tech_layer == nullptr
+                || tech_layer->getType() != odb::dbTechLayerType::ROUTING
+                || tech_layer->getRoutingLevel() > max_routing_layer_) {
+              continue;
+            }
+            const int layer_index = tech_layer->getRoutingLevel() - 1;
+            odb::Rect rect = box->getBox();
+            xform.apply(rect);
+            local.emplace_back(layer_index,
+                               rect.xMin(),
+                               rect.yMin(),
+                               rect.xMax(),
+                               rect.yMax());
+          }
+        }
+      }
+      for (odb::dbBox* box : db_inst->getMaster()->getObstructions()) {
+        odb::dbTechLayer* tech_layer = box->getTechLayer();
+        if (tech_layer == nullptr
+            || tech_layer->getType() != odb::dbTechLayerType::ROUTING
+            || tech_layer->getRoutingLevel() > max_routing_layer_) {
+          continue;
+        }
+        const int layer_index = tech_layer->getRoutingLevel() - 1;
+        odb::Rect rect = box->getBox();
+        xform.apply(rect);
+        local.emplace_back(
+            layer_index, rect.xMin(), rect.yMin(), rect.xMax(), rect.yMax());
+      }
+    }
+  }
+  size_t total = obstacles_.size();
+  for (const auto& local : thread_obs) {
+    total += local.size();
+  }
+  obstacles_.reserve(total);
+  for (const auto& local : thread_obs) {
+    obstacles_.insert(obstacles_.end(), local.begin(), local.end());
   }
 }
 

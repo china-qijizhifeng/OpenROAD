@@ -6,10 +6,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -74,7 +76,34 @@ void WireBuilder::makeNetWire(odb::dbNet* db_net, const int gcell_dimension)
     GuidePtPinsMap route_pt_pins;
     std::vector<GuideSegment> route
         = makeWireFromGuides(db_net, route_pt_pins, gcell_dimension);
+    RouteSegmentIndex route_index;
+    const RouteSegmentIndex* route_index_ptr = nullptr;
+    if (route.size() > 32 && !route_pt_pins.empty()) {
+      for (const GuideSegment& seg : route) {
+        if (seg.pt1.layer == seg.pt2.layer) {
+          auto [x0, x1] = std::minmax({seg.pt1.pos.getX(), seg.pt2.pos.getX()});
+          auto [y0, y1] = std::minmax({seg.pt1.pos.getY(), seg.pt2.pos.getY()});
+          route_index[seg.pt1.layer].sorted.push_back({x0, x1, y0, y1});
+        }
+      }
+      for (auto& [layer, idx] : route_index) {
+        std::sort(idx.sorted.begin(),
+                  idx.sorted.end(),
+                  [](const RouteLayerIndex::Entry& a,
+                     const RouteLayerIndex::Entry& b) {
+                    return a.x_min < b.x_min;
+                  });
+        idx.prefix_max_x.resize(idx.sorted.size());
+        int cur_max = std::numeric_limits<int>::min();
+        for (size_t i = 0; i < idx.sorted.size(); ++i) {
+          cur_max = std::max(cur_max, idx.sorted[i].x_max);
+          idx.prefix_max_x[i] = cur_max;
+        }
+      }
+      route_index_ptr = &route_index;
+    }
     std::unordered_set<GuideSegment, GuideSegmentHash> wire_segments;
+    wire_segments.reserve(route.size());
     int prev_conn_layer = -1;
     for (GuideSegment& seg : route) {
       int l1 = seg.pt1.layer->getRoutingLevel();
@@ -134,6 +163,7 @@ void WireBuilder::makeNetWire(odb::dbNet* db_net, const int gcell_dimension)
             wire_encoder.addTechVia(default_vias_[bottom_tech_layer]);
             addWireTerms(db_net,
                          route,
+                         route_index_ptr,
                          x1,
                          y1,
                          bottom_tech_layer,
@@ -150,6 +180,7 @@ void WireBuilder::makeNetWire(odb::dbNet* db_net, const int gcell_dimension)
             odb::dbTechLayer* tech_layer = seg.pt1.layer;
             addWireTerms(db_net,
                          route,
+                         route_index_ptr,
                          x1,
                          y1,
                          tech_layer,
@@ -161,6 +192,7 @@ void WireBuilder::makeNetWire(odb::dbNet* db_net, const int gcell_dimension)
             wire_encoder.addPoint(x2, y2);
             addWireTerms(db_net,
                          route,
+                         route_index_ptr,
                          x2,
                          y2,
                          tech_layer,
@@ -182,6 +214,7 @@ void WireBuilder::makeNetWire(odb::dbNet* db_net, const int gcell_dimension)
 
 void WireBuilder::addWireTerms(odb::dbNet* db_net,
                                std::vector<GuideSegment>& route,
+                               const RouteSegmentIndex* route_index,
                                int grid_x,
                                int grid_y,
                                odb::dbTechLayer* tech_layer,
@@ -214,6 +247,7 @@ void WireBuilder::addWireTerms(odb::dbNet* db_net,
         odb::Point pin_pt = grid_pt;
         makeWireToTerm(wire_encoder,
                        route,
+                       route_index,
                        tech_layer,
                        conn_layer,
                        pin_rects,
@@ -231,6 +265,7 @@ void WireBuilder::addWireTerms(odb::dbNet* db_net,
         odb::Point pin_pt = grid_pt;
         makeWireToTerm(wire_encoder,
                        route,
+                       route_index,
                        tech_layer,
                        conn_layer,
                        pin_rects,
@@ -244,6 +279,7 @@ void WireBuilder::addWireTerms(odb::dbNet* db_net,
 
 void WireBuilder::makeWireToTerm(odb::dbWireEncoder& wire_encoder,
                                  std::vector<GuideSegment>& route,
+                                 const RouteSegmentIndex* route_index,
                                  odb::dbTechLayer* tech_layer,
                                  odb::dbTechLayer* conn_layer,
                                  const std::vector<odb::Rect>& pin_rects,
@@ -254,7 +290,7 @@ void WireBuilder::makeWireToTerm(odb::dbWireEncoder& wire_encoder,
   odb::dbTech* tech = db_->getTech();
   // create the local connection with the pin center only when the global
   // segment doesn't overlap the pin
-  if (!pinOverlapsGSegment(grid_pt, conn_layer, pin_rects, route)) {
+  if (!pinOverlapsGSegment(grid_pt, conn_layer, pin_rects, route, route_index)) {
     int min_dist = std::numeric_limits<int>::max();
     for (const odb::Rect& pin_box : pin_rects) {
       odb::Point pos = pin_box.center();
@@ -330,7 +366,8 @@ void WireBuilder::makeWire(odb::dbWireEncoder& wire_encoder,
 bool WireBuilder::pinOverlapsGSegment(const odb::Point& pin_position,
                                       const odb::dbTechLayer* pin_layer,
                                       const std::vector<odb::Rect>& pin_rects,
-                                      const std::vector<GuideSegment>& route)
+                                      const std::vector<GuideSegment>& route,
+                                      const RouteSegmentIndex* route_index)
 {
   // check if pin position on grid overlaps with the pin shape
   for (const odb::Rect& box : pin_rects) {
@@ -340,6 +377,35 @@ bool WireBuilder::pinOverlapsGSegment(const odb::Point& pin_position,
   }
 
   // check if pin position on grid overlaps with at least one GSegment
+  if (route_index != nullptr) {
+    auto it = route_index->find(pin_layer);
+    if (it == route_index->end()) {
+      return false;
+    }
+    const RouteLayerIndex& idx = it->second;
+    for (const odb::Rect& box : pin_rects) {
+      auto hi_it = std::upper_bound(
+          idx.sorted.begin(),
+          idx.sorted.end(),
+          box.xMax(),
+          [](int val, const RouteLayerIndex::Entry& e) {
+            return val < e.x_min;
+          });
+      const int hi = static_cast<int>(hi_it - idx.sorted.begin());
+      for (int j = hi - 1; j >= 0; --j) {
+        if (idx.prefix_max_x[j] < box.xMin()) {
+          break;
+        }
+        const auto& e = idx.sorted[j];
+        if (e.x_max >= box.xMin() && e.y_max >= box.yMin()
+            && e.y_min <= box.yMax()) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   for (const odb::Rect& box : pin_rects) {
     for (const GuideSegment& seg : route) {
       if (seg.pt1.layer == seg.pt2.layer &&  // ignore vias
@@ -358,11 +424,172 @@ bool WireBuilder::pinOverlapsGSegment(const odb::Point& pin_position,
   return false;
 }
 
+const WireBuilder::MTermCache& WireBuilder::getMTermCache(odb::dbMTerm* mterm)
+{
+  auto [it, inserted] = mterm_cache_.try_emplace(mterm);
+  if (!inserted) {
+    return it->second;
+  }
+  MTermCache& cache = it->second;
+  for (odb::dbMPin* mpin : mterm->getMPins()) {
+    for (odb::dbBox* box : mpin->getGeometry()) {
+      odb::dbTechLayer* tech_layer = box->getTechLayer();
+      if (tech_layer->getType() != odb::dbTechLayerType::ROUTING) {
+        continue;
+      }
+      const int lvl = tech_layer->getRoutingLevel();
+      if (cache.top_layer == nullptr || lvl > cache.top_layer_idx) {
+        cache.top_layer = tech_layer;
+        cache.top_layer_idx = lvl;
+        cache.top_rects.clear();
+        cache.top_rects.push_back(box->getBox());
+      } else if (lvl == cache.top_layer_idx) {
+        cache.top_rects.push_back(box->getBox());
+      }
+    }
+  }
+  return cache;
+}
+
 std::vector<GuideSegment> WireBuilder::makeWireFromGuides(
     odb::dbNet* db_net,
     GuidePtPinsMap& route_pt_pins,
     const int gcell_dimension)
 {
+  struct ITermInfo
+  {
+    odb::dbITerm* iterm{nullptr};
+    odb::dbTechLayer* top_layer{nullptr};
+    std::vector<std::pair<odb::Point, odb::dbTechLayer*>> aps;
+    odb::Rect bbox;
+    odb::Rect query_bbox;
+    int order{0};
+  };
+  bool iterms_ready = false;
+  std::vector<ITermInfo> iterm_infos;
+  std::vector<int> iterm_sorted;
+  std::vector<int> iterm_prefix_max_x;
+  std::vector<int> matched_iterms;
+
+  auto prepare_iterms = [&]() {
+    if (iterms_ready) {
+      return;
+    }
+    iterms_ready = true;
+    auto iterms = db_net->getITerms();
+    iterm_infos.reserve(iterms.size());
+    int order = 0;
+    for (odb::dbITerm* iterm : iterms) {
+      ITermInfo info;
+      info.iterm = iterm;
+      info.order = order++;
+      info.top_layer = getMTermCache(iterm->getMTerm()).top_layer;
+      std::vector<odb::dbAccessPoint*> aps = iterm->getPrefAccessPoints();
+      if (!aps.empty()) {
+        int ix = 0;
+        int iy = 0;
+        iterm->getInst()->getLocation(ix, iy);
+        info.aps.reserve(aps.size());
+        info.query_bbox.mergeInit();
+        for (odb::dbAccessPoint* ap : aps) {
+          odb::Point p = ap->getPoint();
+          p.addX(ix);
+          p.addY(iy);
+          info.aps.emplace_back(p, ap->getLayer());
+          info.query_bbox.merge(odb::Rect(p, p));
+        }
+      } else {
+        info.bbox = iterm->getBBox();
+        info.query_bbox = info.bbox;
+      }
+      iterm_infos.push_back(std::move(info));
+    }
+    if (iterm_infos.size() > 16) {
+      iterm_sorted.resize(iterm_infos.size());
+      for (size_t i = 0; i < iterm_infos.size(); ++i) {
+        iterm_sorted[i] = static_cast<int>(i);
+      }
+      std::sort(iterm_sorted.begin(),
+                iterm_sorted.end(),
+                [&](int a, int b) {
+                  return iterm_infos[a].query_bbox.xMin()
+                         < iterm_infos[b].query_bbox.xMin();
+                });
+      iterm_prefix_max_x.resize(iterm_sorted.size());
+      int cur_max = std::numeric_limits<int>::min();
+      for (size_t i = 0; i < iterm_sorted.size(); ++i) {
+        cur_max = std::max(cur_max, iterm_infos[iterm_sorted[i]].query_bbox.xMax());
+        iterm_prefix_max_x[i] = cur_max;
+      }
+    }
+  };
+
+  auto check_iterm = [](const ITermInfo& info,
+                        const odb::Rect& guide_box,
+                        odb::dbTechLayer* guide_layer) -> bool {
+    if (!info.aps.empty()) {
+      for (const auto& [ap_pos, ap_layer] : info.aps) {
+        if (guide_box.intersects(ap_pos)
+            && (ap_layer == guide_layer || info.top_layer == guide_layer)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    return guide_box.overlaps(info.bbox) && info.top_layer == guide_layer;
+  };
+
+  auto find_connected_iterms = [&](const GuidePoint& guide_pt,
+                                   const odb::Point& box_limit) {
+    odb::Point ll(guide_pt.pos.getX() - gcell_dimension / 2,
+                  guide_pt.pos.getY() - gcell_dimension / 2);
+    odb::Point ur(guide_pt.pos.getX() + gcell_dimension / 2,
+                  guide_pt.pos.getY() + gcell_dimension / 2);
+    if (ll != box_limit && ur != box_limit) {
+      ur = box_limit;
+    }
+    const odb::Rect guide_box(ll, ur);
+    if (iterm_sorted.empty()) {
+      for (const ITermInfo& info : iterm_infos) {
+        if (check_iterm(info, guide_box, guide_pt.layer)) {
+          route_pt_pins[guide_pt].iterms.push_back(info.iterm);
+        }
+      }
+      return;
+    }
+    matched_iterms.clear();
+    auto hi_it = std::upper_bound(
+        iterm_sorted.begin(),
+        iterm_sorted.end(),
+        guide_box.xMax(),
+        [&](int val, int idx) {
+          return val < iterm_infos[idx].query_bbox.xMin();
+        });
+    const int hi = static_cast<int>(hi_it - iterm_sorted.begin());
+    for (int j = hi - 1; j >= 0; --j) {
+      if (iterm_prefix_max_x[j] < guide_box.xMin()) {
+        break;
+      }
+      const int idx = iterm_sorted[j];
+      const ITermInfo& info = iterm_infos[idx];
+      if (info.query_bbox.xMax() >= guide_box.xMin()
+          && info.query_bbox.yMax() >= guide_box.yMin()
+          && info.query_bbox.yMin() <= guide_box.yMax()
+          && check_iterm(info, guide_box, guide_pt.layer)) {
+        matched_iterms.push_back(idx);
+      }
+    }
+    if (!matched_iterms.empty()) {
+      if (matched_iterms.size() > 1) {
+        std::sort(matched_iterms.begin(), matched_iterms.end());
+      }
+      auto& dst = route_pt_pins[guide_pt].iterms;
+      for (const int idx : matched_iterms) {
+        dst.push_back(iterm_infos[idx].iterm);
+      }
+    }
+  };
+
   std::vector<GuideSegment> route;
   for (odb::dbGuide* guide : db_net->getGuides()) {
     odb::dbTechLayer* layer = guide->getLayer();
@@ -378,16 +605,9 @@ std::vector<GuideSegment> WireBuilder::makeWireFromGuides(
                       gcell_dimension);
 
     if (guide->isConnectedToTerm()) {
-      for (odb::dbITerm* iterm : db_net->getITerms()) {
-        if (checkGuideITermConnection(
-                endpoints.first, iterm, box_limits.first, gcell_dimension)) {
-          route_pt_pins[endpoints.first].iterms.push_back(iterm);
-        }
-        if (checkGuideITermConnection(
-                endpoints.second, iterm, box_limits.second, gcell_dimension)) {
-          route_pt_pins[endpoints.second].iterms.push_back(iterm);
-        }
-      }
+      prepare_iterms();
+      find_connected_iterms(endpoints.first, box_limits.first);
+      find_connected_iterms(endpoints.second, box_limits.second);
 
       for (odb::dbBTerm* bterm : db_net->getBTerms()) {
         if (checkGuideBTermConnection(
@@ -403,60 +623,6 @@ std::vector<GuideSegment> WireBuilder::makeWireFromGuides(
   }
 
   return route;
-}
-
-bool WireBuilder::checkGuideITermConnection(const GuidePoint& guide_pt,
-                                            odb::dbITerm* iterm,
-                                            const odb::Point& box_limit,
-                                            const int gcell_dimension)
-{
-  odb::Point ll(guide_pt.pos.getX() - gcell_dimension / 2,
-                guide_pt.pos.getY() - gcell_dimension / 2);
-  odb::Point ur(guide_pt.pos.getX() + gcell_dimension / 2,
-                guide_pt.pos.getY() + gcell_dimension / 2);
-  if (ll != box_limit && ur != box_limit) {
-    ur = box_limit;
-  }
-  odb::Rect guide_box(ll, ur);
-  std::vector<odb::dbAccessPoint*> aps = iterm->getPrefAccessPoints();
-
-  odb::dbTechLayer* iterm_top_layer = nullptr;
-  odb::dbMTerm* mterm = iterm->getMTerm();
-  for (odb::dbMPin* mpin : mterm->getMPins()) {
-    for (odb::dbBox* box : mpin->getGeometry()) {
-      odb::dbTechLayer* tech_layer = box->getTechLayer();
-      if (tech_layer->getType() == odb::dbTechLayerType::ROUTING
-          && (iterm_top_layer == nullptr
-              || tech_layer->getRoutingLevel()
-                     > iterm_top_layer->getRoutingLevel())) {
-        iterm_top_layer = tech_layer;
-      }
-    }
-  }
-
-  if (!aps.empty()) {
-    for (auto ap : aps) {
-      odb::Point ap_position = ap->getPoint();
-      odb::dbTransform xform;
-      int x, y;
-      iterm->getInst()->getLocation(x, y);
-      xform.setOffset({x, y});
-      xform.setOrient(odb::dbOrientType(odb::dbOrientType::R0));
-      xform.apply(ap_position);
-      if (guide_box.intersects(ap_position)
-          && (ap->getLayer() == guide_pt.layer
-              || iterm_top_layer == guide_pt.layer)) {
-        return true;
-      }
-    }
-  } else {
-    odb::Rect iterm_bbox = iterm->getBBox();
-    if (guide_box.overlaps(iterm_bbox) && iterm_top_layer == guide_pt.layer) {
-      return true;
-    }
-  }
-
-  return false;
 }
 bool WireBuilder::checkGuideBTermConnection(const GuidePoint& guide_pt,
                                             odb::dbBTerm* bterm,
@@ -617,25 +783,14 @@ void WireBuilder::getITermTopLayerRects(odb::dbITerm* iterm,
     logger_->error(utl::ANT, 17, "Instance {} is not placed.", inst->getName());
   }
   const odb::dbTransform transform = inst->getTransform();
-
-  std::map<int, std::vector<odb::Rect>> rects_per_layer;
-  odb::dbMTerm* mterm = iterm->getMTerm();
-  top_layer_idx = 0;
-  for (odb::dbMPin* mterm : mterm->getMPins()) {
-    for (odb::dbBox* box : mterm->getGeometry()) {
-      odb::dbTechLayer* tech_layer = box->getTechLayer();
-      if (tech_layer->getType() != odb::dbTechLayerType::ROUTING) {
-        continue;
-      }
-      const int tech_layer_idx = tech_layer->getRoutingLevel();
-      top_layer_idx = std::max(top_layer_idx, tech_layer_idx);
-
-      odb::Rect rect = box->getBox();
-      transform.apply(rect);
-      rects_per_layer[tech_layer_idx].push_back(rect);
-    }
+  const MTermCache& cache = getMTermCache(iterm->getMTerm());
+  top_layer_idx = cache.top_layer_idx;
+  rects.clear();
+  rects.reserve(cache.top_rects.size());
+  for (odb::Rect rect : cache.top_rects) {
+    transform.apply(rect);
+    rects.push_back(rect);
   }
-  rects = rects_per_layer[top_layer_idx];
 }
 
 bool WireBuilder::dbNetIsLocal(odb::dbNet* db_net)

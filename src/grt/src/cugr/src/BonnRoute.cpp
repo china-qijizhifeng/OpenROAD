@@ -317,9 +317,14 @@ void BonnRouteGlobal::estimateCapacities()
   estimator_ = std::make_unique<bonnroute::CapacityEstimator>(
       capacityGridFromCugr(*grid_graph_), options);
   estimator_->buildTrackGraph();
-  std::vector<bonnroute::EstimatorNet> nets;
-  nets.reserve(states_.size());
-  for (const NetState& state : states_) {
+  const int num_states = static_cast<int>(states_.size());
+  const int threads = std::max(1, params_.threads);
+  std::vector<bonnroute::EstimatorNet> per_state(num_states);
+  std::vector<uint8_t> valid(num_states, 0);
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 64) \
+    if (threads > 1 && num_states >= 256)
+  for (int idx = 0; idx < num_states; idx++) {
+    const NetState& state = states_[idx];
     if (state.trivial && state.trivial_low < 0) {
       continue;
     }
@@ -331,6 +336,7 @@ void BonnRouteGlobal::estimateCapacities()
     en.min_layer = net->getLayerRange().min_layer;
     en.max_layer = std::min(net->getLayerRange().max_layer, num_layers_ - 1);
     const auto& preferred = net->getPreferredAccessPoints();
+    en.pins.reserve(net->getNumPins());
     for (int p = 0; p < net->getNumPins(); p++) {
       bonnroute::EstimatorPin pin;
       pin.points = grid_graph_->pinAccessLocations(net, p);
@@ -346,7 +352,15 @@ void BonnRouteGlobal::estimateCapacities()
       }
       en.pins.push_back(std::move(pin));
     }
-    nets.push_back(std::move(en));
+    per_state[idx] = std::move(en);
+    valid[idx] = 1;
+  }
+  std::vector<bonnroute::EstimatorNet> nets;
+  nets.reserve(num_states);
+  for (int idx = 0; idx < num_states; idx++) {
+    if (valid[idx]) {
+      nets.push_back(std::move(per_state[idx]));
+    }
   }
   estimator_->addNets(nets);
   estimate_time_ = timer.elapsed();
@@ -569,16 +583,27 @@ void BonnRouteGlobal::roundAndRepair()
 
 void BonnRouteGlobal::commit()
 {
+  const int n = static_cast<int>(order_.size());
+  const int threads = std::max(1, params_.threads);
+  std::vector<std::shared_ptr<GRTreeNode>> trees(n);
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 64) \
+    if (threads > 1 && n >= 256)
+  for (int i = 0; i < n; i++) {
+    const NetState& state = states_[order_[i]];
+    if (state.chosen >= 0) {
+      trees[i] = buildTree(state.candidates[state.chosen]);
+    }
+  }
   int failed = 0;
-  for (const int index : order_) {
-    NetState& state = states_[index];
+  for (int i = 0; i < n; i++) {
+    NetState& state = states_[order_[i]];
     if (state.chosen < 0) {
       failed++;
       state.net->clearRoutingTree();
       continue;
     }
     const Candidate& chosen = state.candidates[state.chosen];
-    std::shared_ptr<GRTreeNode> tree = buildTree(chosen);
+    std::shared_ptr<GRTreeNode> tree = std::move(trees[i]);
     state.net->setRoutingTree(tree);
     // The oracle chose the access cell of every pin.
     for (size_t t = 0; t < state.terminals.size(); t++) {

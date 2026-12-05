@@ -103,6 +103,13 @@ class AntennaChecker
   Violations getAntennaViolations(odb::dbNet* net,
                                   odb::dbMTerm* diode_mterm,
                                   float ratio_margin);
+#ifndef SWIG
+  std::vector<Violations> getAntennaViolations(
+      const std::vector<odb::dbNet*>& nets,
+      odb::dbMTerm* diode_mterm,
+      float ratio_margin,
+      int num_threads);
+#endif
   void setReportFileName(const char* file_name);
   // Number of nets whose node areas and ratios were computed since the
   // checker was made.  A net whose wire and pins are unchanged since its last
