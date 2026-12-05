@@ -710,10 +710,14 @@ bool FlexDRWorker::end(frDesign* design)
   endGetModNets(modNets);
   // get lock
   frOrderedIdMap<frNet*, std::set<std::pair<odb::Point, frLayerNum>>> boundPts;
-  endRemoveNets(design, modNets, boundPts);
-  endAddNets(design, boundPts);  // if two subnets have diff isModified()
-                                 // status, then should always write back
-  const int num_removed_markers = endRemoveMarkers(design);
+  if (!modNets.empty()) {
+    endRemoveNets(design, modNets, boundPts);
+    endAddNets(design, boundPts);  // if two subnets have diff isModified()
+                                   // status, then should always write back
+  }
+  const int num_removed_markers = design->getTopBlock()->getNumMarkers() > 0
+                                      ? endRemoveMarkers(design)
+                                      : 0;
   const int num_added_markers = endAddMarkers(design);
   changed_design_
       = !modNets.empty() || num_removed_markers > 0 || num_added_markers > 0;

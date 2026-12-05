@@ -539,6 +539,9 @@ void FlexDR::initGCell2BoundaryPin()
       (int) xgp.getCount(), tmpVec);
   for (auto& net : topBlock->getNets()) {
     auto netPtr = net.get();
+    if (netPtr->hasInitialRouting()) {
+      continue;
+    }
     for (auto& guide : net->getGuides()) {
       for (auto& connFig : guide->getRoutes()) {
         if (connFig->typeId() == frcPathSeg) {

@@ -3173,6 +3173,9 @@ void FlexDRWorker::initMazeCost_planarTerm(const frDesign* design)
 
 void FlexDRWorker::initMazeCost_connFig()
 {
+  // gcWorker_->init(design) just ingested every drNet's ExtConnFigs and
+  // RouteConnFigs and STR-packed the GC R-trees; do not tear down and rebuild
+  // gcNets here.
   for (auto& [fr_net, nets] : owner2nets_) {
     for (auto& net : nets) {
       for (auto& connFig : net->getExtConnFigs()) {
@@ -3181,8 +3184,6 @@ void FlexDRWorker::initMazeCost_connFig()
       for (auto& connFig : net->getRouteConnFigs()) {
         addPathCost(connFig.get(), false, true);
       }
-      gcWorker_->updateDRNet(net);
-      gcWorker_->updateGCWorker();
     }
     modEolCosts_poly(gcWorker_->getNet(fr_net), ModCostType::addRouteShape);
   }

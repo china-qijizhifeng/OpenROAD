@@ -2430,8 +2430,24 @@ void FlexGCWorker::Impl::checkMetalShape_patchOwner_helper(
   }
 }
 
-void FlexGCWorker::Impl::checkMetalShape_main(gcPin* pin, bool allow_patching)
+void FlexGCWorker::Impl::checkMetalShape_main(gcPin* pin,
+                                              bool allow_patching,
+                                              bool need_min_step_patch)
 {
+  if (allow_patching) {
+    // Pre-pass markers are cleared before full DRC; only run checks that
+    // actually produce surgical patches.
+    if (targetNet_) {
+      checkMetalShape_minArea(pin, true);
+      checkMetalShape_lef58Area(pin, true);
+    }
+    if (need_min_step_patch) {
+      checkMetalShape_minStep(pin);
+      checkMetalShape_lef58MinStep(pin);
+    }
+    return;
+  }
+
   auto poly = pin->getPolygon();
   auto layerNum = poly->getLayerNum();
   auto net = poly->getNet();
@@ -2454,7 +2470,7 @@ void FlexGCWorker::Impl::checkMetalShape_main(gcPin* pin, bool allow_patching)
   }
 
   // min area
-  checkMetalShape_minArea(pin, allow_patching);
+  checkMetalShape_minArea(pin, false);
 
   // min step
   checkMetalShape_minStep(pin);
@@ -2472,10 +2488,11 @@ void FlexGCWorker::Impl::checkMetalShape_main(gcPin* pin, bool allow_patching)
   checkMetalShape_minEnclosedArea(pin);
 
   // lef58 area
-  checkMetalShape_lef58Area(pin, allow_patching);
+  checkMetalShape_lef58Area(pin, false);
 }
 
-void FlexGCWorker::Impl::checkMetalShape(bool allow_patching)
+void FlexGCWorker::Impl::checkMetalShape(bool allow_patching,
+                                         bool need_min_step_patch)
 {
   if (targetNet_) {
     // layer --> net --> polygon
@@ -2486,8 +2503,12 @@ void FlexGCWorker::Impl::checkMetalShape(bool allow_patching)
       if (currLayer->getType() != dbTechLayerType::ROUTING) {
         continue;
       }
+      if (targetNet_->getPolygons(i, false).empty()
+          && targetNet_->getRectangles(i, false).empty()) {
+        continue;
+      }
       for (auto& pin : targetNet_->getPins(i)) {
-        checkMetalShape_main(pin.get(), allow_patching);
+        checkMetalShape_main(pin.get(), allow_patching, need_min_step_patch);
       }
     }
   } else {
@@ -2500,8 +2521,12 @@ void FlexGCWorker::Impl::checkMetalShape(bool allow_patching)
         continue;
       }
       for (auto& net : getNets()) {
+        if (net->getPolygons(i, false).empty()
+            && net->getRectangles(i, false).empty()) {
+          continue;
+        }
         for (auto& pin : net->getPins(i)) {
-          checkMetalShape_main(pin.get(), allow_patching);
+          checkMetalShape_main(pin.get(), allow_patching, need_min_step_patch);
         }
       }
     }
@@ -4103,13 +4128,17 @@ int FlexGCWorker::Impl::main()
     updateGCWorker();
   }
   if (surgicalFixEnabled_ && getDRWorker()) {
-    checkMetalShape(true);
-    //  minStep patching for GF14
-    if (tech_->hasVia2ViaMinStep() || tech_->hasCornerSpacingConstraint()) {
-      patchMetalShape();
-    }
-    if (!pwires_.empty()) {
-      updateGCWorker();
+    const bool need_min_step_patch
+        = tech_->hasVia2ViaMinStep() || tech_->hasCornerSpacingConstraint();
+    if (targetNet_ || need_min_step_patch) {
+      checkMetalShape(true, need_min_step_patch);
+      //  minStep patching for GF14
+      if (need_min_step_patch) {
+        patchMetalShape();
+      }
+      if (!pwires_.empty()) {
+        updateGCWorker();
+      }
     }
   }
   // clear existing markers

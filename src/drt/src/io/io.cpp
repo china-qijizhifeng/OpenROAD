@@ -3869,10 +3869,21 @@ void io::Writer::updateDbConn(odb::dbBlock* block,
                               odb::dbTech* db_tech,
                               bool snapshot)
 {
+  const int numLayers = getTech()->getLayers().size();
+  std::vector<odb::dbTechLayer*> tech_layers(numLayers, nullptr);
+  for (int i = 0; i < numLayers; ++i) {
+    tech_layers[i] = db_tech->findLayer(getTech()->getLayer(i)->getName().c_str());
+  }
+  std::unordered_map<const frViaDef*, std::pair<odb::dbTechVia*, odb::dbVia*>>
+      via_cache;
+  auto top_block = getDesign()->getTopBlock();
+
   odb::dbWireEncoder _wire_encoder;
   for (auto net : block->getNets()) {
-    if (connFigs_.find(net->getName()) != connFigs_.end()) {
-      if (getDesign()->getTopBlock()->findNet(net->getName())->isFixed()) {
+    const std::string net_name = net->getName();
+    auto conn_it = connFigs_.find(net_name);
+    if (conn_it != connFigs_.end()) {
+      if (top_block->findNet(net_name)->isFixed()) {
         continue;
       }
       odb::dbWire* wire = net->getWire();
@@ -3884,21 +3895,18 @@ void io::Writer::updateDbConn(odb::dbBlock* block,
         wire = odb::dbWire::create(net);
         _wire_encoder.begin(wire);
       }
+      odb::dbTechNonDefaultRule* ndr = net->getNonDefaultRule();
 
-      for (auto& connFig : connFigs_.at(net->getName())) {
+      for (auto& connFig : conn_it->second) {
         switch (connFig->typeId()) {
           case frcPathSeg: {
-            auto pathSeg = std::dynamic_pointer_cast<frPathSeg>(connFig);
-            auto layerName
-                = getTech()->getLayer(pathSeg->getLayerNum())->getName();
-            auto layer = db_tech->findLayer(layerName.c_str());
-            if (pathSeg->isTapered() || !net->getNonDefaultRule()) {
-              _wire_encoder.newPath(layer, odb::dbWireType("ROUTED"));
+            auto* pathSeg = static_cast<frPathSeg*>(connFig.get());
+            odb::dbTechLayer* layer = tech_layers[pathSeg->getLayerNum()];
+            if (pathSeg->isTapered() || !ndr) {
+              _wire_encoder.newPath(layer, odb::dbWireType::ROUTED);
             } else {
               _wire_encoder.newPath(
-                  layer,
-                  odb::dbWireType("ROUTED"),
-                  net->getNonDefaultRule()->getLayerRule(layer));
+                  layer, odb::dbWireType::ROUTED, ndr->getLayerRule(layer));
             }
             auto [begin, end] = pathSeg->getPoints();
             frSegStyle segStyle = pathSeg->getStyle();
@@ -3934,38 +3942,39 @@ void io::Writer::updateDbConn(odb::dbBlock* block,
             break;
           }
           case frcVia: {
-            auto via = std::dynamic_pointer_cast<frVia>(connFig);
-            auto layerName = getTech()
-                                 ->getLayer(via->getViaDef()->getLayer1Num())
-                                 ->getName();
-            auto viaName = via->getViaDef()->getName();
-            auto layer = db_tech->findLayer(layerName.c_str());
-            if (!net->getNonDefaultRule() || via->isTapered()) {
-              _wire_encoder.newPath(layer, odb::dbWireType("ROUTED"));
+            auto* via = static_cast<frVia*>(connFig.get());
+            const frViaDef* via_def = via->getViaDef();
+            odb::dbTechLayer* layer = tech_layers[via_def->getLayer1Num()];
+            if (!ndr || via->isTapered()) {
+              _wire_encoder.newPath(layer, odb::dbWireType::ROUTED);
             } else {
               _wire_encoder.newPath(
-                  layer,
-                  odb::dbWireType("ROUTED"),
-                  net->getNonDefaultRule()->getLayerRule(layer));
+                  layer, odb::dbWireType::ROUTED, ndr->getLayerRule(layer));
             }
             odb::Point origin = via->getOrigin();
             _wire_encoder.addPoint(origin.x(), origin.y());
-            odb::dbTechVia* tech_via = db_tech->findVia(viaName.c_str());
-            if (tech_via != nullptr) {
-              _wire_encoder.addTechVia(tech_via);
+            auto [vit, inserted] = via_cache.try_emplace(via_def, nullptr, nullptr);
+            if (inserted) {
+              const auto& viaName = via_def->getName();
+              odb::dbTechVia* tech_via = db_tech->findVia(viaName.c_str());
+              if (tech_via != nullptr) {
+                vit->second.first = tech_via;
+              } else {
+                writeViaDefToODB(block, db_tech, via_def);
+                vit->second.second = block->findVia(viaName.c_str());
+              }
+            }
+            if (vit->second.first != nullptr) {
+              _wire_encoder.addTechVia(vit->second.first);
             } else {
-              writeViaDefToODB(block, db_tech, via->getViaDef());
-              odb::dbVia* db_via = block->findVia(viaName.c_str());
-              _wire_encoder.addVia(db_via);
+              _wire_encoder.addVia(vit->second.second);
             }
             break;
           }
           case frcPatchWire: {
-            auto pwire = std::dynamic_pointer_cast<frPatchWire>(connFig);
-            auto layerName
-                = getTech()->getLayer(pwire->getLayerNum())->getName();
-            auto layer = db_tech->findLayer(layerName.c_str());
-            _wire_encoder.newPath(layer, odb::dbWireType("ROUTED"));
+            auto* pwire = static_cast<frPatchWire*>(connFig.get());
+            odb::dbTechLayer* layer = tech_layers[pwire->getLayerNum()];
+            _wire_encoder.newPath(layer, odb::dbWireType::ROUTED);
             odb::Point origin = pwire->getOrigin();
             odb::Rect offsetBox = pwire->getOffsetBox();
             _wire_encoder.addPoint(origin.x(), origin.y());
