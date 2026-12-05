@@ -231,26 +231,7 @@ void RepairAntennas::repairAntennas(odb::dbMTerm* diode_mterm)
                illegal_diode_placement_count_);
   }
 
-  bool skip_legalize = false;
-  if (routing_source_ == RoutingSource::DetailedRouting
-      && illegal_diode_placement_count_ == 0) {
-    skip_legalize = std::ranges::all_of(diode_insts_, [](odb::dbInst* inst) {
-      return inst->getPlacementStatus() == odb::dbPlacementStatus::FIRM;
-    });
-    if (skip_legalize) {
-      for (odb::dbInst* inst : block_->getInsts()) {
-        if (!inst->isFixed()) {
-          skip_legalize = false;
-          break;
-        }
-      }
-    }
-  }
-  if (skip_legalize) {
-    setDiodesAndGatesPlacementStatus(odb::dbPlacementStatus::PLACED);
-  } else {
-    legalizePlacedCells();
-  }
+  legalizePlacedCells();
   if (routing_source_ == RoutingSource::DetailedRouting) {
     // restore placement status of changed insts
     setInstsPlacementStatus(insts_to_restore);
