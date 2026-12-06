@@ -955,7 +955,7 @@ void TritonRoute::dr(const bool dr_obj_initialized)
         {.incremental_iterations
          = incremental_changed_regions_.has_value() ? 0 : 2,
          .check_only_workers = true,
-         .start_grid_workers_ahead = true});
+         .start_grid_workers_ahead = false});
   }
   if (router_cfg_->SINGLE_STEP_DR) {
     dr_->init();
