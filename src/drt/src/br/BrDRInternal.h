@@ -562,6 +562,7 @@ class BonnRouteDRImpl
     int64_t heap_pops = 0;
     int64_t held_pops = 0;
     int64_t ray_inline_steps = 0;
+    int64_t pattern_fast_hits = 0;
     int64_t settled = 0;
   };
   struct RipupCandidate
@@ -1232,6 +1233,12 @@ class BonnRouteDRImpl
   // that were not covered by per-connection cleanup (e.g. connection-boundary
   // stacked vias). Returns {violations_found, patched}.
   std::pair<int64_t, int64_t> patchIsolatedViaMinArea();
+  // Post-route DRC-verified antenna layer-jumper insertion before writeNets().
+  // Returns {nets_improved, jumpers_inserted}.
+  std::pair<int64_t, int64_t> insertAntennaJumpers();
+  // Post-route DRC-verified multi-cut (double-via) DFM upgrade before
+  // writeNets(). Returns {vias_upgraded, eligible_vias}.
+  std::pair<int64_t, int64_t> upgradeMultiCutVias();
   struct BridgeStats
   {
     int64_t candidates = 0;

@@ -1652,8 +1652,18 @@ void BonnRouteDRImpl::viaShapes(const OutVia& via,
                     v.getLayer1BBox(),
                     br::ShapeRole::kViaPad,
                     via.wire_type});
-  shapes.push_back(
-      {via.def->getCutLayerNum(), v.getCutBBox(), br::ShapeRole::kCut});
+  const auto& cut_figs = via.def->getCutFigs();
+  if (cut_figs.size() <= 1) {
+    shapes.push_back(
+        {via.def->getCutLayerNum(), v.getCutBBox(), br::ShapeRole::kCut});
+  } else {
+    const odb::dbTransform xform(via.point);
+    for (const auto& fig : cut_figs) {
+      odb::Rect r = fig->getBBox();
+      xform.apply(r);
+      shapes.push_back({via.def->getCutLayerNum(), r, br::ShapeRole::kCut});
+    }
+  }
   shapes.push_back({via.def->getLayer2Num(),
                     v.getLayer2BBox(),
                     br::ShapeRole::kViaPad,

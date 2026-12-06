@@ -283,6 +283,11 @@ struct SearchRequest
   // direction ray fast-forward with single-unpack 64-bit fast-grid words and
   // neighbor-track spread/jog reuse. Bit-exact with the plain vertex search.
   bool ray_fast_forward = true;
+  // Vertex search: exact O(1) pattern probe (0-hop, straight, vertical via
+  // stack, 1-bend L, 2-bend Z / short jog) before setting up the search
+  // window and A* heap. Accepts only a legal path whose exact cost equals the
+  // admissible global lower bound across all (source, target) pairs.
+  bool pattern_fast_path = false;
 };
 
 struct SearchResult
@@ -309,6 +314,8 @@ struct SearchResult
   int64_t held_pops = 0;
   // Preferred-direction ray steps taken inline without heap push/pop.
   int64_t ray_inline_steps = 0;
+  // 1 when answered directly by the exact O(1) pattern fast-path.
+  int64_t pattern_fast_hits = 0;
   bool aborted = false;  // label budget exceeded
   // Same-net label search (SearchRequest::same_net_labels): what followed
   // the plain search.
@@ -577,6 +584,9 @@ class PathSearch
  private:
   // One label per vertex (Sec. 4.1).
   SearchResult runPlain(const SearchRequest& request);
+  void initSearchState(const SearchRequest& request);
+  bool tryFastPatternPath(const SearchRequest& request, SearchResult& result);
+  bool window_ready_ = false;
   enum Parent : uint8_t
   {
     kSource = 0,

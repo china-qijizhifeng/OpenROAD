@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "ant/AntennaChecker.hh"
 #include "br/BrCore.h"
 #include "br/BrDRInternal.h"
 #include "br/BrGeometry.h"
@@ -34,7 +35,9 @@
 #include "db/tech/frViaDef.h"
 #include "frDesign.h"
 #include "frRegionQuery.h"
+#include "odb/db.h"
 #include "odb/dbTypes.h"
+#include "odb/dbWireCodec.h"
 #include "odb/geom.h"
 #include "utl/Logger.h"
 
@@ -99,6 +102,10 @@ int64_t BonnRouteDRImpl::collapseBridges()
           continue;
         }
         for (int mode = 0; mode < 2 && !possible; mode++) {
+          if (mode == 0 && params_.preserve_antenna_jumpers
+              && net.net->hasJumpers()) {
+            continue;
+          }
           if (mode == 1 && !params_.collapse_lower_bridges) {
             continue;
           }
@@ -273,6 +280,10 @@ int64_t BonnRouteDRImpl::collapseBridges()
             // layer, when the lower piece only joins two pieces of the upper
             // layer (sky130: most up-bridges cross met1 power rails and
             // cannot become met1 jogs).
+            if (mode == 0 && params_.preserve_antenna_jumpers
+                && net.net->hasJumpers()) {
+              continue;
+            }
             if (mode == 1 && !params_.collapse_lower_bridges) {
               continue;
             }
@@ -479,6 +490,10 @@ int64_t BonnRouteDRImpl::collapseLBridges()
           const odb::Point corners[2] = {odb::Point(A.x(), B.y()),
                                          odb::Point(B.x(), A.y())};
           for (int mode = 0; mode < 2 && !changed; mode++) {
+            if (mode == 0 && params_.preserve_antenna_jumpers
+                && net.net->hasJumpers()) {
+              continue;
+            }
             if (mode == 1 && !params_.collapse_lower_bridges) {
               continue;
             }
@@ -895,6 +910,1197 @@ std::pair<int64_t, int64_t> BonnRouteDRImpl::patchIsolatedViaMinArea()
     }
   }
   return {found, fixed};
+}
+
+std::pair<int64_t, int64_t> BonnRouteDRImpl::insertAntennaJumpers()
+{
+  if (block_ == nullptr || layers_.size() < 2) {
+    return {0, 0};
+  }
+  odb::dbTech* db_tech = block_->getDb()->getTech();
+  if (db_tech == nullptr) {
+    return {0, 0};
+  }
+  frTechObject* tech = design_->getTech();
+  const int num_z = static_cast<int>(layers_.size());
+  const int num_fr = static_cast<int>(z_of_fr_.size());
+  std::vector<odb::dbTechLayer*> odb_layers(num_fr, nullptr);
+  for (int fr = 0; fr < num_fr; fr++) {
+    if (const frLayer* fl = tech->getLayer(fr); fl != nullptr) {
+      odb_layers[fr] = db_tech->findLayer(fl->getName().c_str());
+    }
+  }
+
+  // Fast exit on PDKs without any antenna rules (e.g. asap7, nangate45).
+  bool any_rule = false;
+  std::vector<bool> layer_has_rule(num_z, false);
+  std::vector<double> layer_min_par(num_z, 0.0);
+  std::vector<double> layer_min_psr(num_z, 0.0);
+  std::vector<double> layer_thickness_um(num_z, 0.0);
+  std::vector<double> layer_width_um(num_z, 0.0);
+  const double dbu_per_um = static_cast<double>(block_->getDbUnitsPerMicron());
+  auto min_pos = [](const double a, const double b) {
+    if (a <= 0.0) {
+      return b;
+    }
+    if (b <= 0.0) {
+      return a;
+    }
+    return std::min(a, b);
+  };
+  for (int z = 0; z < num_z; z++) {
+    odb::dbTechLayer* tl = odb_layers[layers_[z].fr];
+    if (tl == nullptr) {
+      continue;
+    }
+    layer_width_um[z] = tl->getWidth() / dbu_per_um;
+    uint32_t thick = 0;
+    tl->getThickness(thick);
+    layer_thickness_um[z] = thick / dbu_per_um;
+    if (tl->hasDefaultAntennaRule()) {
+      const odb::dbTechLayerAntennaRule* r = tl->getDefaultAntennaRule();
+      double par = min_pos(r->getPAR(), r->getCAR());
+      if (const auto dp = r->getDiffPAR(); !dp.ratios.empty()) {
+        for (const double v : dp.ratios) {
+          if (v > 0.0) {
+            par = min_pos(par, v);
+          }
+        }
+      }
+      double psr = min_pos(r->getPSR(), r->getCSR());
+      if (const auto ds = r->getDiffPSR(); !ds.ratios.empty()) {
+        for (const double v : ds.ratios) {
+          if (v > 0.0) {
+            psr = min_pos(psr, v);
+          }
+        }
+      }
+      if (par > 0.0 || psr > 0.0) {
+        any_rule = true;
+        layer_has_rule[z] = true;
+        layer_min_par[z] = par;
+        layer_min_psr[z] = psr;
+      }
+    }
+    if (odb::dbTechLayer* up = tl->getUpperLayer();
+        up != nullptr && up->getType() == odb::dbTechLayerType::CUT
+        && up->hasDefaultAntennaRule()) {
+      any_rule = true;
+      layer_has_rule[z] = true;
+    }
+  }
+  if (!any_rule) {
+    return {0, 0};
+  }
+
+  // Cache minimum gate area per master pin for fast conservative pre-filtering.
+  std::unordered_map<const odb::dbMTerm*, double> mterm_gate_area;
+  auto gate_area_of = [&](odb::dbMTerm* mterm) -> double {
+    const auto it = mterm_gate_area.find(mterm);
+    if (it != mterm_gate_area.end()) {
+      return it->second;
+    }
+    double ga = 0.0;
+    if (mterm->getIoType() == odb::dbIoType::INPUT
+        && mterm->hasDefaultAntennaModel()) {
+      std::vector<std::pair<double, odb::dbTechLayer*>> entries;
+      mterm->getDefaultAntennaModel()->getGateArea(entries);
+      for (const auto& [val, layer] : entries) {
+        if (val > 0.0 && (ga == 0.0 || val < ga)) {
+          ga = val;
+        }
+      }
+    }
+    mterm_gate_area.emplace(mterm, ga);
+    return ga;
+  };
+
+  std::vector<std::pair<int, odb::dbNet*>> candidates;
+  std::vector<double> len_um(num_z, 0.0);
+  std::vector<int> seg_cnt(num_z, 0);
+  for (const NetData& net : nets_) {
+    if (!net.routed || net.skip || net.wires.empty() || net.terms.size() < 2) {
+      continue;
+    }
+    odb::dbNet* db_net = block_->findNet(net.net->getName().c_str());
+    if (db_net == nullptr || db_net->getWire() != nullptr) {
+      continue;
+    }
+    double min_ga = 0.0;
+    for (odb::dbITerm* iterm : db_net->getITerms()) {
+      const double ga = gate_area_of(iterm->getMTerm());
+      if (ga > 0.0 && (min_ga == 0.0 || ga < min_ga)) {
+        min_ga = ga;
+      }
+    }
+    if (min_ga <= 0.0) {
+      continue;
+    }
+    std::ranges::fill(len_um, 0.0);
+    std::ranges::fill(seg_cnt, 0);
+    for (const OutWire& w : net.wires) {
+      if (w.layer < 0 || w.layer >= num_fr) {
+        continue;
+      }
+      const int z = z_of_fr_[w.layer];
+      if (z < 0 || !layer_has_rule[z]) {
+        continue;
+      }
+      len_um[z]
+          += odb::Point::manhattanDistance(w.begin, w.end) / dbu_per_um;
+      seg_cnt[z]++;
+    }
+    bool maybe = false;
+    for (int z = 0; z + 1 < num_z; z++) {
+      if (!layer_has_rule[z] || len_um[z] <= 0.0) {
+        continue;
+      }
+      const double w_um = layer_width_um[z];
+      const double eff_len = len_um[z] + seg_cnt[z] * w_um;
+      if (layer_min_par[z] > 0.0
+          && (eff_len * w_um / min_ga) >= 0.78 * layer_min_par[z]) {
+        maybe = true;
+        break;
+      }
+      if (layer_min_psr[z] > 0.0 && layer_thickness_um[z] > 0.0
+          && (2.0 * eff_len * layer_thickness_um[z] / min_ga)
+                 >= 0.78 * layer_min_psr[z]) {
+        maybe = true;
+        break;
+      }
+    }
+    if (maybe) {
+      candidates.emplace_back(net.id, db_net);
+    }
+  }
+  if (candidates.empty()) {
+    return {0, 0};
+  }
+
+  ant::AntennaChecker ant_checker(block_->getDb(), logger_);
+  ant_checker.initAntennaRules();
+
+  auto encode_temp_wire = [&](odb::dbNet* db_net, const NetData& net) {
+    if (odb::dbWire* prev = db_net->getWire(); prev != nullptr) {
+      odb::dbWire::destroy(prev);
+    }
+    odb::dbWire* wire = odb::dbWire::create(db_net);
+    odb::dbWireEncoder enc;
+    enc.begin(wire);
+    odb::dbTechNonDefaultRule* ndr = db_net->getNonDefaultRule();
+    for (const OutWire& w : net.wires) {
+      if (w.begin == w.end || w.layer < 0 || w.layer >= num_fr) {
+        continue;
+      }
+      odb::dbTechLayer* tl = odb_layers[w.layer];
+      if (tl == nullptr) {
+        continue;
+      }
+      odb::dbTechLayerRule* lrule
+          = (ndr != nullptr && w.wire_type > 0) ? ndr->getLayerRule(tl)
+                                                : nullptr;
+      if (lrule != nullptr) {
+        enc.newPath(tl, odb::dbWireType::ROUTED, lrule);
+      } else {
+        enc.newPath(tl, odb::dbWireType::ROUTED);
+      }
+      enc.addPoint(w.begin.x(), w.begin.y());
+      enc.addPoint(w.end.x(), w.end.y());
+    }
+    for (const OutVia& v : net.vias) {
+      if (v.def == nullptr) {
+        continue;
+      }
+      const frLayerNum l1_fr = v.def->getLayer1Num();
+      if (l1_fr < 0 || l1_fr >= num_fr) {
+        continue;
+      }
+      odb::dbTechLayer* tl1 = odb_layers[l1_fr];
+      if (tl1 == nullptr) {
+        continue;
+      }
+      odb::dbTechVia* tv = db_tech->findVia(v.def->getName().c_str());
+      odb::dbVia* bv
+          = tv == nullptr ? block_->findVia(v.def->getName().c_str()) : nullptr;
+      if (tv == nullptr && bv == nullptr) {
+        continue;
+      }
+      odb::dbTechLayerRule* lrule
+          = (ndr != nullptr && v.wire_type > 0) ? ndr->getLayerRule(tl1)
+                                                : nullptr;
+      if (lrule != nullptr) {
+        enc.newPath(tl1, odb::dbWireType::ROUTED, lrule);
+      } else {
+        enc.newPath(tl1, odb::dbWireType::ROUTED);
+      }
+      enc.addPoint(v.point.x(), v.point.y());
+      if (tv != nullptr) {
+        enc.addTechVia(tv);
+      } else {
+        enc.addVia(bv);
+      }
+    }
+    enc.end();
+  };
+
+  struct AntScore
+  {
+    int violated_pairs = 0;
+    double sum_excess = 0.0;
+    double max_excess = 0.0;
+    std::vector<std::pair<odb::dbITerm*, int>> pin_layers;
+  };
+  auto eval_check = [&](const ant::NetCheck& nc) -> AntScore {
+    AntScore s;
+    for (const ant::PinCheck& pin : nc.pins) {
+      for (const ant::LayerCheck& lc : pin.layers) {
+        if (!lc.violated || lc.layer == nullptr) {
+          continue;
+        }
+        const frLayer* fl = tech->getLayer(lc.layer->getName());
+        int z = -1;
+        if (fl != nullptr) {
+          for (int fr = std::min<int>(fl->getLayerNum(), num_fr - 1); fr >= 0;
+               fr--) {
+            if (z_of_fr_[fr] >= 0) {
+              z = z_of_fr_[fr];
+              break;
+            }
+          }
+        }
+        s.violated_pairs++;
+        auto add_ratio = [&](const ant::RatioCheck& rc) {
+          if (rc.violated && rc.required > 0.0) {
+            const double ex = rc.actual / rc.required;
+            s.max_excess = std::max(s.max_excess, ex);
+            s.sum_excess += ex - 1.0;
+          }
+        };
+        add_ratio(lc.par);
+        add_ratio(lc.car);
+        if (lc.psr) {
+          add_ratio(*lc.psr);
+        }
+        if (lc.csr) {
+          add_ratio(*lc.csr);
+        }
+        if (z >= 0) {
+          s.pin_layers.emplace_back(pin.gate, z);
+        }
+      }
+    }
+    return s;
+  };
+  auto strictly_better = [](const AntScore& next, const AntScore& cur) {
+    if (next.violated_pairs < cur.violated_pairs) {
+      return true;
+    }
+    if (next.violated_pairs > cur.violated_pairs) {
+      return false;
+    }
+    return next.max_excess < cur.max_excess - 0.01
+           || next.sum_excess < cur.sum_excess - 0.05;
+  };
+  auto rects_closer_than
+      = [](const odb::Rect& a, const odb::Rect& b, const frCoord gap) {
+          const frCoord dx
+              = std::max(b.xMin() - a.xMax(), a.xMin() - b.xMax());
+          const frCoord dy
+              = std::max(b.yMin() - a.yMax(), a.yMin() - b.yMax());
+          return dx < gap && dy < gap;
+        };
+
+  const bool update_fast_grid = record_fixed_ || incremental_active_;
+  int64_t nets_improved = 0;
+  int64_t jumpers_inserted = 0;
+
+  constexpr float kRatioMarginPct = 2.0f;
+  for (const auto& [net_id, db_net] : candidates) {
+    NetData& net = nets_[net_id];
+    encode_temp_wire(db_net, net);
+    ant::NetCheck nc = ant_checker.checkNet(db_net, kRatioMarginPct);
+    AntScore cur_score = eval_check(nc);
+    if (cur_score.violated_pairs == 0) {
+      odb::dbWire::destroy(db_net->getWire());
+      continue;
+    }
+
+    int net_jumpers = 0;
+    constexpr int kMaxJumpersPerNet = 8;
+    for (int iter = 0; iter < kMaxJumpersPerNet && cur_score.violated_pairs > 0;
+         iter++) {
+      // Pick the lowest violating routing layer z < num_z - 1.
+      int target_z = -1;
+      for (const auto& [gate, z] : cur_score.pin_layers) {
+        if (z >= 0 && z + 1 < num_z
+            && (target_z < 0 || z < target_z)) {
+          target_z = z;
+        }
+      }
+      if (target_z < 0) {
+        break;
+      }
+      std::vector<odb::Point> gate_pts;
+      for (const auto& [gate, z] : cur_score.pin_layers) {
+        if (z != target_z || gate == nullptr) {
+          continue;
+        }
+        int gx = 0;
+        int gy = 0;
+        if (gate->getAvgXY(&gx, &gy)) {
+          gate_pts.emplace_back(gx, gy);
+        }
+      }
+
+      const frLayerNum fr_z = layers_[target_z].fr;
+      const bool z_horiz = layers_[target_z].horizontal;
+      const frLayerNum fr_up = layers_[target_z + 1].fr;
+      const bool allow_1layer = !onTracksOnly(fr_up);
+      const bool allow_2layer = (target_z + 2 < num_z);
+      if (!allow_1layer && !allow_2layer) {
+        break;
+      }
+
+      // Compute minimum stub/gap/bridge clearances from tech rules.
+      const int gz = gridLayer(fr_z);
+      const int gup = gridLayer(fr_up);
+      const int gcut = (gz >= 0 && gz + 1 < track_grid_layers_) ? gz + 1 : -1;
+      const frCoord width_z
+          = static_cast<frCoord>(tech->getLayer(fr_z)->getWidth());
+      const frCoord spc_z = std::max(
+          spacing(target_z, width_z, width_z, 0),
+          gz >= 0 ? static_cast<frCoord>(shape_classes_.ruleReach(gz)) : 0);
+      const frCoord width_up
+          = static_cast<frCoord>(tech->getLayer(fr_up)->getWidth());
+      const frCoord spc_up = std::max(
+          spacing(target_z + 1, width_up, width_up, 0),
+          gup >= 0 ? static_cast<frCoord>(shape_classes_.ruleReach(gup)) : 0);
+      const frCoord cut_reach
+          = gcut >= 0 ? static_cast<frCoord>(shape_classes_.ruleReach(gcut))
+                      : 0;
+      const int64_t min_area_z = cleanup_layers_[target_z].rules.min_area;
+      const int64_t min_area_up = cleanup_layers_[target_z + 1].rules.min_area;
+      const frCoord min_area_len_z
+          = (min_area_z > 0 && width_z > 0)
+                ? static_cast<frCoord>((min_area_z + width_z - 1) / width_z)
+                : 0;
+      const frCoord min_area_len_up
+          = (min_area_up > 0 && width_up > 0)
+                ? static_cast<frCoord>((min_area_up + width_up - 1) / width_up)
+                : 0;
+
+      // Gather preferred-direction non-patch segments on fr_z.
+      struct SegCand
+      {
+        size_t idx;
+        int64_t dist;
+        frCoord len;
+      };
+      std::vector<SegCand> segs;
+      for (size_t wi = 0; wi < net.wires.size(); wi++) {
+        const OutWire& w = net.wires[wi];
+        if (w.patch || w.layer != fr_z) {
+          continue;
+        }
+        const bool is_h = w.begin.y() == w.end.y();
+        const bool is_v = w.begin.x() == w.end.x();
+        if ((z_horiz && !is_h) || (!z_horiz && !is_v)) {
+          continue;
+        }
+        const frCoord len = odb::Point::manhattanDistance(w.begin, w.end);
+        if (len < 2 * layers_[target_z + 1].pitch) {
+          continue;
+        }
+        int64_t best_d = std::numeric_limits<int64_t>::max();
+        const odb::Rect wb(w.begin, w.end);
+        for (const odb::Point& gp : gate_pts) {
+          const int64_t dx
+              = std::max<int64_t>({0, wb.xMin() - gp.x(), gp.x() - wb.xMax()});
+          const int64_t dy
+              = std::max<int64_t>({0, wb.yMin() - gp.y(), gp.y() - wb.yMax()});
+          best_d = std::min(best_d, dx + dy);
+        }
+        segs.push_back({wi, best_d, len});
+      }
+      std::ranges::sort(segs, [](const SegCand& a, const SegCand& b) {
+        if (a.dist != b.dist) {
+          return a.dist < b.dist;
+        }
+        return a.len > b.len;
+      });
+
+      const std::vector<br::Coord>& cross_tracks
+          = graph_.layers[target_z + 1].tracks;
+      bool placed_one = false;
+
+      for (size_t sc = 0; sc < segs.size() && sc < 24 && !placed_one; sc++) {
+        const size_t wi = segs[sc].idx;
+        const OutWire orig_w = net.wires[wi];
+        const int wt = orig_w.wire_type;
+        if (wt < 0 || wt >= static_cast<int>(type_vias_.size())
+            || target_z >= static_cast<int>(type_vias_[wt].size())) {
+          continue;
+        }
+        const frViaDef* via_def = type_vias_[wt][target_z];
+        if (via_def == nullptr) {
+          continue;
+        }
+        const frVia probe_via(via_def, odb::Point(0, 0));
+        const odb::Rect bot_pad = probe_via.getLayer1BBox();
+        const odb::Rect top_pad = probe_via.getLayer2BBox();
+        const odb::Rect cut_box = probe_via.getCutBBox();
+        const frCoord pad1_half
+            = z_horiz ? std::max(-bot_pad.xMin(), bot_pad.xMax())
+                      : std::max(-bot_pad.yMin(), bot_pad.yMax());
+        const frCoord pad2_half
+            = z_horiz ? std::max(-top_pad.xMin(), top_pad.xMax())
+                      : std::max(-top_pad.yMin(), top_pad.yMax());
+        const frCoord cut_half
+            = z_horiz ? std::max(-cut_box.xMin(), cut_box.xMax())
+                      : std::max(-cut_box.yMin(), cut_box.yMax());
+
+        const frCoord w_track = z_horiz ? orig_w.begin.y() : orig_w.begin.x();
+        const frCoord w_lo = z_horiz ? std::min(orig_w.begin.x(), orig_w.end.x())
+                                     : std::min(orig_w.begin.y(), orig_w.end.y());
+        const frCoord w_hi = z_horiz ? std::max(orig_w.begin.x(), orig_w.end.x())
+                                     : std::max(orig_w.begin.y(), orig_w.end.y());
+        const frCoord min_stub = std::max(spc_z + pad1_half, min_area_len_z);
+        const frCoord min_span_z = 2 * pad1_half + spc_z;
+        const frCoord min_span_cut = 2 * cut_half + cut_reach;
+        const frCoord min_span_area
+            = std::max<frCoord>(0, min_area_len_up - 2 * pad2_half);
+        const frCoord min_span
+            = std::max({min_span_z, min_span_cut, min_span_area});
+
+        auto it_lo = std::ranges::lower_bound(cross_tracks, w_lo + min_stub);
+        auto it_hi = std::ranges::upper_bound(cross_tracks, w_hi - min_stub);
+        const int idx_lo = static_cast<int>(it_lo - cross_tracks.begin());
+        const int idx_hi = static_cast<int>(it_hi - cross_tracks.begin()) - 1;
+        if (idx_hi <= idx_lo) {
+          continue;
+        }
+
+        // Order candidate cut start indices closest to nearest violated gate.
+        frCoord target_pos = (w_lo + w_hi) / 2;
+        if (!gate_pts.empty()) {
+          int64_t best_d = std::numeric_limits<int64_t>::max();
+          for (const odb::Point& gp : gate_pts) {
+            const frCoord along = z_horiz ? gp.x() : gp.y();
+            const frCoord perp = z_horiz ? gp.y() : gp.x();
+            const int64_t d = std::abs(perp - w_track)
+                              + std::max<int64_t>({0, w_lo - along, along - w_hi});
+            if (d < best_d) {
+              best_d = d;
+              target_pos = std::clamp(along, w_lo, w_hi);
+            }
+          }
+        }
+
+        std::vector<std::pair<int, int>> pair_cands;
+        for (int a = idx_lo; a < idx_hi; a++) {
+          int b = a + 1;
+          while (b <= idx_hi && cross_tracks[b] - cross_tracks[a] < min_span) {
+            b++;
+          }
+          if (b <= idx_hi) {
+            pair_cands.emplace_back(a, b);
+          }
+        }
+        if (pair_cands.empty()) {
+          continue;
+        }
+        std::ranges::sort(
+            pair_cands, [&](const auto& p, const auto& q) {
+              const frCoord mp = (cross_tracks[p.first] + cross_tracks[p.second]) / 2;
+              const frCoord mq = (cross_tracks[q.first] + cross_tracks[q.second]) / 2;
+              return std::abs(mp - target_pos) < std::abs(mq - target_pos);
+            });
+        // Pick up to 12 well-distributed candidates (nearest + mid/spread).
+        std::vector<std::pair<int, int>> sampled;
+        const size_t n_pc = pair_cands.size();
+        for (size_t k = 0; k < std::min<size_t>(8, n_pc); k++) {
+          sampled.push_back(pair_cands[k]);
+        }
+        if (n_pc > 8) {
+          sampled.push_back(pair_cands[n_pc / 2]);
+          sampled.push_back(pair_cands[(3 * n_pc) / 4]);
+          sampled.push_back(pair_cands[n_pc - 1]);
+        }
+
+        for (const auto& [ia, ib] : sampled) {
+          if (placed_one) {
+            break;
+          }
+          const frCoord p1 = cross_tracks[ia];
+          const frCoord p2 = cross_tracks[ib];
+          const odb::Point A = z_horiz ? odb::Point(p1, w_track)
+                                       : odb::Point(w_track, p1);
+          const odb::Point B = z_horiz ? odb::Point(p2, w_track)
+                                       : odb::Point(w_track, p2);
+          const odb::Point W0 = z_horiz ? odb::Point(w_lo, w_track)
+                                        : odb::Point(w_track, w_lo);
+          const odb::Point W1 = z_horiz ? odb::Point(w_hi, w_track)
+                                        : odb::Point(w_track, w_hi);
+
+          // 1. Topology & same-net clearance on layer z in the cut region.
+          const OutVia va{via_def, A, wt};
+          const OutVia vb{via_def, B, wt};
+          const frVia fva(via_def, A);
+          const frVia fvb(via_def, B);
+          odb::Rect cut_env = fva.getLayer1BBox();
+          cut_env.merge(fvb.getLayer1BBox());
+          bool safe_z = true;
+          for (size_t k = 0; k < net.wires.size() && safe_z; k++) {
+            if (k == wi || net.wires[k].layer != fr_z) {
+              continue;
+            }
+            if (rects_closer_than(wireShape(net.wires[k]).rect, cut_env, spc_z)) {
+              safe_z = false;
+            }
+          }
+          for (size_t k = 0; k < net.vias.size() && safe_z; k++) {
+            const OutVia& ev = net.vias[k];
+            if (ev.def->getLayer1Num() == fr_z) {
+              const frVia fv(ev.def, ev.point);
+              if (rects_closer_than(fv.getLayer1BBox(), cut_env, spc_z)) {
+                safe_z = false;
+              }
+            }
+            if (ev.def->getLayer2Num() == fr_z) {
+              const frVia fv(ev.def, ev.point);
+              if (rects_closer_than(fv.getLayer2BBox(), cut_env, spc_z)) {
+                safe_z = false;
+              }
+            }
+            if (ev.def->getCutLayerNum() == via_def->getCutLayerNum()) {
+              const frVia fv(ev.def, ev.point);
+              if (rects_closer_than(fv.getCutBBox(), fva.getCutBBox(), cut_reach)
+                  || rects_closer_than(
+                      fv.getCutBBox(), fvb.getCutBBox(), cut_reach)) {
+                safe_z = false;
+              }
+            }
+          }
+          for (const auto& [pl, pp] : net.pin_points) {
+            if (pl == fr_z
+                && rects_closer_than(odb::Rect(pp, pp), cut_env, spc_z)) {
+              safe_z = false;
+              break;
+            }
+          }
+          if (!safe_z) {
+            continue;
+          }
+          bool on_pin = false;
+          for (const odb::Point& p : {A, B}) {
+            for (const frLayerNum pl : {fr_z, fr_up}) {
+              forEachNetPinAt(design_->getRegionQuery(),
+                              net.net,
+                              pl,
+                              p,
+                              [&](const frBlockObject*, const odb::Rect&) {
+                                on_pin = true;
+                              });
+            }
+          }
+          if (on_pin) {
+            continue;
+          }
+
+          // Try 1-layer jumper (z -> z+1 -> z).
+          if (allow_1layer) {
+            const OutWire w_bridge{fr_up, A, B, false, wt};
+            const OutWire w_left{fr_z, W0, A, false, wt};
+            const OutWire w_right{fr_z, B, W1, false, wt};
+            const RShape s_bridge = wireShape(w_bridge);
+            odb::Rect up_env = s_bridge.rect;
+            up_env.merge(fva.getLayer2BBox());
+            up_env.merge(fvb.getLayer2BBox());
+            // Same-net clearance on fr_up.
+            bool safe_up = true;
+            for (const OutWire& ew : net.wires) {
+              if (ew.layer == fr_up
+                  && rects_closer_than(wireShape(ew).rect, up_env, spc_up)) {
+                safe_up = false;
+                break;
+              }
+            }
+            for (const OutVia& ev : net.vias) {
+              if (!safe_up) {
+                break;
+              }
+              if (ev.def->getLayer1Num() == fr_up) {
+                const frVia fv(ev.def, ev.point);
+                if (rects_closer_than(fv.getLayer1BBox(), up_env, spc_up)) {
+                  safe_up = false;
+                }
+              }
+              if (ev.def->getLayer2Num() == fr_up) {
+                const frVia fv(ev.def, ev.point);
+                if (rects_closer_than(fv.getLayer2BBox(), up_env, spc_up)) {
+                  safe_up = false;
+                }
+              }
+            }
+            for (const auto& [pl, pp] : net.pin_points) {
+              if (pl == fr_up
+                  && rects_closer_than(odb::Rect(pp, pp), up_env, spc_up)) {
+                safe_up = false;
+                break;
+              }
+            }
+            if (safe_up) {
+              // Inter-net and fixed-shape DRC check for all new shapes.
+              std::vector<RShape> new_shapes;
+              new_shapes.push_back(wireShape(w_left));
+              new_shapes.push_back(wireShape(w_right));
+              new_shapes.push_back(s_bridge);
+              viaShapes(va, new_shapes);
+              viaShapes(vb, new_shapes);
+              bool drc_ok = true;
+              for (const RShape& ns : new_shapes) {
+                if (shapeConflicts(ns, net.id, nullptr)) {
+                  drc_ok = false;
+                  break;
+                }
+              }
+              if (drc_ok) {
+                // Verify exact antenna improvement before committing.
+                net.wires[wi] = w_left;
+                net.wires.push_back(w_right);
+                net.wires.push_back(w_bridge);
+                net.vias.push_back(va);
+                net.vias.push_back(vb);
+                encode_temp_wire(db_net, net);
+                const ant::NetCheck next_nc
+                    = ant_checker.checkNet(db_net, kRatioMarginPct);
+                const AntScore next_score = eval_check(next_nc);
+                if (strictly_better(next_score, cur_score)) {
+                  const RShape old_s = wireShape(orig_w);
+                  br::FastGridBuilder::PendingRemovals pending;
+                  changeShape(old_s,
+                              routedType(old_s.role),
+                              net.id,
+                              false,
+                              nullptr,
+                              update_fast_grid ? &pending : nullptr,
+                              update_fast_grid);
+                  if (update_fast_grid) {
+                    fast_builder_.flush(pending);
+                  }
+                  for (const RShape& ns : new_shapes) {
+                    changeShape(ns,
+                                routedType(ns.role),
+                                net.id,
+                                true,
+                                nullptr,
+                                nullptr,
+                                update_fast_grid);
+                  }
+                  shapesOf(net, net.shapes);
+                  cur_score = std::move(next_score);
+                  net_jumpers++;
+                  placed_one = true;
+                  continue;
+                }
+                // Revert trial.
+                net.wires[wi] = orig_w;
+                net.wires.pop_back();
+                net.wires.pop_back();
+                net.vias.pop_back();
+                net.vias.pop_back();
+              }
+            }
+          }
+        }
+      }
+      if (!placed_one) {
+        break;
+      }
+    }
+
+    if (odb::dbWire* tmp = db_net->getWire(); tmp != nullptr) {
+      odb::dbWire::destroy(tmp);
+    }
+    if (net_jumpers > 0) {
+      nets_improved++;
+      jumpers_inserted += net_jumpers;
+    }
+  }
+
+  return {nets_improved, jumpers_inserted};
+}
+
+std::pair<int64_t, int64_t> BonnRouteDRImpl::upgradeMultiCutVias()
+{
+  if (layers_.size() < 2) {
+    return {0, 0};
+  }
+  frTechObject* tech = design_->getTech();
+  const int num_z = static_cast<int>(layers_.size());
+  const int num_fr = static_cast<int>(z_of_fr_.size());
+  const frCoord mfg = std::max<frCoord>(1, tech->getManufacturingGrid());
+  auto snap_mfg = [mfg](const frCoord v) -> frCoord {
+    return (v >= 0 ? (v / mfg) : -((-v + mfg - 1) / mfg)) * mfg;
+  };
+
+  std::vector<std::vector<const frViaDef*>> cands(num_z - 1);
+  bool any_cand = false;
+  for (int z = 0; z + 1 < num_z; z++) {
+    if (type_vias_.empty() || z >= static_cast<int>(type_vias_[0].size())
+        || type_vias_[0][z] == nullptr) {
+      continue;
+    }
+    const frViaDef* def1 = type_vias_[0][z];
+    const frLayerNum fr_lo = layers_[z].fr;
+    const frLayerNum fr_hi = layers_[z + 1].fr;
+    const frLayerNum fr_cut = def1->getCutLayerNum();
+    const frLayer* cut_layer = tech->getLayer(fr_cut);
+    if (cut_layer == nullptr) {
+      continue;
+    }
+    // 1. Prefer explicit default 2-cut LEF VIA definitions on layers without
+    //    LEF58 cut classes (avoid wide-wire/PDN multi-cut vias that require
+    //    specialized LEF58 enclosure rules on standard-width signal wires).
+    const bool has_cut_classes
+        = !shape_classes_.layer(br::viaGridLayer(z)).cut_classes.empty();
+    if (!has_cut_classes && !onTracksOnly(fr_lo) && !onTracksOnly(fr_hi)) {
+      const frVia v1_ref(def1);
+      const frCoord max_w1 = 2 * std::max(v1_ref.getLayer1BBox().dx(),
+                                          v1_ref.getLayer1BBox().dy());
+      const frCoord max_w2 = 2 * std::max(v1_ref.getLayer2BBox().dx(),
+                                          v1_ref.getLayer2BBox().dy());
+      for (const frViaDef* vd : cut_layer->getViaDefs()) {
+        if (vd == nullptr || !vd->getDefault() || vd->getLayer1Num() != fr_lo
+            || vd->getLayer2Num() != fr_hi || vd->getCutFigs().size() != 2) {
+          continue;
+        }
+        const frVia vc(vd);
+        if (std::min(vc.getLayer1BBox().dx(), vc.getLayer1BBox().dy()) > max_w1
+            || std::min(vc.getLayer2BBox().dx(), vc.getLayer2BBox().dy())
+                   > max_w2) {
+          continue;
+        }
+        cands[z].push_back(vd);
+      }
+    }
+    std::ranges::sort(cands[z], [](const frViaDef* a, const frViaDef* b) {
+      const frVia va(a);
+      const frVia vb(b);
+      const int64_t aa
+          = va.getLayer1BBox().area() + va.getLayer2BBox().area();
+      const int64_t ab
+          = vb.getLayer1BBox().area() + vb.getLayer2BBox().area();
+      if (aa != ab) {
+        return aa < ab;
+      }
+      return a->getName() < b->getName();
+    });
+    // 2. Optional synthesis from ODB VIARULE GENERATE when multi_cut_vias >= 2
+    //    on bidirectional layers without LEF58 cut classes.
+    if (cands[z].empty() && params_.multi_cut_vias >= 2 && block_ != nullptr
+        && !onTracksOnly(fr_lo) && !onTracksOnly(fr_hi) && !has_cut_classes) {
+      odb::dbTech* db_tech = block_->getDb()->getTech();
+      odb::dbTechLayer* odb_lo = db_tech != nullptr
+                                     ? db_tech->findLayer(
+                                           tech->getLayer(fr_lo)->getName().c_str())
+                                     : nullptr;
+      odb::dbTechLayer* odb_cut = db_tech != nullptr
+                                      ? db_tech->findLayer(
+                                            cut_layer->getName().c_str())
+                                      : nullptr;
+      odb::dbTechLayer* odb_hi = db_tech != nullptr
+                                     ? db_tech->findLayer(
+                                           tech->getLayer(fr_hi)->getName().c_str())
+                                     : nullptr;
+      odb::dbTechViaGenerateRule* chosen_rule = nullptr;
+      odb::dbTechViaLayerRule* lr_lo = nullptr;
+      odb::dbTechViaLayerRule* lr_cut = nullptr;
+      odb::dbTechViaLayerRule* lr_hi = nullptr;
+      if (odb_lo != nullptr && odb_cut != nullptr && odb_hi != nullptr) {
+        for (odb::dbTechViaGenerateRule* r : db_tech->getViaGenerateRules()) {
+          if (r->getViaLayerRuleCount() != 3) {
+            continue;
+          }
+          odb::dbTechViaLayerRule* a = nullptr;
+          odb::dbTechViaLayerRule* b = nullptr;
+          odb::dbTechViaLayerRule* c = nullptr;
+          for (uint32_t k = 0; k < 3; k++) {
+            odb::dbTechViaLayerRule* lr = r->getViaLayerRule(k);
+            if (lr->getLayer() == odb_lo) {
+              a = lr;
+            } else if (lr->getLayer() == odb_cut) {
+              b = lr;
+            } else if (lr->getLayer() == odb_hi) {
+              c = lr;
+            }
+          }
+          if (a != nullptr && b != nullptr && c != nullptr) {
+            if (chosen_rule == nullptr || r->isDefault()) {
+              chosen_rule = r;
+              lr_lo = a;
+              lr_cut = b;
+              lr_hi = c;
+              if (r->isDefault()) {
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (chosen_rule != nullptr) {
+        const frVia v1(def1);
+        const odb::Rect c1 = v1.getCutBBox();
+        const odb::Rect b1 = v1.getLayer1BBox();
+        const odb::Rect t1 = v1.getLayer2BBox();
+        odb::Rect rcut;
+        const bool has_rcut = lr_cut->hasRect() && (lr_cut->getRect(rcut), true);
+        const frCoord cw = (has_rcut && rcut.dx() > 0) ? rcut.dx() : c1.dx();
+        const frCoord ch = (has_rcut && rcut.dy() > 0) ? rcut.dy() : c1.dy();
+        int spx = 0;
+        int spy = 0;
+        if (lr_cut->hasSpacing()) {
+          lr_cut->getSpacing(spx, spy);
+        }
+        const frCoord min_c_spc
+            = cut_layer->hasCutSpacing() ? cut_layer->getCutSpacingValue() : 0;
+        const frCoord pitch_x = std::max<frCoord>(spx, cw + min_c_spc);
+        const frCoord pitch_y = std::max<frCoord>(spy, ch + min_c_spc);
+        int e1x = 0;
+        int e1y = 0;
+        if (lr_lo->hasEnclosure()) {
+          lr_lo->getEnclosure(e1x, e1y);
+        }
+        int e2x = 0;
+        int e2y = 0;
+        if (lr_hi->hasEnclosure()) {
+          lr_hi->getEnclosure(e2x, e2y);
+        }
+        const frCoord enc1_x = std::max<frCoord>(
+            e1x, std::max(c1.xMin() - b1.xMin(), b1.xMax() - c1.xMax()));
+        const frCoord enc1_y = std::max<frCoord>(
+            e1y, std::max(c1.yMin() - b1.yMin(), b1.yMax() - c1.yMax()));
+        const frCoord enc2_x = std::max<frCoord>(
+            e2x, std::max(c1.xMin() - t1.xMin(), t1.xMax() - c1.xMax()));
+        const frCoord enc2_y = std::max<frCoord>(
+            e2y, std::max(c1.yMin() - t1.yMin(), t1.yMax() - c1.yMax()));
+        auto make_2cut = [&](const bool horiz, const char* suffix) {
+          const frCoord step = horiz ? pitch_x : pitch_y;
+          if (cw <= 0 || ch <= 0 || step <= 0) {
+            return;
+          }
+          const frCoord lo_c = snap_mfg(-(step / 2));
+          const frCoord hi_c = lo_c + ((step + mfg - 1) / mfg) * mfg;
+          const odb::Rect cut_a
+              = horiz ? odb::Rect(lo_c - cw / 2, -ch / 2, lo_c + cw / 2, ch / 2)
+                      : odb::Rect(-cw / 2, lo_c - ch / 2, cw / 2, lo_c + ch / 2);
+          const odb::Rect cut_b
+              = horiz ? odb::Rect(hi_c - cw / 2, -ch / 2, hi_c + cw / 2, ch / 2)
+                      : odb::Rect(-cw / 2, hi_c - ch / 2, cw / 2, hi_c + ch / 2);
+          if (horiz && (cut_b.xMin() - cut_a.xMax()) < min_c_spc) {
+            return;
+          }
+          if (!horiz && (cut_b.yMin() - cut_a.yMax()) < min_c_spc) {
+            return;
+          }
+          odb::Rect ucut = cut_a;
+          ucut.merge(cut_b);
+          const odb::Rect bot_box(ucut.xMin() - enc1_x,
+                                  ucut.yMin() - enc1_y,
+                                  ucut.xMax() + enc1_x,
+                                  ucut.yMax() + enc1_y);
+          const odb::Rect top_box(ucut.xMin() - enc2_x,
+                                  ucut.yMin() - enc2_y,
+                                  ucut.xMax() + enc2_x,
+                                  ucut.yMax() + enc2_y);
+          const std::string name = chosen_rule->getName() + suffix;
+          const frViaDef* existing = nullptr;
+          for (const auto& uv : tech->getVias()) {
+            if (uv->getName() == name) {
+              existing = uv.get();
+              break;
+            }
+          }
+          if (existing != nullptr) {
+            cands[z].push_back(existing);
+            return;
+          }
+          auto vd = std::make_unique<frViaDef>(name);
+          auto bot = std::make_unique<frRect>();
+          bot->setBBox(bot_box);
+          bot->setLayerNum(fr_lo);
+          vd->addLayer1Fig(std::move(bot));
+          auto top = std::make_unique<frRect>();
+          top->setBBox(top_box);
+          top->setLayerNum(fr_hi);
+          vd->addLayer2Fig(std::move(top));
+          for (const odb::Rect& cb : {cut_a, cut_b}) {
+            auto cf = std::make_unique<frRect>();
+            cf->setBBox(cb);
+            cf->setLayerNum(fr_cut);
+            vd->addCutFig(std::move(cf));
+          }
+          if (def1->getCutClassIdx() >= 0) {
+            vd->setCutClassIdx(def1->getCutClassIdx());
+          }
+          vd->setAddedByRouter(true);
+          if (const frViaDef* added = tech->addVia(std::move(vd));
+              added != nullptr) {
+            cands[z].push_back(added);
+          }
+        };
+        make_2cut(true, "_BR2H");
+        make_2cut(false, "_BR2V");
+      }
+    }
+    if (!cands[z].empty()) {
+      any_cand = true;
+    }
+  }
+  if (!any_cand) {
+    return {0, 0};
+  }
+
+  std::vector<frCoord> spc_layer(num_z, 0);
+  std::vector<frCoord> cut_spc_z(num_z - 1, 0);
+  for (int z = 0; z < num_z; z++) {
+    const frCoord w = static_cast<frCoord>(tech->getLayer(layers_[z].fr)->getWidth());
+    const int g = gridLayer(layers_[z].fr);
+    spc_layer[z] = std::max(
+        spacing(z, w, w, 0),
+        g >= 0 ? static_cast<frCoord>(shape_classes_.ruleReach(g)) : 0);
+    if (z + 1 < num_z) {
+      const int gc = (g >= 0 && g + 1 < track_grid_layers_) ? g + 1 : -1;
+      cut_spc_z[z]
+          = gc >= 0 ? static_cast<frCoord>(shape_classes_.ruleReach(gc)) : 0;
+    }
+  }
+
+  auto rects_closer_than
+      = [](const odb::Rect& a, const odb::Rect& b, const frCoord gap) {
+          const frCoord dx
+              = std::max(b.xMin() - a.xMax(), a.xMin() - b.xMax());
+          const frCoord dy
+              = std::max(b.yMin() - a.yMax(), a.yMin() - b.yMax());
+          return dx < gap && dy < gap;
+        };
+
+  auto candidate_ok = [&](const NetData& net,
+                          const size_t vi,
+                          const int z,
+                          const frViaDef* mc_def,
+                          std::vector<RShape>& out_shapes) -> bool {
+    const odb::Point pt = net.vias[vi].point;
+    const frLayerNum fr_lo = layers_[z].fr;
+    const frLayerNum fr_hi = layers_[z + 1].fr;
+    const frLayerNum fr_cut = mc_def->getCutLayerNum();
+    out_shapes.clear();
+    viaShapes({mc_def, pt, 0}, out_shapes);
+    // 1. Inter-net and fixed-shape legality.
+    for (const RShape& s : out_shapes) {
+      if (shapeConflicts(s, net.id, nullptr)) {
+        return false;
+      }
+    }
+    // 2. Same-net clearance: do not introduce spacing or cut-spacing violations
+    //    with non-touching shapes/vias of the same net.
+    const frVia mv(mc_def, pt);
+    const odb::Rect pad_lo = mv.getLayer1BBox();
+    const odb::Rect pad_hi = mv.getLayer2BBox();
+    const odb::dbTransform xform(pt);
+    std::vector<odb::Rect> new_cuts;
+    for (const auto& fig : mc_def->getCutFigs()) {
+      odb::Rect cr = fig->getBBox();
+      xform.apply(cr);
+      new_cuts.push_back(cr);
+    }
+    const frCoord s_lo = spc_layer[z];
+    const frCoord s_hi = spc_layer[z + 1];
+    const frCoord s_cut = cut_spc_z[z];
+    for (const OutWire& w : net.wires) {
+      if (w.layer == fr_lo) {
+        const odb::Rect r = wireShape(w).rect;
+        if (!r.intersects(pad_lo) && rects_closer_than(r, pad_lo, s_lo)) {
+          return false;
+        }
+      } else if (w.layer == fr_hi) {
+        const odb::Rect r = wireShape(w).rect;
+        if (!r.intersects(pad_hi) && rects_closer_than(r, pad_hi, s_hi)) {
+          return false;
+        }
+      }
+    }
+    for (size_t k = 0; k < net.vias.size(); k++) {
+      if (k == vi) {
+        continue;
+      }
+      const OutVia& ev = net.vias[k];
+      const frVia fv(ev.def, ev.point);
+      if (ev.def->getLayer1Num() == fr_lo) {
+        const odb::Rect r = fv.getLayer1BBox();
+        if (!r.intersects(pad_lo) && rects_closer_than(r, pad_lo, s_lo)) {
+          return false;
+        }
+      }
+      if (ev.def->getLayer2Num() == fr_lo) {
+        const odb::Rect r = fv.getLayer2BBox();
+        if (!r.intersects(pad_lo) && rects_closer_than(r, pad_lo, s_lo)) {
+          return false;
+        }
+      }
+      if (ev.def->getLayer1Num() == fr_hi) {
+        const odb::Rect r = fv.getLayer1BBox();
+        if (!r.intersects(pad_hi) && rects_closer_than(r, pad_hi, s_hi)) {
+          return false;
+        }
+      }
+      if (ev.def->getLayer2Num() == fr_hi) {
+        const odb::Rect r = fv.getLayer2BBox();
+        if (!r.intersects(pad_hi) && rects_closer_than(r, pad_hi, s_hi)) {
+          return false;
+        }
+      }
+      if (ev.def->getCutLayerNum() == fr_cut && s_cut > 0) {
+        const odb::dbTransform ex(ev.point);
+        for (const auto& ef : ev.def->getCutFigs()) {
+          odb::Rect er = ef->getBBox();
+          ex.apply(er);
+          for (const odb::Rect& nc : new_cuts) {
+            if (rects_closer_than(er, nc, s_cut)) {
+              return false;
+            }
+          }
+        }
+      }
+    }
+    return true;
+  };
+
+  auto via_eligible = [&](const NetData& net, const size_t vi, int& out_z) {
+    const OutVia& va = net.vias[vi];
+    if (va.def == nullptr || va.wire_type != 0
+        || va.def->getCutFigs().size() != 1) {
+      return false;
+    }
+    const frLayerNum fr_lo = va.def->getLayer1Num();
+    const frLayerNum fr_hi = va.def->getLayer2Num();
+    if (fr_lo < 0 || fr_lo >= num_fr || fr_hi < 0 || fr_hi >= num_fr) {
+      return false;
+    }
+    const int z = z_of_fr_[fr_lo];
+    if (z < 0 || z + 1 >= num_z || layers_[z + 1].fr != fr_hi
+        || cands[z].empty()) {
+      return false;
+    }
+    if (atAccessPoint(net, fr_lo, va.point)
+        || atAccessPoint(net, fr_hi, va.point)) {
+      return false;
+    }
+    bool on_pin = false;
+    for (const frLayerNum pl : {fr_lo, fr_hi}) {
+      forEachNetPinAt(design_->getRegionQuery(),
+                      net.net,
+                      pl,
+                      va.point,
+                      [&](const frBlockObject*, const odb::Rect&) {
+                        on_pin = true;
+                      });
+    }
+    if (on_pin) {
+      return false;
+    }
+    out_z = z;
+    return true;
+  };
+
+  // Parallel read-only pre-screen.
+  const size_t num_nets = nets_.size();
+  std::vector<uint8_t> may_upgrade(num_nets, 0);
+  const int threads = std::max(1, static_cast<int>(workers_.size()));
+  std::vector<int64_t> thread_eligible(threads, 0);
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 64)
+  for (size_t ni = 0; ni < num_nets; ni++) {
+    const NetData& net = nets_[ni];
+    if (!net.routed || net.skip || net.wire_type != 0 || net.vias.empty()) {
+      continue;
+    }
+    const int tid = omp_get_thread_num();
+    std::vector<RShape> tmp;
+    for (size_t vi = 0; vi < net.vias.size(); vi++) {
+      int z = -1;
+      if (!via_eligible(net, vi, z)) {
+        continue;
+      }
+      thread_eligible[tid]++;
+      if (!may_upgrade[ni]) {
+        for (const frViaDef* mc_def : cands[z]) {
+          if (candidate_ok(net, vi, z, mc_def, tmp)) {
+            may_upgrade[ni] = 1;
+            break;
+          }
+        }
+      }
+    }
+  }
+  int64_t eligible = 0;
+  for (const int64_t c : thread_eligible) {
+    eligible += c;
+  }
+
+  const bool update_fast_grid = record_fixed_ || incremental_active_;
+  int64_t upgraded = 0;
+  std::vector<RShape> old_shapes;
+  std::vector<RShape> new_shapes;
+  for (size_t ni = 0; ni < num_nets; ni++) {
+    if (!may_upgrade[ni]) {
+      continue;
+    }
+    NetData& net = nets_[ni];
+    bool net_changed = false;
+    for (size_t vi = 0; vi < net.vias.size(); vi++) {
+      int z = -1;
+      if (!via_eligible(net, vi, z)) {
+        continue;
+      }
+      for (const frViaDef* mc_def : cands[z]) {
+        if (!candidate_ok(net, vi, z, mc_def, new_shapes)) {
+          continue;
+        }
+        old_shapes.clear();
+        viaShapes(net.vias[vi], old_shapes);
+        br::FastGridBuilder::PendingRemovals pending;
+        for (const RShape& os : old_shapes) {
+          changeShape(os,
+                      routedType(os.role),
+                      net.id,
+                      false,
+                      nullptr,
+                      update_fast_grid ? &pending : nullptr,
+                      update_fast_grid);
+        }
+        if (update_fast_grid) {
+          fast_builder_.flush(pending);
+        }
+        for (const RShape& ns : new_shapes) {
+          changeShape(ns,
+                      routedType(ns.role),
+                      net.id,
+                      true,
+                      nullptr,
+                      nullptr,
+                      update_fast_grid);
+        }
+        net.vias[vi].def = mc_def;
+        upgraded++;
+        net_changed = true;
+        break;
+      }
+    }
+    if (net_changed) {
+      shapesOf(net, net.shapes);
+    }
+  }
+  return {upgraded, eligible};
 }
 
 struct BonnRouteDRImpl::NotchFillIndex

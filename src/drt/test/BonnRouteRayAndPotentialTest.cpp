@@ -188,6 +188,7 @@ void testRayFastForwardBitExact()
   int64_t total_fg_fast = 0;
   int64_t total_inline = 0;
   int64_t total_settled = 0;
+  int64_t total_pat_hits = 0;
 
   for (int c = 0; c < 250; c++) {
     TrackGraph g;
@@ -364,9 +365,28 @@ void testRayFastForwardBitExact()
 
     PathSearch ps(g, f);
     q.ray_fast_forward = false;
+    q.pattern_fast_path = false;
     const SearchResult r_plain = ps.run(q);
     q.ray_fast_forward = true;
+    q.pattern_fast_path = false;
     const SearchResult r_fast = ps.run(q);
+    q.pattern_fast_path = true;
+    const SearchResult r_pat = ps.run(q);
+
+    CHECK(r_pat.found == r_plain.found, "case %d: pat found mismatch", c);
+    CHECK(r_pat.aborted == r_plain.aborted, "case %d: pat aborted mismatch", c);
+    CHECK(r_pat.cost == r_plain.cost,
+          "case %d: pat cost %lld != %lld",
+          c,
+          static_cast<long long>(r_pat.cost),
+          static_cast<long long>(r_plain.cost));
+    if (r_pat.found) {
+      CHECK(!r_pat.path.empty(), "case %d: pat empty path", c);
+      CHECK(r_pat.path.front() == r_pat.target_vertex,
+            "case %d: pat front != target_vertex",
+            c);
+    }
+    total_pat_hits += r_pat.pattern_fast_hits;
 
     CHECK(r_fast.found == r_plain.found, "case %d: found mismatch", c);
     CHECK(r_fast.aborted == r_plain.aborted, "case %d: aborted mismatch", c);
@@ -408,6 +428,7 @@ void testRayFastForwardBitExact()
   }
 
   CHECK(total_inline > 0, "expected positive inline ray steps");
+  CHECK(total_pat_hits > 0, "expected positive pattern fast-path hits");
   CHECK(total_pops_fast < total_pops_plain,
         "expected fewer heap pops: fast=%lld plain=%lld",
         static_cast<long long>(total_pops_fast),

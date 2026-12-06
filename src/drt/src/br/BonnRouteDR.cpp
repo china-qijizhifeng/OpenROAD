@@ -589,6 +589,30 @@ void BonnRouteDRImpl::main()
           iso_fixed);
     }
   }
+  if (params_.post_route_antenna_jumpers && !incremental_active_) {
+    const double ant_start = timer.elapsed();
+    const auto [ant_nets, ant_jumpers] = insertAntennaJumpers();
+    if (params_.verbose && (ant_nets > 0 || ant_jumpers > 0)) {
+      logger_->report(
+          "BonnRoute DR antenna jumpers: {} jumpers on {} nets, {:.2f}s.",
+          ant_jumpers,
+          ant_nets,
+          timer.elapsed() - ant_start);
+    }
+  }
+  if (params_.multi_cut_vias > 0) {
+    const double mc_start = timer.elapsed();
+    const auto [mc_upgraded, mc_eligible] = upgradeMultiCutVias();
+    if (params_.verbose && (mc_upgraded > 0 || mc_eligible > 0)) {
+      logger_->report(
+          "BonnRoute DR multi-cut vias: {} of {} eligible vias upgraded "
+          "({:.1f}%), {:.2f}s.",
+          mc_upgraded,
+          mc_eligible,
+          mc_eligible > 0 ? 100.0 * mc_upgraded / mc_eligible : 0.0,
+          timer.elapsed() - mc_start);
+    }
+  }
   if (params_.verbose) {
     logger_->report("BonnRoute DR routing digest {:016x}.", routingDigest());
   }
@@ -646,6 +670,7 @@ void BonnRouteDRImpl::main()
   int64_t heap_pops = 0;
   int64_t held_pops = 0;
   int64_t ray_inline_steps = 0;
+  int64_t pattern_fast_hits = 0;
   int64_t settled = 0;
   int64_t intervals = 0;
   int64_t labels = 0;
@@ -672,6 +697,7 @@ void BonnRouteDRImpl::main()
     heap_pops += w.heap_pops;
     held_pops += w.held_pops;
     ray_inline_steps += w.ray_inline_steps;
+    pattern_fast_hits += w.pattern_fast_hits;
     settled += w.settled;
     if (w.interval_search) {
       intervals += w.interval_search->intervals();
@@ -1053,12 +1079,16 @@ void BonnRouteDRImpl::main()
     if (!params_.use_intervals) {
       logger_->report(
           "BonnRoute DR vertex search queue: {} of {} heap pops answered by "
-          "the last pushed item ({:.1f}%), {} inline ray steps ({:.2f} "
-          "pops/settled, {:.2f} fast-grid/settled).",
+          "the last pushed item ({:.1f}%), {} inline ray steps, {} of {} "
+          "pattern fast-path ({:.1f}%) ({:.2f} pops/settled, {:.2f} "
+          "fast-grid/settled).",
           held_pops,
           heap_pops,
           heap_pops > 0 ? 100.0 * held_pops / heap_pops : 0.0,
           ray_inline_steps,
+          pattern_fast_hits,
+          searches,
+          searches > 0 ? 100.0 * pattern_fast_hits / searches : 0.0,
           settled > 0 ? static_cast<double>(heap_pops) / settled : 0.0,
           settled > 0 ? static_cast<double>(fast_grid_queries) / settled : 0.0);
     }
