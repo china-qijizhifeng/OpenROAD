@@ -1812,7 +1812,12 @@ void BonnRouteDRImpl::routeIncremental(std::vector<odb::Rect>& regions)
   }
   if (!stats.inst_regions.empty()) {
     // Routed nets whose shapes meet a changed instance: checked for pieces
-    // that became illegal.
+    // that became illegal. Pre-filter against the union bbox of changed
+    // instances so untouched nets skip the per-region inner loop.
+    odb::Rect inst_union = stats.inst_regions.front();
+    for (size_t ri = 1; ri < stats.inst_regions.size(); ri++) {
+      inst_union.merge(stats.inst_regions[ri]);
+    }
     for (NetData& data : nets_) {
       if (!data.input_present || terms_changed[data.id]
           || !routableType(data)) {
@@ -1820,6 +1825,9 @@ void BonnRouteDRImpl::routeIncremental(std::vector<odb::Rect>& regions)
       }
       const bool near
           = std::ranges::any_of(data.input_shapes, [&](const RShape& sh) {
+              if (!inst_union.intersects(sh.rect)) {
+                return false;
+              }
               return std::ranges::any_of(
                   stats.inst_regions,
                   [&](const odb::Rect& r) { return r.intersects(sh.rect); });

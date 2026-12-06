@@ -1903,7 +1903,9 @@ void FlexDRWorker::writeGCPatchesToDRWorker(
     }
     tmp_pwire->addToNet(net);
     std::unique_ptr<drConnFig> tmp(std::move(tmp_pwire));
-    getWorkerRegionQuery().add(tmp.get());
+    if (!getWorkerRegionQuery().isEmpty()) {
+      getWorkerRegionQuery().add(tmp.get());
+    }
     net->addRoute(std::move(tmp));
   }
 }

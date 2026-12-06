@@ -185,7 +185,7 @@ void SimplePotential::prepare(const LayerCostRates& rates,
   const size_t raw_n = targets.size();
   std::vector<size_t> kept;
   kept.reserve(raw_n);
-  if (raw_n > 1 && raw_n <= 128) {
+  if (raw_n > 1) {
     std::vector<size_t> order(raw_n);
     for (size_t b = 0; b < raw_n; b++) {
       order[b] = b;
@@ -193,14 +193,18 @@ void SimplePotential::prepare(const LayerCostRates& rates,
     std::ranges::sort(order, [&](const size_t a, const size_t b) {
       return targets[a].terminal_cost < targets[b].terminal_cost;
     });
+    // Full pairwise dominance for <= 128 targets; bounded top-32 check for
+    // larger high-fanout target sets (still O(n), zero heuristic loosening).
+    const size_t max_check = raw_n <= 128 ? raw_n : 32;
     for (const size_t bi : order) {
       const TargetRectangle& b = targets[bi];
       if (b.terminal_cost >= kInfCost) {
         continue;
       }
       bool dominated = false;
-      for (const size_t ai : kept) {
-        const TargetRectangle& a = targets[ai];
+      const size_t limit = std::min(kept.size(), max_check);
+      for (size_t ki = 0; ki < limit; ki++) {
+        const TargetRectangle& a = targets[kept[ki]];
         const Cost dx = std::max<Cost>({0, a.xlo - b.xlo, b.xhi - a.xhi});
         const Cost dy = std::max<Cost>({0, a.ylo - b.ylo, b.yhi - a.yhi});
         const Cost d = pointDistance(a.z, b.z, dx, dy);

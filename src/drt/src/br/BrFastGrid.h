@@ -406,6 +406,18 @@ class FastGridReader
   // be nullptr (checked once per search).
   uint64_t wiringWordUnchecked(const int z, const int i, const int j)
   {
+    if (static_cast<unsigned>(z) < 64u) {
+      const uint64_t bit = uint64_t{1} << z;
+      if ((fast_wiring_mask_ & bit) != 0) {
+        return grid_->denseWiringRow(z, i)[j];
+      }
+      if ((dense_layer_mask_ & bit) != 0) {
+        const TrackBounds& b = wiring_bounds_[z];
+        if (i < b.lo || i > b.hi) {
+          return grid_->denseWiringRow(z, i)[j];
+        }
+      }
+    }
     Cursor& c = wiring_[slot(z, i)];
     if (c.z == z && c.i == i) {
       if (c.row != nullptr) {
@@ -419,6 +431,18 @@ class FastGridReader
   }
   uint64_t viaWordUnchecked(const int z, const int i, const int v)
   {
+    if (static_cast<unsigned>(z) < 64u) {
+      const uint64_t bit = uint64_t{1} << z;
+      if ((fast_via_mask_ & bit) != 0) {
+        return grid_->denseViaRow(z, i)[v];
+      }
+      if ((dense_layer_mask_ & bit) != 0) {
+        const TrackBounds& b = via_bounds_[z];
+        if (i < b.lo || i > b.hi) {
+          return grid_->denseViaRow(z, i)[v];
+        }
+      }
+    }
     Cursor& c = via_[slot(z, i)];
     if (c.z == z && c.i == i) {
       if (c.row != nullptr) {
@@ -438,16 +462,7 @@ class FastGridReader
         [[unlikely]] {
       grid_->recordWiring(*footprint, AccessKind::kFastGridRead, z, i, j, j);
     }
-    Cursor& c = wiring_[slot(z, i)];
-    if (c.z == z && c.i == i) {
-      if (c.row != nullptr) {
-        return c.row[j];
-      }
-      if (j >= c.lo && j <= c.hi) {
-        return c.word;
-      }
-    }
-    return fillWiring(c, z, i, j);
+    return wiringWordUnchecked(z, i, j);
   }
   uint64_t viaWord(const int z, const int i, const int v)
   {
@@ -455,16 +470,7 @@ class FastGridReader
         [[unlikely]] {
       grid_->recordVia(*footprint, AccessKind::kFastGridRead, z, i, v, v);
     }
-    Cursor& c = via_[slot(z, i)];
-    if (c.z == z && c.i == i) {
-      if (c.row != nullptr) {
-        return c.row[v];
-      }
-      if (v >= c.lo && v <= c.hi) {
-        return c.word;
-      }
-    }
-    return fillVia(c, z, i, v);
+    return viaWordUnchecked(z, i, v);
   }
   const FastGrid& grid() const { return *grid_; }
   int32_t ignoredOwner() const
@@ -515,8 +521,18 @@ class FastGridReader
       int& lo,
       int& hi);
 
+  struct TrackBounds
+  {
+    int32_t lo = 0;
+    int32_t hi = -1;
+  };
   const FastGrid* grid_ = nullptr;
   const FastGridOverlay* overlay_ = nullptr;
+  uint64_t dense_layer_mask_ = 0;
+  uint64_t fast_wiring_mask_ = 0;
+  uint64_t fast_via_mask_ = 0;
+  std::array<TrackBounds, 64> wiring_bounds_{};
+  std::array<TrackBounds, 64> via_bounds_{};
   std::array<Cursor, kSlots> wiring_;
   std::array<Cursor, kSlots> via_;
 };

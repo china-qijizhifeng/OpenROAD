@@ -3626,6 +3626,9 @@ void FlexGCWorker::Impl::patchMetalShape_cornerSpacing()
     odb::Rect fig_bbox;
     drNet* net = nullptr;
     odb::Rect markerBBox = marker->getBBox();
+    if (workerRegionQuery.isEmpty()) {
+      workerRegionQuery.init();
+    }
     workerRegionQuery.query(markerBBox, lNum, results);
     auto& sourceNets = marker->getSrcs();
     const odb::Rect routeBox = getDRWorker()->getRouteBox();
@@ -3741,6 +3744,9 @@ void FlexGCWorker::Impl::patchMetalShape_minStep()
     odb::Rect markerBBox = marker->getBBox();
     if (markerBBox.maxDXDY() < (frCoord) layer->getWidth()) {
       continue;
+    }
+    if (workerRegionQuery.isEmpty()) {
+      workerRegionQuery.init();
     }
     workerRegionQuery.query(markerBBox, lNum, results);
     std::map<odb::Point, std::vector<drVia*>> vias;

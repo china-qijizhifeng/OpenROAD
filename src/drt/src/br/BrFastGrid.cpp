@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <unordered_map>
 #include <utility>
@@ -583,6 +584,57 @@ void FastGridReader::reset(const FastGrid* grid, const FastGridOverlay* overlay)
 {
   grid_ = grid;
   overlay_ = overlay != nullptr && overlay->owner != kNoNet ? overlay : nullptr;
+  dense_layer_mask_ = 0;
+  uint64_t ov_wiring_mask = 0;
+  uint64_t ov_via_mask = 0;
+  if (grid_ != nullptr) {
+    const int nl = std::min(grid_->graph().numLayers(), 64);
+    for (int z = 0; z < nl; ++z) {
+      if (grid_->dense(z)) {
+        dense_layer_mask_ |= (uint64_t{1} << z);
+      }
+      wiring_bounds_[z] = {std::numeric_limits<int32_t>::max(),
+                           std::numeric_limits<int32_t>::min()};
+      via_bounds_[z] = {std::numeric_limits<int32_t>::max(),
+                        std::numeric_limits<int32_t>::min()};
+    }
+  }
+  if (overlay_ != nullptr) {
+    for (const auto& [k, runs] : overlay_->wiring) {
+      if (runs.empty()) {
+        continue;
+      }
+      const int z = static_cast<int>(k >> 32);
+      const int32_t i = static_cast<int32_t>(k & 0xFFFFFFFFu);
+      if (static_cast<unsigned>(z) < 64u) {
+        ov_wiring_mask |= (uint64_t{1} << z);
+        if (i < wiring_bounds_[z].lo) {
+          wiring_bounds_[z].lo = i;
+        }
+        if (i > wiring_bounds_[z].hi) {
+          wiring_bounds_[z].hi = i;
+        }
+      }
+    }
+    for (const auto& [k, runs] : overlay_->via) {
+      if (runs.empty()) {
+        continue;
+      }
+      const int z = static_cast<int>(k >> 32);
+      const int32_t i = static_cast<int32_t>(k & 0xFFFFFFFFu);
+      if (static_cast<unsigned>(z) < 64u) {
+        ov_via_mask |= (uint64_t{1} << z);
+        if (i < via_bounds_[z].lo) {
+          via_bounds_[z].lo = i;
+        }
+        if (i > via_bounds_[z].hi) {
+          via_bounds_[z].hi = i;
+        }
+      }
+    }
+  }
+  fast_wiring_mask_ = dense_layer_mask_ & ~ov_wiring_mask;
+  fast_via_mask_ = dense_layer_mask_ & ~ov_via_mask;
   for (Cursor& c : wiring_) {
     c.z = -1;
     c.row = nullptr;

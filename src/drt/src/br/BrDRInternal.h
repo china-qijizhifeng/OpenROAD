@@ -1485,6 +1485,12 @@ class BonnRouteDRImpl
   bool wide_nets_marked_ = false;
   bool fast_grid_deferred_ = false;
   std::atomic<uint64_t> deferred_fast_layers_{0};
+  std::unique_ptr<std::atomic<uint64_t>[]> deferred_dirty_tiles_;
+  size_t deferred_dirty_words_per_layer_ = 0;
+  size_t deferred_dirty_total_words_ = 0;
+  void resetDeferredDirtyTiles();
+  void markDeferredDirtyTiles(int z, const br::Rect& rect, int64_t need);
+  bool deferredTileDirty(int z, int tx, int ty) const;
   void buildPartitionHalos();
   // Sets NetData::wide_shapes from the net's wire type, pins, reservations
   // and the shapes of its access options (end of setup).

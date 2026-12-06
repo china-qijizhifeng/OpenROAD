@@ -134,6 +134,69 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracle(
       state, scratch, objective_only, whole_grid, segments);
 }
 
+namespace {
+
+template <typename T, typename Comp>
+inline void heap4Push(std::vector<T>& heap, const T& val, Comp&& comp)
+{
+  size_t i = heap.size();
+  heap.push_back(val);
+  T* data = heap.data();
+  while (i > 0) {
+    const size_t p = (i - 1) >> 2;
+    if (!comp(data[p], val)) {
+      break;
+    }
+    data[i] = data[p];
+    i = p;
+  }
+  data[i] = val;
+}
+
+template <typename T, typename Comp>
+inline size_t heap4SiftDown(std::vector<T>& heap,
+                            size_t i,
+                            const T& val,
+                            Comp&& comp)
+{
+  const size_t n = heap.size();
+  T* data = heap.data();
+  while (true) {
+    const size_t c = (i << 2) + 1;
+    if (c >= n) {
+      break;
+    }
+    size_t best = c;
+    const size_t end = std::min(n, c + 4);
+    for (size_t k = c + 1; k < end; ++k) {
+      if (comp(data[best], data[k])) {
+        best = k;
+      }
+    }
+    if (!comp(val, data[best])) {
+      break;
+    }
+    data[i] = data[best];
+    i = best;
+  }
+  data[i] = val;
+  return i;
+}
+
+template <typename T, typename Comp>
+inline T heap4Pop(std::vector<T>& heap, Comp&& comp)
+{
+  T top = heap.front();
+  const T last = heap.back();
+  heap.pop_back();
+  if (!heap.empty()) {
+    heap4SiftDown(heap, 0, last, comp);
+  }
+  return top;
+}
+
+}  // namespace
+
 // kGoal = Sec. 2.2's goal orientation: the same search with the heap keyed
 // by dist + h, h a consistent lower bound of the remaining distance to the
 // unconnected terminals (goalBound()). Without it the search is plain
@@ -169,7 +232,7 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
                     const std::pair<double, int64_t>& b) { return a > b; };
   // Goal orientation: heap entries carry dist + h, the target-set version
   // their h was computed for, and the node's cell (no decode on a pop).
-  [[maybe_unused]] GoalContext goal;
+  GoalContext& goal = scratch.goal;
   if constexpr (kGoal) {
     initGoal(goal, state, objective_only, x0, y0, x1, y1, num_layers);
   }
@@ -193,18 +256,17 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
   // (l, x, y) is the cell of `node`; callers know it from the move.
   auto push = [&](double d, int64_t node, int l, int x, int y) {
     if constexpr (kGoal) {
-      scratch.goal_heap.push_back({d + goalBound(goal, l, x, y),
-                                   d,
-                                   static_cast<int32_t>(node),
-                                   goal.version,
-                                   static_cast<int16_t>(l),
-                                   static_cast<int16_t>(x),
-                                   static_cast<int16_t>(y)});
-      std::push_heap(
-          scratch.goal_heap.begin(), scratch.goal_heap.end(), goal_greater);
+      heap4Push(scratch.goal_heap,
+                GoalEntry{d + goalBound(goal, l, x, y),
+                          d,
+                          static_cast<int32_t>(node),
+                          goal.version,
+                          static_cast<int16_t>(l),
+                          static_cast<int16_t>(x),
+                          static_cast<int16_t>(y)},
+                goal_greater);
     } else {
-      scratch.heap.emplace_back(d, node);
-      std::push_heap(scratch.heap.begin(), scratch.heap.end(), greater);
+      heap4Push(scratch.heap, std::make_pair(d, node), greater);
     }
   };
   auto relax = [&](int64_t from, int64_t to, double d, int l, int x, int y) {
@@ -217,8 +279,14 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
   };
 
   const int num_terminals = static_cast<int>(state.terminals.size());
-  std::vector<std::vector<int>> pins_at;  // terminal lists per marked vertex
-  std::vector<int64_t> marked;
+  auto& pin_head = scratch.pin_head;
+  auto& pin_tail = scratch.pin_tail;
+  auto& pin_term = scratch.pin_term;
+  auto& pin_next = scratch.pin_next;
+  pin_head.clear();
+  pin_tail.clear();
+  pin_term.clear();
+  pin_next.clear();
   for (int t = 0; t < num_terminals; t++) {
     for (const auto& c : state.terminals[t].cells) {
       if (c[0] >= num_layers) {
@@ -227,17 +295,29 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
       const int64_t v = index(c[0], c[1], c[2]);
       if (scratch.term_stamp[v] != scratch.epoch) {
         scratch.term_stamp[v] = scratch.epoch;
-        scratch.term[v] = static_cast<int32_t>(marked.size());
-        marked.push_back(v);
-        pins_at.emplace_back();
+        scratch.term[v] = static_cast<int32_t>(pin_head.size());
+        pin_head.push_back(-1);
+        pin_tail.push_back(-1);
       }
-      pins_at[scratch.term[v]].push_back(t);
+      const int32_t slot = scratch.term[v];
+      const int32_t idx = static_cast<int32_t>(pin_term.size());
+      pin_term.push_back(t);
+      pin_next.push_back(-1);
+      if (pin_head[slot] < 0) {
+        pin_head[slot] = idx;
+      } else {
+        pin_next[pin_tail[slot]] = idx;
+      }
+      pin_tail[slot] = idx;
     }
   }
-  std::vector<char> connected(num_terminals, 0);
+  auto& connected = scratch.connected;
+  connected.assign(num_terminals, 0);
   int remaining = num_terminals;
-  std::vector<std::array<int64_t, 2>> edges;  // vertex pairs
-  std::vector<int> edge_pins;                 // pin of a clique edge, or -1
+  auto& edges = scratch.edges;
+  auto& edge_pins = scratch.edge_pins;
+  edges.clear();
+  edge_pins.clear();
   auto add_source = [&](int64_t v, int l, int x, int y) {
     scratch.tree_stamp[v] = scratch.epoch;
     const int64_t node = v * 3;
@@ -252,7 +332,7 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
   // these cliques: once a vertex of V_p joins the tree, every vertex of V_p
   // is reached at no cost and becomes a source. The clique edges are kept as
   // pin links; buildCandidate prunes the ones no branch uses.
-  std::vector<int64_t> pending;
+  auto& pending = scratch.pending;
   auto connect_at = [&](int64_t first) {
     pending.assign(1, first);
     for (size_t k = 0; k < pending.size(); k++) {
@@ -260,7 +340,8 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
       if (scratch.term_stamp[v] != scratch.epoch) {
         continue;
       }
-      for (const int t : pins_at[scratch.term[v]]) {
+      for (int32_t pi = pin_head[scratch.term[v]]; pi >= 0; pi = pin_next[pi]) {
+        const int t = pin_term[pi];
         if (connected[t]) {
           continue;
         }
@@ -305,6 +386,7 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
   const bool net_extra = netUsesSpace(state);
   const bool extra = net_extra && !objective_only;
   double last_connection_cost = 0.0;
+  auto& added = scratch.added;
   while (!heap_empty() && remaining > 0) {
     double d;
     int64_t node;
@@ -312,14 +394,12 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
     int x;
     int y;
     if constexpr (kGoal) {
-      std::pop_heap(
-          scratch.goal_heap.begin(), scratch.goal_heap.end(), goal_greater);
-      const GoalEntry entry = scratch.goal_heap.back();
-      scratch.goal_heap.pop_back();
+      const GoalEntry entry = scratch.goal_heap.front();
       scratch.pops++;
       d = entry.dist;
       node = entry.node;
       if (d > scratch.dist[node]) {
+        heap4Pop(scratch.goal_heap, goal_greater);
         continue;
       }
       l = entry.layer;
@@ -327,24 +407,22 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
       y = entry.y;
       if (entry.version != goal.version) {
         // Fewer targets since the push: h can only have grown. Re-key the
-        // entry if it is no longer the minimum.
+        // root in place if it is no longer the minimum (avoids pop + push).
         const double key = d + goalBound(goal, l, x, y);
-        GoalEntry rekeyed = entry;
-        rekeyed.key = key;
-        rekeyed.version = goal.version;
-        if (key > entry.key && !scratch.goal_heap.empty()
-            && goal_greater(rekeyed, scratch.goal_heap.front())) {
-          scratch.goal_heap.push_back(rekeyed);
-          std::push_heap(
-              scratch.goal_heap.begin(), scratch.goal_heap.end(), goal_greater);
-          continue;
+        if (key > entry.key) {
+          GoalEntry rekeyed = entry;
+          rekeyed.key = key;
+          rekeyed.version = goal.version;
+          if (heap4SiftDown(scratch.goal_heap, 0, rekeyed, goal_greater) != 0) {
+            continue;
+          }
         }
       }
+      heap4Pop(scratch.goal_heap, goal_greater);
     } else {
-      std::pop_heap(scratch.heap.begin(), scratch.heap.end(), greater);
-      d = scratch.heap.back().first;
-      node = scratch.heap.back().second;
-      scratch.heap.pop_back();
+      const auto top = heap4Pop(scratch.heap, greater);
+      d = top.first;
+      node = top.second;
       scratch.pops++;
       if (d > scratch.dist[node]) {
         continue;
@@ -357,15 +435,22 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
     scratch.settled++;
     const int64_t u = node / 3;
     const int s = static_cast<int>(node % 3);
+    bool has_unconnected_pin = false;
     if (scratch.tree_stamp[u] != scratch.epoch
-        && scratch.term_stamp[u] == scratch.epoch
-        && std::ranges::any_of(pins_at[scratch.term[u]],
-                               [&](int t) { return !connected[t]; })) {
+        && scratch.term_stamp[u] == scratch.epoch) {
+      for (int32_t pi = pin_head[scratch.term[u]]; pi >= 0; pi = pin_next[pi]) {
+        if (!connected[pin_term[pi]]) {
+          has_unconnected_pin = true;
+          break;
+        }
+      }
+    }
+    if (has_unconnected_pin) {
       // Algorithm 1, step 5: add the path to the tree, then let the pins
       // it reached join with all their vertices.
       last_connection_cost = d;
       int64_t cur = node;
-      std::vector<int64_t> added;
+      added.clear();
       while (scratch.tree_stamp[cur / 3] != scratch.epoch) {
         const int64_t p = scratch.parent[cur];
         edges.push_back({cur / 3, p / 3});

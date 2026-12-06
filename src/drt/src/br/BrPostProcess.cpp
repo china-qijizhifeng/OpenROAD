@@ -662,31 +662,45 @@ void BonnRouteDRImpl::fillNotches(
   // the gap joins the pieces into one polygon.
   struct Piece
   {
-    frLayerNum layer;
     odb::Rect rect;
     bool routed;
   };
-  std::vector<Piece> pieces;
-  std::vector<std::pair<frLayerNum, odb::Point>> anchors;
+  const int num_z = static_cast<int>(layers_.size());
+  const int num_fr = static_cast<int>(z_of_fr_.size());
+  auto track_z = [&](const frLayerNum layer) -> int {
+    return (layer >= 0 && layer < num_fr) ? z_of_fr_[layer] : -1;
+  };
+  std::vector<std::vector<Piece>> layer_pieces(num_z);
+  std::vector<std::vector<odb::Point>> layer_anchors(num_z);
   for (const auto& shape : net->getShapes()) {
     if (shape->typeId() != frcPathSeg) {
       continue;
     }
     const auto* seg = static_cast<const frPathSeg*>(shape.get());
-    pieces.push_back({seg->getLayerNum(), seg->getBBox(), true});
+    const int z = track_z(seg->getLayerNum());
+    if (z < 0) {
+      continue;
+    }
+    layer_pieces[z].push_back({seg->getBBox(), true});
     const auto [b, e] = seg->getPoints();
-    anchors.emplace_back(seg->getLayerNum(), b);
-    anchors.emplace_back(seg->getLayerNum(), e);
+    layer_anchors[z].push_back(b);
+    layer_anchors[z].push_back(e);
   }
   for (const auto& via : net->getVias()) {
     const frViaDef* def = via->getViaDef();
-    pieces.push_back({def->getLayer1Num(), via->getLayer1BBox(), true});
-    pieces.push_back({def->getLayer2Num(), via->getLayer2BBox(), true});
-    anchors.emplace_back(def->getLayer1Num(), via->getOrigin());
-    anchors.emplace_back(def->getLayer2Num(), via->getOrigin());
+    if (const int z1 = track_z(def->getLayer1Num()); z1 >= 0) {
+      layer_pieces[z1].push_back({via->getLayer1BBox(), true});
+      layer_anchors[z1].push_back(via->getOrigin());
+    }
+    if (const int z2 = track_z(def->getLayer2Num()); z2 >= 0) {
+      layer_pieces[z2].push_back({via->getLayer2BBox(), true});
+      layer_anchors[z2].push_back(via->getOrigin());
+    }
   }
   for (const auto& patch : net->getPatchWires()) {
-    pieces.push_back({patch->getLayerNum(), patch->getBBox(), true});
+    if (const int z = track_z(patch->getLayerNum()); z >= 0) {
+      layer_pieces[z].push_back({patch->getBBox(), true});
+    }
   }
   std::vector<frRect> pin_shapes;
   for (frInstTerm* it : net->getInstTerms()) {
@@ -696,108 +710,108 @@ void BonnRouteDRImpl::fillNotches(
     bt->getShapes(pin_shapes);
   }
   for (const frRect& r : pin_shapes) {
-    pieces.push_back({r.getLayerNum(), r.getBBox(), false});
+    if (const int z = track_z(r.getLayerNum()); z >= 0) {
+      layer_pieces[z].push_back({r.getBBox(), false});
+    }
   }
-  const size_t original = pieces.size();
-  for (size_t a = 0; a < original; a++) {
-    if (!pieces[a].routed) {
+  for (int z = 0; z < num_z; z++) {
+    auto& pieces = layer_pieces[z];
+    const auto& anchors = layer_anchors[z];
+    if (pieces.size() < 2 || anchors.empty()) {
       continue;
     }
-    const frLayerNum layer = pieces[a].layer;
-    const int z = layer >= 0 && layer < static_cast<int>(z_of_fr_.size())
-                      ? z_of_fr_[layer]
-                      : -1;
-    if (z < 0) {
-      continue;
-    }
-    for (size_t b = 0; b < original; b++) {
-      if (b == a || pieces[b].layer != layer || (pieces[b].routed && b < a)) {
+    const frLayerNum layer = layers_[z].fr;
+    const int min_width
+        = static_cast<int>(design_->getTech()->getLayer(layer)->getMinWidth());
+    const size_t original = pieces.size();
+    for (size_t a = 0; a < original; a++) {
+      if (!pieces[a].routed) {
         continue;
       }
-      const odb::Rect& ra = pieces[a].rect;
-      const odb::Rect& rb = pieces[b].rect;
-      const int gx = std::max(rb.xMin() - ra.xMax(), ra.xMin() - rb.xMax());
-      const int gy = std::max(rb.yMin() - ra.yMax(), ra.yMin() - rb.yMax());
-      odb::Rect fill;
-      int gap = 0;
-      int prl = 0;
-      if (gx > 0 && gy < 0) {
-        gap = gx;
-        prl = -gy;
-        fill.init(std::min(ra.xMax(), rb.xMax()),
-                  std::max(ra.yMin(), rb.yMin()),
-                  std::max(ra.xMin(), rb.xMin()),
-                  std::min(ra.yMax(), rb.yMax()));
-      } else if (gy > 0 && gx < 0) {
-        gap = gy;
-        prl = -gx;
-        fill.init(std::max(ra.xMin(), rb.xMin()),
-                  std::min(ra.yMax(), rb.yMax()),
-                  std::min(ra.xMax(), rb.xMax()),
-                  std::max(ra.yMin(), rb.yMin()));
-      } else {
-        continue;
-      }
-      if (gap >= spacing(z, ra.minDXDY(), rb.minDXDY(), prl)) {
-        continue;
-      }
-      // The joined metal is as wide as the overlap: below the minimum width
-      // the fill would be a Min Width violation (jpeg: 143 new markers).
-      if (prl < static_cast<int>(
-              design_->getTech()->getLayer(layer)->getMinWidth())) {
-        continue;
-      }
-      // Already joined by another piece.
-      if (std::ranges::any_of(pieces, [&](const Piece& c) {
-            return c.layer == layer && c.rect.contains(fill);
-          })) {
-        continue;
-      }
-      // Legal against other nets: the routing space (their routing, pins
-      // and blockages) and the fills written for earlier nets.
-      const bool along_x = fill.dx() >= fill.dy();
-      RShape shape{layer, fill};
-      shape.role = (fill.dx() == fill.dy() || along_x == layers_[z].horizontal)
-                       ? br::ShapeRole::kPreferredWire
-                       : br::ShapeRole::kNonPreferredWire;
-      if (shapeConflicts(shape, id, nullptr)) {
-        continue;
-      }
-      const frCoord need = spacing(z, fill.minDXDY(), fill.minDXDY(), 0);
-      if (fill_index.conflicts(z, fill, need)) {
-        continue;
-      }
-      // Anchored at a via origin or a wire end of the net on this layer
-      // (FlexDR's connectivity check keeps patches only there).
-      const odb::Point center((fill.xMin() + fill.xMax()) / 2,
-                              (fill.yMin() + fill.yMax()) / 2);
-      const std::pair<frLayerNum, odb::Point>* anchor = nullptr;
-      int64_t best = std::numeric_limits<int64_t>::max();
-      for (const auto& candidate : anchors) {
-        if (candidate.first != layer) {
+      const odb::Rect ra = pieces[a].rect;
+      for (size_t b = 0; b < original; b++) {
+        if (b == a || (pieces[b].routed && b < a)) {
           continue;
         }
-        const int64_t d
-            = odb::Point::manhattanDistance(candidate.second, center);
-        if (d < best) {
-          best = d;
-          anchor = &candidate;
+        const odb::Rect& rb = pieces[b].rect;
+        const int gx = std::max(rb.xMin() - ra.xMax(), ra.xMin() - rb.xMax());
+        const int gy = std::max(rb.yMin() - ra.yMax(), ra.yMin() - rb.yMax());
+        odb::Rect fill;
+        int gap = 0;
+        int prl = 0;
+        if (gx > 0 && gy < 0) {
+          gap = gx;
+          prl = -gy;
+          fill.init(std::min(ra.xMax(), rb.xMax()),
+                    std::max(ra.yMin(), rb.yMin()),
+                    std::max(ra.xMin(), rb.xMin()),
+                    std::min(ra.yMax(), rb.yMax()));
+        } else if (gy > 0 && gx < 0) {
+          gap = gy;
+          prl = -gx;
+          fill.init(std::max(ra.xMin(), rb.xMin()),
+                    std::min(ra.yMax(), rb.yMax()),
+                    std::min(ra.xMax(), rb.xMax()),
+                    std::max(ra.yMin(), rb.yMin()));
+        } else {
+          continue;
         }
+        // The joined metal is as wide as the overlap: below the minimum width
+        // the fill would be a Min Width violation (jpeg: 143 new markers).
+        if (prl < min_width) {
+          continue;
+        }
+        if (gap >= spacing(z, ra.minDXDY(), rb.minDXDY(), prl)) {
+          continue;
+        }
+        // Already joined by another piece.
+        if (std::ranges::any_of(pieces, [&](const Piece& c) {
+              return c.rect.contains(fill);
+            })) {
+          continue;
+        }
+        // Legal against other nets: the routing space (their routing, pins
+        // and blockages) and the fills written for earlier nets.
+        const bool along_x = fill.dx() >= fill.dy();
+        RShape shape{layer, fill};
+        shape.role = (fill.dx() == fill.dy() || along_x == layers_[z].horizontal)
+                         ? br::ShapeRole::kPreferredWire
+                         : br::ShapeRole::kNonPreferredWire;
+        if (shapeConflicts(shape, id, nullptr)) {
+          continue;
+        }
+        const frCoord need = spacing(z, fill.minDXDY(), fill.minDXDY(), 0);
+        if (fill_index.conflicts(z, fill, need)) {
+          continue;
+        }
+        // Anchored at a via origin or a wire end of the net on this layer
+        // (FlexDR's connectivity check keeps patches only there).
+        const odb::Point center((fill.xMin() + fill.xMax()) / 2,
+                                (fill.yMin() + fill.yMax()) / 2);
+        const odb::Point* anchor = nullptr;
+        int64_t best = std::numeric_limits<int64_t>::max();
+        for (const odb::Point& candidate : anchors) {
+          const int64_t d = odb::Point::manhattanDistance(candidate, center);
+          if (d < best) {
+            best = d;
+            anchor = &candidate;
+          }
+        }
+        if (anchor == nullptr) {
+          continue;
+        }
+        auto pwire = std::make_unique<frPatchWire>();
+        pwire->setLayerNum(layer);
+        pwire->setOrigin(*anchor);
+        odb::Rect offset = fill;
+        offset.moveDelta(-anchor->x(), -anchor->y());
+        pwire->setOffsetBox(offset);
+        net->addPatchWire(std::move(pwire));
+        pieces.push_back({fill, true});
+        fills.emplace_back(layer, fill);
+        fill_index.insert(z, fill);
+        notch_fills_++;
       }
-      if (anchor == nullptr) {
-        continue;
-      }
-      auto pwire = std::make_unique<frPatchWire>();
-      pwire->setLayerNum(layer);
-      pwire->setOrigin(anchor->second);
-      odb::Rect offset = fill;
-      offset.moveDelta(-anchor->second.x(), -anchor->second.y());
-      pwire->setOffsetBox(offset);
-      net->addPatchWire(std::move(pwire));
-      pieces.push_back({layer, fill, true});
-      fills.emplace_back(layer, fill);
-      fill_index.insert(z, fill);
-      notch_fills_++;
     }
   }
 }

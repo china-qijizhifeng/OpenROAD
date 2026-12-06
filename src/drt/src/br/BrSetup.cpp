@@ -1163,15 +1163,99 @@ br::ClassId BonnRouteDRImpl::shapeClass(const RShape& shape,
   return id;
 }
 
+void BonnRouteDRImpl::resetDeferredDirtyTiles()
+{
+  const size_t num_tiles = static_cast<size_t>(tiles_x_) * tiles_y_;
+  const size_t words_per_layer = (num_tiles + 63) / 64;
+  const size_t total = static_cast<size_t>(graph_.numLayers()) * words_per_layer;
+  if (total > deferred_dirty_total_words_) {
+    deferred_dirty_tiles_ = std::make_unique<std::atomic<uint64_t>[]>(total);
+    deferred_dirty_total_words_ = total;
+  }
+  deferred_dirty_words_per_layer_ = words_per_layer;
+  for (size_t i = 0; i < total; ++i) {
+    deferred_dirty_tiles_[i].store(0, std::memory_order_relaxed);
+  }
+}
+
+void BonnRouteDRImpl::markDeferredDirtyTiles(const int z,
+                                             const br::Rect& rect,
+                                             const int64_t need)
+{
+  if (z < 0 || z >= graph_.numLayers() || deferred_dirty_words_per_layer_ == 0) {
+    return;
+  }
+  const int64_t xlo = static_cast<int64_t>(rect.xlo) - need;
+  const int64_t xhi = static_cast<int64_t>(rect.xhi) + need;
+  const int64_t ylo = static_cast<int64_t>(rect.ylo) - need;
+  const int64_t yhi = static_cast<int64_t>(rect.yhi) + need;
+  const auto clamp_coord = [](const int64_t c) -> frCoord {
+    return static_cast<frCoord>(std::clamp<int64_t>(
+        c,
+        std::numeric_limits<frCoord>::min() / 2,
+        std::numeric_limits<frCoord>::max() / 2));
+  };
+  const int tx0 = tileX(clamp_coord(xlo));
+  const int tx1 = tileX(clamp_coord(xhi));
+  const int ty0 = tileY(clamp_coord(ylo));
+  const int ty1 = tileY(clamp_coord(yhi));
+  const size_t base = static_cast<size_t>(z) * deferred_dirty_words_per_layer_;
+  for (int ty = ty0; ty <= ty1; ++ty) {
+    const size_t row_off = static_cast<size_t>(ty) * tiles_x_;
+    for (int tx = tx0; tx <= tx1; ++tx) {
+      const size_t bit = row_off + static_cast<size_t>(tx);
+      deferred_dirty_tiles_[base + (bit >> 6)].fetch_or(
+          uint64_t{1} << (bit & 63), std::memory_order_relaxed);
+    }
+  }
+}
+
+bool BonnRouteDRImpl::deferredTileDirty(const int z,
+                                        const int tx,
+                                        const int ty) const
+{
+  if (z < 0 || z >= graph_.numLayers() || deferred_dirty_words_per_layer_ == 0) {
+    return true;
+  }
+  const size_t bit = static_cast<size_t>(ty) * tiles_x_ + static_cast<size_t>(tx);
+  const size_t base = static_cast<size_t>(z) * deferred_dirty_words_per_layer_;
+  return (deferred_dirty_tiles_[base + (bit >> 6)].load(
+              std::memory_order_relaxed)
+          & (uint64_t{1} << (bit & 63)))
+         != 0;
+}
+
 bool BonnRouteDRImpl::usable(const size_t v,
                          const br::Kind kind,
                          const int net) const
 {
   // The net's wire type (Sec. 3.2); its own shapes are ignored.
   const int type = net >= 0 ? nets_[net].wire_type : 0;
-  if (!fast_grid_deferred_ && type < fast_types_
-      && grid_.level(v, kind, type) == br::kLegal) {
-    return true;
+  if (type < fast_types_ && grid_.level(v, kind, type) == br::kLegal) {
+    if (!fast_grid_deferred_) {
+      return true;
+    }
+    int z, i, j;
+    graph_.decode(v, z, i, j);
+    const br::TrackLayer& tl = graph_.layers[z];
+    const frCoord x = tl.horizontal ? tl.positions[j] : tl.tracks[i];
+    const frCoord y = tl.horizontal ? tl.tracks[i] : tl.positions[j];
+    const int tx = tileX(x);
+    const int ty = tileY(y);
+    bool dirty = deferredTileDirty(z, tx, ty);
+    if (!dirty && kind == br::kWireEdge && j + 1 < tl.numPositions()) {
+      const frCoord x2 = tl.horizontal ? tl.positions[j + 1] : tl.tracks[i];
+      const frCoord y2 = tl.horizontal ? tl.tracks[i] : tl.positions[j + 1];
+      dirty = deferredTileDirty(z, tileX(x2), tileY(y2));
+    } else if (!dirty && kind == br::kJogEdge && i + 1 < tl.numTracks()) {
+      const frCoord x2 = tl.horizontal ? tl.positions[j] : tl.tracks[i + 1];
+      const frCoord y2 = tl.horizontal ? tl.tracks[i + 1] : tl.positions[j];
+      dirty = deferredTileDirty(z, tileX(x2), tileY(y2));
+    }
+    if (!dirty) {
+      return true;
+    }
+    return fast_builder_.exactLevel(z, i, j, type, kind, net) == br::kLegal;
   }
   int z, i, j;
   graph_.decode(v, z, i, j);
@@ -1210,18 +1294,26 @@ void BonnRouteDRImpl::changeShape(const RShape& shape,
     if (update_fast_grid && layer < track_grid_layers_) {
       if (insert && fast_grid_deferred_) {
         uint64_t mask = 0;
+        const int64_t need = layer < static_cast<int>(need_by_grid_layer_.size())
+                                 ? need_by_grid_layer_[layer]
+                                 : interaction_reach_;
         if (layer % 2 == 0) {
           const int z = layer / 2;
           if (z < 64) {
             mask |= uint64_t{1} << z;
           }
+          markDeferredDirtyTiles(z, r, need);
         } else {
           const int z = (layer - 1) / 2;
           if (z < 64) {
             mask |= uint64_t{1} << z;
           }
+          markDeferredDirtyTiles(z, r, need);
           if (z > 0 && z - 1 < 64) {
             mask |= uint64_t{1} << (z - 1);
+          }
+          if (z > 0) {
+            markDeferredDirtyTiles(z - 1, r, need);
           }
         }
         deferred_fast_layers_.fetch_or(mask, std::memory_order_relaxed);
