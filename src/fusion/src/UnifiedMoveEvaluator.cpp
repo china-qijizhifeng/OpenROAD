@@ -49,7 +49,9 @@ MoveMetrics UnifiedMoveEvaluator::captureMetrics(
   }
   if (pa_model_ != nullptr) {
     m.pin_access_energy
-        = pa_model_->analyze(ctx_.store()).total_pin_access_energy;
+        = pa_model_->isAttachedTo(&ctx_.store())
+              ? pa_model_->totalEnergy()
+              : pa_model_->analyze(ctx_.store()).total_pin_access_energy;
   }
   m.displacement_dbu = displacement_dbu;
   if (timing_probe_) {

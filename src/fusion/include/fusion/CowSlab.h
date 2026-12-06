@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <type_traits>
 #include <vector>
@@ -25,6 +26,8 @@ class CowSlab
   static_assert(kPageSize > 0, "CowSlab page size must be positive");
 
  public:
+  static constexpr uint32_t kElementsPerPage = kPageSize;
+
   struct alignas(64) Page
   {
     std::array<T, kPageSize> values{};
@@ -35,6 +38,14 @@ class CowSlab
   uint32_t size() const { return size_; }
   bool empty() const { return size_ == 0u; }
   uint32_t pageCount() const { return static_cast<uint32_t>(pages_.size()); }
+
+  bool sharesPageWith(const CowSlab& other, const uint32_t page_idx) const
+  {
+    if (page_idx >= pages_.size() || page_idx >= other.pages_.size()) {
+      return false;
+    }
+    return pages_[page_idx].get() == other.pages_[page_idx].get();
+  }
 
   uint32_t sharedPageCount() const
   {
@@ -105,30 +116,69 @@ class CowSlab
     return true;
   }
 
+  // Fast page-level memcmp synchronization: preserves shared pages verbatim in
+  // one vectorized comparison and copies whole modified pages with memcpy.
   void syncFromColumn(const AlignedColumn<T>& col)
   {
     const uint32_t n = col.size();
     const uint32_t needed_pages = (n + kPageSize - 1u) / kPageSize;
-    if (pages_.size() < needed_pages) {
-      const size_t old_pages = pages_.size();
+    const size_t old_pages = pages_.size();
+    if (needed_pages > old_pages) {
       pages_.resize(needed_pages);
       for (size_t p = old_pages; p < needed_pages; ++p) {
         pages_[p] = std::make_shared<Page>();
       }
-    } else if (pages_.size() > needed_pages) {
+    } else if (needed_pages < old_pages) {
       pages_.resize(needed_pages);
     }
     size_ = n;
-    for (uint32_t i = 0u; i < n; ++i) {
-      set(i, col[i]);
+    const T* src = col.data();
+    for (uint32_t p = 0u; p < needed_pages; ++p) {
+      const uint32_t base = p * kPageSize;
+      const uint32_t count = std::min(kPageSize, n - base);
+      const size_t bytes = static_cast<size_t>(count) * sizeof(T);
+      if (p < old_pages
+          && std::memcmp(pages_[p]->values.data(), src + base, bytes) == 0) {
+        continue;
+      }
+      ensureUniquePage(p);
+      std::memcpy(pages_[p]->values.data(), src + base, bytes);
     }
   }
 
   void copyToColumn(AlignedColumn<T>& col) const
   {
     col.resize(size_);
-    for (uint32_t i = 0u; i < size_; ++i) {
-      col[i] = (*this)[i];
+    T* dst = col.data();
+    const uint32_t num_pages = static_cast<uint32_t>(pages_.size());
+    for (uint32_t p = 0u; p < num_pages; ++p) {
+      const uint32_t base = p * kPageSize;
+      const uint32_t count = std::min(kPageSize, size_ - base);
+      std::memcpy(dst + base,
+                  pages_[p]->values.data(),
+                  static_cast<size_t>(count) * sizeof(T));
+    }
+  }
+
+  // Copies only pages that differ from `current`, skipping shared pages in
+  // O(1).
+  void copyDiffToColumn(const CowSlab& current, AlignedColumn<T>& col) const
+  {
+    if (col.size() != size_ || current.size() != size_) {
+      copyToColumn(col);
+      return;
+    }
+    T* dst = col.data();
+    const uint32_t num_pages = static_cast<uint32_t>(pages_.size());
+    for (uint32_t p = 0u; p < num_pages; ++p) {
+      if (sharesPageWith(current, p)) {
+        continue;
+      }
+      const uint32_t base = p * kPageSize;
+      const uint32_t count = std::min(kPageSize, size_ - base);
+      std::memcpy(dst + base,
+                  pages_[p]->values.data(),
+                  static_cast<size_t>(count) * sizeof(T));
     }
   }
 

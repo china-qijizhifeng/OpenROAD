@@ -10,6 +10,7 @@
 
 #include "fusion/CowSlab.h"
 #include "fusion/FusionTx.h"
+#include "odb/dbDeltaBus.h"
 
 namespace odb {
 class dbMaster;
@@ -28,14 +29,26 @@ struct CheckpointStats
 // In-memory Copy-on-Write checkpoint manager for rapid multi-branch
 // exploration without disk ODB serialization.
 //
-// Each checkpoint branches structurally from an optional parent checkpoint so
-// unmodified 64-element pages remain shared across sibling branches via
-// CowSlab<T>, while restoring a checkpoint atomically brings both ODB and
-// FusionStore (plus all dbDeltaBus subscribers) back to the saved state.
-class CheckpointManager
+// Subscribes to ctx.deltaBus() to track dirty instance IDs since the last
+// checkpoint save/restore. Saving a branch patches only dirty instance rows
+// onto a zero-copy CoW clone of the parent, and restoring skips unmodified
+// 64-element pages in O(1) via shared_ptr page-pointer comparison.
+class CheckpointManager : public odb::IDeltaSubscriber
 {
  public:
   explicit CheckpointManager(FusionContext& ctx);
+  ~CheckpointManager() override;
+
+  CheckpointManager(const CheckpointManager&) = delete;
+  CheckpointManager& operator=(const CheckpointManager&) = delete;
+
+  // odb::IDeltaSubscriber
+  uint32_t interestMask() const override
+  {
+    return odb::DeltaMask::kPlacement | odb::DeltaMask::kMasterSwap
+           | odb::DeltaMask::kConnectivity;
+  }
+  void onDeltaFlush(const odb::ChangeSet& delta) override;
 
   // Saves current ODB + FusionStore state under `name`. If `parent_name` names
   // an existing checkpoint, CoW column slabs start as zero-copy clones of the
@@ -53,12 +66,6 @@ class CheckpointManager
   CheckpointStats stats(const std::string& name) const;
 
  private:
-  struct InstMasterEntry
-  {
-    uint32_t db_inst_id = 0;
-    odb::dbMaster* master = nullptr;
-  };
-
   struct CheckpointRecord
   {
     CowSlab<int32_t> inst_lx;
@@ -67,6 +74,7 @@ class CheckpointManager
     CowSlab<uint8_t> inst_status;
     CowSlab<uint32_t> inst_db_id;
     CowSlab<uint8_t> inst_alive;
+    CowSlab<odb::dbMaster*> inst_master;
 
     CowSlab<float> net_worst_slack;
     CowSlab<float> net_hold_slack;
@@ -75,12 +83,18 @@ class CheckpointManager
     CowSlab<uint8_t> net_rc_tier;
     CowSlab<float> inst_pin_access_cost;
 
-    std::vector<InstMasterEntry> inst_masters;
     uint32_t live_inst_count = 0;
   };
 
   FusionContext& ctx_;
   std::map<std::string, CheckpointRecord> checkpoints_;
+
+  // Active CoW baseline corresponding to the last saved or restored state, plus
+  // ODB instance IDs dirtied since that point.
+  bool has_active_base_ = false;
+  bool restoring_ = false;
+  CheckpointRecord active_base_;
+  std::vector<uint32_t> dirty_inst_ids_since_active_;
 };
 
 }  // namespace ord::fusion
