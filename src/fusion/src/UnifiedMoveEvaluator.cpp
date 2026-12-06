@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026, The OpenROAD Authors
+
+#include "fusion/UnifiedMoveEvaluator.h"
+
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+#include "odb/db.h"
+#include "odb/dbDeltaBus.h"
+
+namespace ord::fusion {
+
+UnifiedMoveEvaluator::UnifiedMoveEvaluator(FusionContext& ctx,
+                                           CongestionGrid* congestion_grid,
+                                           LocalLegalizerFn local_legalizer,
+                                           TimingPowerProbeFn timing_probe)
+    : ctx_(ctx),
+      congestion_grid_(congestion_grid),
+      local_legalizer_(std::move(local_legalizer)),
+      timing_probe_(std::move(timing_probe))
+{
+}
+
+double UnifiedMoveEvaluator::computeTotalArea() const
+{
+  const auto& geom = ctx_.store().geom();
+  double area = 0.0;
+  for (uint32_t r = 1u; r < geom.inst_alive.size(); ++r) {
+    if (geom.inst_alive[r] != 0u) {
+      area += static_cast<double>(geom.inst_w[r])
+              * static_cast<double>(geom.inst_h[r]);
+    }
+  }
+  return area;
+}
+
+MoveMetrics UnifiedMoveEvaluator::captureMetrics(
+    const int64_t displacement_dbu) const
+{
+  MoveMetrics m;
+  m.area = computeTotalArea();
+  if (congestion_grid_ != nullptr) {
+    m.congestion_energy = congestion_grid_->congestionEnergy();
+    m.pin_density_energy = congestion_grid_->pinDensityEnergy();
+  }
+  m.displacement_dbu = displacement_dbu;
+  if (timing_probe_) {
+    timing_probe_(m);
+  }
+  return m;
+}
+
+double UnifiedMoveEvaluator::computeDeltaCost(const MoveMetrics& before,
+                                              const MoveMetrics& after,
+                                              const UnifiedCostWeights& weights)
+{
+  const double d_tns = after.tns - before.tns;
+  const double d_wns = after.wns - before.wns;
+  const double d_hold = after.hold_viol - before.hold_viol;
+  const double d_power = after.power - before.power;
+  const double d_area = after.area - before.area;
+  const double d_cong = after.congestion_energy - before.congestion_energy;
+  const double d_pin = after.pin_density_energy - before.pin_density_energy;
+  const double d_disp = static_cast<double>(after.displacement_dbu);
+
+  return (-weights.alpha_tns * d_tns) + (-weights.beta_wns * d_wns)
+         + (weights.gamma_hold * d_hold) + (weights.eta_power * d_power)
+         + (weights.delta_area * d_area) + (weights.lambda_cong * d_cong)
+         + (weights.lambda_pin * d_pin) + (weights.lambda_disp * d_disp);
+}
+
+MoveEvalResult UnifiedMoveEvaluator::evaluateAndApply(
+    const std::function<bool()>& apply_move,
+    const UnifiedCostWeights& weights)
+{
+  ++evaluated_count_;
+  MoveEvalResult result;
+
+  // Flush any stray pending deltas before capturing baseline metrics.
+  if (ctx_.deltaBus().hasPending()) {
+    (void) ctx_.deltaBus().flush();
+  }
+  result.before = captureMetrics(/*displacement_dbu=*/0);
+
+  FusionTx tx(ctx_);
+  if (!apply_move || !apply_move()) {
+    tx.rollback();
+    ++rejected_count_;
+    result.after = result.before;
+    result.reject_reason = "candidate_apply_failed";
+    return result;
+  }
+
+  // Flush speculative deltas so FusionStore & CongestionGrid reflect the edit
+  // and yield the exact canonical list of touched instances.
+  const odb::ChangeSet move_delta = ctx_.deltaBus().flush();
+
+  int64_t displacement = 0;
+  if (local_legalizer_ && ctx_.block() != nullptr
+      && !move_delta.dirty_inst_ids.empty()) {
+    std::vector<odb::dbInst*> touched;
+    touched.reserve(move_delta.dirty_inst_ids.size());
+    for (const uint32_t inst_id : move_delta.dirty_inst_ids) {
+      if (odb::dbInst* inst
+          = odb::dbInst::getValidInst(ctx_.block(), inst_id)) {
+        touched.push_back(inst);
+      }
+    }
+    if (!touched.empty()) {
+      displacement = local_legalizer_(touched);
+      if (ctx_.deltaBus().hasPending()) {
+        (void) ctx_.deltaBus().flush();
+      }
+    }
+  }
+
+  result.after = captureMetrics(displacement);
+  result.delta_cost = computeDeltaCost(result.before, result.after, weights);
+
+  const double wns_loss = result.before.wns - result.after.wns;
+  if (displacement > weights.max_displacement_dbu) {
+    tx.rollback();
+    ++rejected_count_;
+    result.reject_reason = "displacement_limit_exceeded";
+    return result;
+  }
+  if (wns_loss > weights.max_wns_degradation) {
+    tx.rollback();
+    ++rejected_count_;
+    result.reject_reason = "wns_degradation_exceeded";
+    return result;
+  }
+  if (result.delta_cost >= -weights.min_improvement) {
+    tx.rollback();
+    ++rejected_count_;
+    result.reject_reason = "no_objective_improvement";
+    return result;
+  }
+
+  tx.commit();
+  ++accepted_count_;
+  result.accepted = true;
+  return result;
+}
+
+}  // namespace ord::fusion

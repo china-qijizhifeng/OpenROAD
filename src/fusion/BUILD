@@ -11,12 +11,16 @@ package(
 cc_library(
     name = "fusion",
     srcs = [
+        "src/CongestionGrid.cpp",
         "src/FusionStore.cpp",
         "src/FusionTx.cpp",
+        "src/UnifiedMoveEvaluator.cpp",
     ],
     hdrs = [
+        "include/fusion/CongestionGrid.h",
         "include/fusion/FusionStore.h",
         "include/fusion/FusionTx.h",
+        "include/fusion/UnifiedMoveEvaluator.h",
     ],
     includes = ["include"],
     deps = [
