@@ -240,7 +240,19 @@ void RepairAntennas::repairAntennas(odb::dbMTerm* diode_mterm)
 
 void RepairAntennas::legalizePlacedCells()
 {
-  opendp_->detailedPlacementQuiet();
+  bool all_diodes_firm = (routing_source_ == RoutingSource::DetailedRouting
+                          && illegal_diode_placement_count_ == 0);
+  if (all_diodes_firm) {
+    for (odb::dbInst* diode_inst : diode_insts_) {
+      if (diode_inst->getPlacementStatus() != odb::dbPlacementStatus::FIRM) {
+        all_diodes_firm = false;
+        break;
+      }
+    }
+  }
+  if (!all_diodes_firm) {
+    opendp_->detailedPlacementQuiet();
+  }
   // After legalize placement, diodes and violated insts don't need to be FIRM
   setDiodesAndGatesPlacementStatus(odb::dbPlacementStatus::PLACED);
 }

@@ -469,6 +469,7 @@ class Opendp
   bool extra_dpl_enabled_ = false;
   int num_threads_ = 0;
   std::function<int()> thread_count_provider_;
+  size_t imported_db_inst_count_ = 0;
 };
 
 int divRound(int dividend, int divisor);

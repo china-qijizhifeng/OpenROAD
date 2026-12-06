@@ -185,6 +185,7 @@ void Opendp::importDb(const bool fixed_only)
   grid_->examineRows(block_);
   initPlacementDRC();
   createNetwork(fixed_only);
+  imported_db_inst_count_ = static_cast<size_t>(block_->getInsts().size());
   createArchitecture();
   setUpPlacementGroups();
 

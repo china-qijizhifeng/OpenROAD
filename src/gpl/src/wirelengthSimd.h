@@ -31,14 +31,21 @@ inline bool hasAvx2Wirelength()
 #endif
 }
 
-// Explicit selection until full-placement measurements justify a default.
-// Unsupported CPUs always retain the portable scalar path.
+// Enable AVX2 wirelength gradient scattering by default on capable CPUs
+// (identical float/double rounding sequence to scalar); set
+// GPL_WIRELENGTH_SIMD=scalar (or 0) to force the scalar path.
 inline bool useAvx2Wirelength()
 {
   static const bool enabled = [] {
+    if (!hasAvx2Wirelength()) {
+      return false;
+    }
     const char* mode = std::getenv("GPL_WIRELENGTH_SIMD");
-    return mode != nullptr && std::strcmp(mode, "avx2") == 0
-           && hasAvx2Wirelength();
+    if (mode != nullptr
+        && (std::strcmp(mode, "scalar") == 0 || std::strcmp(mode, "0") == 0)) {
+      return false;
+    }
+    return true;
   }();
   return enabled;
 }

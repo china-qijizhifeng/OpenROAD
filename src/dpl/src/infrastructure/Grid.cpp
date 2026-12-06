@@ -94,6 +94,7 @@ void Grid::allocateGrid()
 
   row_sites_.clear();
   row_sites_.resize(row_count_.v);
+  uniform_row_sites_.assign(row_count_.v, UniformRowSite{});
 }
 
 void Grid::markHopeless(odb::dbBlock* block,
@@ -122,6 +123,19 @@ void Grid::markHopeless(odb::dbBlock* block,
     }
     row_sites_[y_row.v].add(
         {{x_start.v, x_end.v}, {{db_row->getSite(), db_row->getOrient()}}});
+    UniformRowSite& urs = uniform_row_sites_[y_row.v];
+    if (!urs.multiple) {
+      if (!urs.uniform) {
+        urs.site = db_row->getSite();
+        urs.orient = db_row->getOrient();
+        urs.x_start = x_start;
+        urs.x_end = x_end;
+        urs.uniform = true;
+      } else {
+        urs.uniform = false;
+        urs.multiple = true;
+      }
+    }
 
     // The safety margin is to avoid having only a very few sites
     // within the diamond search that may still lead to failures.
@@ -309,6 +323,14 @@ void Grid::initGrid(odb::dbDatabase* db,
 std::pair<odb::dbSite*, odb::dbOrientType> Grid::getShortestSite(GridX grid_x,
                                                                  GridY grid_y)
 {
+  const UniformRowSite& urs = uniform_row_sites_[grid_y.v];
+  if (urs.uniform) {
+    if (grid_x >= urs.x_start && grid_x < urs.x_end) {
+      return {urs.site, urs.orient};
+    }
+    return {nullptr, odb::dbOrientType{}};
+  }
+
   odb::dbSite* selected_site = nullptr;
   odb::dbOrientType selected_orient;
   DbuY min_height{std::numeric_limits<int>::max()};
@@ -333,6 +355,14 @@ std::pair<odb::dbSite*, odb::dbOrientType> Grid::getShortestSite(GridX grid_x,
 std::optional<odb::dbOrientType>
 Grid::getSiteOrientation(GridX x, GridY y, odb::dbSite* site) const
 {
+  const UniformRowSite& urs = uniform_row_sites_[y.v];
+  if (urs.uniform) {
+    if (x >= urs.x_start && x < urs.x_end && site == urs.site) {
+      return urs.orient;
+    }
+    return {};
+  }
+
   const RowSitesMap& sites_map = row_sites_[y.v];
   auto interval_it = sites_map.find(x.v);
 
