@@ -951,11 +951,9 @@ void TritonRoute::dr(const bool dr_obj_initialized)
          = bonnroute_params_->cleanup_grid_workers_ahead,
          .reroutes_per_net = bonnroute_params_->cleanup_reroutes_per_net});
   } else if (!distributed_) {
-    dr_->setInitialRoutingCleanup(
-        {.incremental_iterations
-         = incremental_changed_regions_.has_value() ? 0 : 2,
-         .check_only_workers = true,
-         .start_grid_workers_ahead = false});
+    dr_->setInitialRoutingCleanup({.incremental_iterations = 2,
+                                   .check_only_workers = true,
+                                   .start_grid_workers_ahead = false});
   }
   if (router_cfg_->SINGLE_STEP_DR) {
     dr_->init();
