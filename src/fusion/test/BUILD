@@ -68,3 +68,41 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+cc_test(
+    name = "TestPinAccessRiskModel",
+    srcs = ["TestPinAccessRiskModel.cpp"],
+    deps = [
+        "//src/fusion",
+        "//src/odb/src/db",
+        "//src/odb/test/cpp/helper",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "TestTrackAssigner",
+    srcs = ["TestTrackAssigner.cpp"],
+    deps = [
+        "//src/fusion",
+        "//src/odb/src/db",
+        "//src/odb/test/cpp/helper",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "TestPatchEcoCoordinator",
+    srcs = ["TestPatchEcoCoordinator.cpp"],
+    deps = [
+        "//src/dpl",
+        "//src/drt:bonnroute_core",
+        "//src/fusion",
+        "//src/odb/src/db",
+        "//src/odb/test/cpp/helper",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
