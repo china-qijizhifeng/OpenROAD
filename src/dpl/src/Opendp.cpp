@@ -488,7 +488,7 @@ int Opendp::getNumThreads() const
   return 1;
 }
 
-void Opendp::optimizeMirroring()
+void Opendp::optimizeMirroring(double pa_weight)
 {
   // Mirroring swaps the left/right cell edges, so the cell edge spacing rules
   // have to be rechecked for every candidate, which needs the grid and the
@@ -503,7 +503,7 @@ void Opendp::optimizeMirroring()
                         grid_.get(),
                         drc_engine_.get(),
                         getNumThreads());
-  opt.run();
+  opt.run(pa_weight);
 }
 
 void Opendp::resetGlobalSwapParams()

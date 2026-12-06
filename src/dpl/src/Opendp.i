@@ -106,10 +106,10 @@ remove_fillers_cmd()
 }
 
 void
-optimize_mirroring_cmd()
+optimize_mirroring_cmd(double pa_weight = 0.0)
 {
   dpl::Opendp *opendp = ord::OpenRoad::openRoad()->getOpendp();
-  opendp->optimizeMirroring();
+  opendp->optimizeMirroring(pa_weight);
 }
 
 void

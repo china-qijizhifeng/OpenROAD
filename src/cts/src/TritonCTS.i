@@ -253,6 +253,12 @@ set_useful_skew(bool usefulSkew)
 }
 
 void
+set_skew_cluster_weight(double weight)
+{
+  getTritonCts()->setSkewClusterWeight(weight);
+}
+
+void
 set_sink_buffer_max_cap_derate(double derate)
 {
   getTritonCts()->getParms()->setSinkBufferMaxCapDerate(derate);
