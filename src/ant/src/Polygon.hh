@@ -3,12 +3,11 @@
 
 #pragma once
 
-#include <map>
-#include <set>
+#include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "AntennaCheckerImpl.hh"
-#include "PinType.hh"
 #include "ant/AntennaChecker.hh"
 #include "boost/functional/hash.hpp"
 #include "boost/polygon/polygon.hpp"
@@ -22,28 +21,55 @@ namespace gtl = boost::polygon;
 
 using Polygon = gtl::polygon_90_data<int>;
 using PolygonSet = std::vector<Polygon>;
+using Polygon90Set = gtl::polygon_90_set_data<int>;
+using Rect90 = gtl::rectangle_data<int>;
 using Point = gtl::polygon_traits<Polygon>::point_type;
 
 struct GraphNode
 {
-  int id;
-  bool is_via;
+  int id{0};
+  bool is_via{false};
+  bool is_rect{false};
+  int64_t area{0};
+  odb::Rect bbox;
   Polygon pol;
   std::vector<int> low_adj;
-  std::set<PinType, PinTypeCmp> gates;
+  std::shared_ptr<const std::vector<odb::dbITerm*>> gates;
   GraphNode() = default;
-  GraphNode(int id, bool is_via, const Polygon& pol)
-      : id(id), is_via(is_via), pol(pol)
+  GraphNode(int id, bool is_via, const Polygon& pol);
+};
+
+class LayerNodeIndex
+{
+ public:
+  LayerNodeIndex() = default;
+  explicit LayerNodeIndex(const GraphNodes& nodes);
+
+  void findIntersections(const Polygon& pol,
+                         const odb::Rect& pol_bbox,
+                         bool pol_is_rect,
+                         std::vector<int>& out) const;
+  void findRectIntersections(const odb::Rect& rect,
+                             std::vector<int>& out) const;
+
+ private:
+  struct Entry
   {
-  }
+    int x_min;
+    int x_max;
+    int y_min;
+    int y_max;
+    int idx;
+  };
+  const GraphNodes* nodes_{nullptr};
+  std::vector<Entry> sorted_;
+  std::vector<int> prefix_max_x_;
 };
 
 Polygon rectToPolygon(const odb::Rect& rect);
-std::vector<int> findNodesWithIntersection(const GraphNodes& graph_nodes,
-                                           const Polygon& pol);
 void wiresToPolygonSetMap(
     odb::dbWire* wires,
-    odb::PtrMap<odb::dbTechLayer, PolygonSet>& set_by_layer);
+    odb::PtrMap<odb::dbTechLayer, Polygon90Set>& set_by_layer);
 // Adds the shapes of db_net's pins to its routed metal.  A pin's own metal
 // is antenna area: LEF gives a pin's metal area as its shape plus its
 // ANTENNAPARTIALMETALAREA (LEF/DEF 5.8, p. 144), and the area values in LEF
@@ -52,6 +78,6 @@ void wiresToPolygonSetMap(
 // shape there is often an abstract of the block, not its metal, so only the
 // routed metal over it counts.
 void addPinShapes(odb::dbNet* db_net,
-                  odb::PtrMap<odb::dbTechLayer, PolygonSet>& set_by_layer);
+                  odb::PtrMap<odb::dbTechLayer, Polygon90Set>& set_by_layer);
 
 }  // namespace ant

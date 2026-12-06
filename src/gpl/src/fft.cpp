@@ -133,7 +133,9 @@ void CpuFftBackend::transform(float** rows, int sign, bool sine_x, bool sine_y)
   if (n > work_area_[1]) {
     makect(n, work_area_.data(), cs_table_.data() + work_area_[0]);
   }
-  transform_scratch_.resize(static_cast<size_t>(num_threads_) * 4 * bin_cnt_x_);
+  const int col_stride = bin_cnt_x_ + 16;
+  transform_scratch_.resize(
+      static_cast<size_t>(num_threads_) * 4 * col_stride);
   auto row_transform = sine_y ? ddst : ddct;
   auto column_transform = sine_x ? ddst : ddct;
 #pragma omp parallel num_threads(num_threads_)
@@ -145,28 +147,28 @@ void CpuFftBackend::transform(float** rows, int sign, bool sine_x, bool sine_y)
     }
     float* scratch
         = transform_scratch_.data()
-          + static_cast<size_t>(omp_get_thread_num()) * 4 * bin_cnt_x_;
+          + static_cast<size_t>(omp_get_thread_num()) * 4 * col_stride;
     // The library processes four columns at a time. Retain that batching for
-    // contiguous grid access, with private scratch per worker and a barrier
-    // after the row stage. The shared ip/w tables are now read-only.
+    // contiguous grid access, with padded private scratch per worker (avoids
+    // 4KB L1D aliasing on power-of-2 grids) and a barrier after the row stage.
 #pragma omp for
     for (int j = 0; j < bin_cnt_y_; j += 4) {
       const int width = std::min(4, bin_cnt_y_ - j);
       for (int x = 0; x < bin_cnt_x_; ++x) {
         for (int k = 0; k < width; ++k) {
-          scratch[k * bin_cnt_x_ + x] = rows[x][j + k];
+          scratch[k * col_stride + x] = rows[x][j + k];
         }
       }
       for (int k = 0; k < width; ++k) {
         column_transform(bin_cnt_x_,
                          sign,
-                         scratch + k * bin_cnt_x_,
+                         scratch + k * col_stride,
                          work_area_.data(),
                          cs_table_.data());
       }
       for (int x = 0; x < bin_cnt_x_; ++x) {
         for (int k = 0; k < width; ++k) {
-          rows[x][j + k] = scratch[k * bin_cnt_x_ + x];
+          rows[x][j + k] = scratch[k * col_stride + x];
         }
       }
     }
@@ -258,8 +260,9 @@ void CpuFftBackend::solve(BinGridSpan density,
   }
 
   const int num_out = compute_phi ? 3 : 2;
+  const int col_stride = bin_cnt_x_ + 16;
   transform_scratch_.resize(
-      static_cast<size_t>(num_threads_) * 4 * bin_cnt_x_);
+      static_cast<size_t>(num_threads_) * 4 * col_stride);
 
   float** out_rows[3];
   bool out_sine_x[3];
@@ -286,7 +289,7 @@ void CpuFftBackend::solve(BinGridSpan density,
   {
     float* scratch
         = transform_scratch_.data()
-          + static_cast<size_t>(omp_get_thread_num()) * 4 * bin_cnt_x_;
+          + static_cast<size_t>(omp_get_thread_num()) * 4 * col_stride;
 
     // Stage 1: Forward row DCT on density.
 #pragma omp for schedule(static)
@@ -294,7 +297,7 @@ void CpuFftBackend::solve(BinGridSpan density,
       ddct(bin_cnt_y_, -1, density_p[x], work_area_.data(), cs_table_.data());
     }
 
-    // Stage 2: Forward column DCT using L1-resident 4-column scratch.
+    // Stage 2: Forward column DCT using L1-resident padded 4-column scratch.
 #pragma omp for schedule(static)
     for (int cb = 0; cb < col_blocks; ++cb) {
       const int j = cb * 4;
@@ -302,20 +305,20 @@ void CpuFftBackend::solve(BinGridSpan density,
       for (int x = 0; x < bin_cnt_x_; ++x) {
         const float* row = density_p[x] + j;
         for (int k = 0; k < width; ++k) {
-          scratch[k * bin_cnt_x_ + x] = row[k];
+          scratch[k * col_stride + x] = row[k];
         }
       }
       for (int k = 0; k < width; ++k) {
         ddct(bin_cnt_x_,
              -1,
-             scratch + k * bin_cnt_x_,
+             scratch + k * col_stride,
              work_area_.data(),
              cs_table_.data());
       }
       for (int x = 0; x < bin_cnt_x_; ++x) {
         float* row = density_p[x] + j;
         for (int k = 0; k < width; ++k) {
-          row[k] = scratch[k * bin_cnt_x_ + x];
+          row[k] = scratch[k * col_stride + x];
         }
       }
     }
@@ -377,20 +380,20 @@ void CpuFftBackend::solve(BinGridSpan density,
       for (int x = 0; x < bin_cnt_x_; ++x) {
         const float* row = rows[x] + j;
         for (int k = 0; k < width; ++k) {
-          scratch[k * bin_cnt_x_ + x] = row[k];
+          scratch[k * col_stride + x] = row[k];
         }
       }
       for (int k = 0; k < width; ++k) {
         col_fn(bin_cnt_x_,
                1,
-               scratch + k * bin_cnt_x_,
+               scratch + k * col_stride,
                work_area_.data(),
                cs_table_.data());
       }
       for (int x = 0; x < bin_cnt_x_; ++x) {
         float* row = rows[x] + j;
         for (int k = 0; k < width; ++k) {
-          row[k] = scratch[k * bin_cnt_x_ + x];
+          row[k] = scratch[k * col_stride + x];
         }
       }
     }

@@ -67,9 +67,8 @@ void SetupCritVtSwapPolicy::iterate()
 
   const ProfileIteration iteration("crit_instance_sweep");
   committer_.tracker().capturePrePhaseSlack();
-  if (swapVTCritCells(num_viols)) {
-    resizer_.updateParasiticsAndTiming();
-  }
+  // swapVTCritCells() already calls updateParasiticsAndTiming() when changed.
+  swapVTCritCells(num_viols);
 
   committer_.printTrackerPhaseSummary("VT Swap Phase Summary", nullptr, false);
   markRunComplete(true);

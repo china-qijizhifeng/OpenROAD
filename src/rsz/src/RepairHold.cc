@@ -54,7 +54,7 @@ using utl::RSZ;
 
 namespace {
 
-constexpr size_t kMinHoldBatchEndpoints = 64;
+constexpr size_t kMinHoldBatchEndpoints = 8;
 constexpr size_t kMaxHoldBatchSize = 64;
 constexpr size_t kMaxHoldConeVertices = 256;
 

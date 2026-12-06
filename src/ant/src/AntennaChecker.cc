@@ -20,7 +20,6 @@
 #include "AntennaCheckerImpl.hh"
 #include "AntennaReport.hh"
 #include "AntennaRules.hh"
-#include "PinType.hh"
 #include "Polygon.hh"
 #include "WireBuilder.hh"
 #include "boost/pending/disjoint_sets.hpp"
@@ -137,6 +136,16 @@ Violations AntennaChecker::getAntennaViolations(odb::dbNet* net,
   return impl_->getAntennaViolations(net, diode_mterm, ratio_margin);
 }
 
+std::vector<Violations> AntennaChecker::getAntennaViolations(
+    const std::vector<odb::dbNet*>& nets,
+    odb::dbMTerm* diode_mterm,
+    float ratio_margin,
+    int num_threads)
+{
+  return impl_->getAntennaViolations(
+      nets, diode_mterm, ratio_margin, num_threads);
+}
+
 int64_t AntennaChecker::netGeometryAnalysisCount() const
 {
   return impl_->netGeometryAnalysisCount();
@@ -182,62 +191,67 @@ void AntennaChecker::Impl::initAntennaRules()
   layer_info_ = std::move(layer_info);
 }
 
-void AntennaChecker::Impl::saveGates(odb::dbNet* db_net,
-                                     LayerToGraphNodes& node_by_layer_map,
-                                     const int node_count)
+void AntennaChecker::Impl::saveGates(
+    odb::dbNet* db_net,
+    LayerToGraphNodes& node_by_layer_map,
+    const odb::PtrMap<odb::dbTechLayer, LayerNodeIndex>& index_by_layer,
+    const int node_count)
 {
-  std::map<PinType, std::vector<int>, PinTypeCmp> pin_nbrs;
+  std::vector<odb::dbITerm*> net_iterms;
+  auto iterms = db_net->getITerms();
+  net_iterms.reserve(iterms.size());
+  std::vector<std::vector<int>> pin_nbrs;
+  pin_nbrs.reserve(iterms.size());
   std::vector<int> ids;
-  // struct to save pin polygons
-  using LayerAndPin = std::pair<int, PinType>;
+  // (routing_level, pin_idx)
+  using LayerAndPin = std::pair<int, int>;
   std::vector<LayerAndPin> pin_polys;
+
+  auto query_layer = [&](odb::dbTechLayer* layer,
+                         const odb::Rect& pin_rect,
+                         std::vector<int>& dst) {
+    if (layer == nullptr) {
+      return;
+    }
+    auto idx_it = index_by_layer.find(layer);
+    if (idx_it == index_by_layer.end()) {
+      return;
+    }
+    idx_it->second.findRectIntersections(pin_rect, ids);
+    if (ids.empty()) {
+      return;
+    }
+    const GraphNodes& layer_nodes = node_by_layer_map.at(layer);
+    for (const int index : ids) {
+      dst.push_back(layer_nodes[index]->id);
+    }
+  };
+
   // iterate all instance pins
-  for (odb::dbITerm* iterm : db_net->getITerms()) {
+  for (odb::dbITerm* iterm : iterms) {
+    const int pin_idx = static_cast<int>(net_iterms.size());
+    net_iterms.push_back(iterm);
+    pin_nbrs.emplace_back();
+    std::vector<int>& cur_nbrs = pin_nbrs.back();
     odb::dbMTerm* mterm = iterm->getMTerm();
-    std::string pin_name = fmt::format("  {}/{} ({})",
-                                       iterm->getInst()->getConstName(),
-                                       mterm->getConstName(),
-                                       mterm->getMaster()->getConstName());
-    PinType pin = PinType(std::move(pin_name), iterm);
     odb::dbInst* inst = iterm->getInst();
     const odb::dbTransform transform = inst->getTransform();
-    for (odb::dbMPin* mterm : mterm->getMPins()) {
-      for (odb::dbBox* box : mterm->getGeometry()) {
+    for (odb::dbMPin* mpin : mterm->getMPins()) {
+      for (odb::dbBox* box : mpin->getGeometry()) {
         odb::dbTechLayer* tech_layer = box->getTechLayer();
         if (tech_layer->getType() != odb::dbTechLayerType::ROUTING) {
           continue;
         }
-        // get lower and upper layer
         odb::dbTechLayer* upper_layer = tech_layer->getUpperLayer();
         odb::dbTechLayer* lower_layer = tech_layer->getLowerLayer();
 
         odb::Rect pin_rect = box->getBox();
         transform.apply(pin_rect);
-        // convert rect -> polygon
-        Polygon pin_pol = rectToPolygon(pin_rect);
         // Save polygon to add on DSU
-        pin_polys.emplace_back(tech_layer->getRoutingLevel(), pin);
-        // if has wire on same layer connect to pin
-        ids = findNodesWithIntersection(node_by_layer_map[tech_layer], pin_pol);
-        for (const int& index : ids) {
-          pin_nbrs[pin].push_back(node_by_layer_map[tech_layer][index]->id);
-        }
-        // if has via on upper layer connected to pin
-        if (upper_layer) {
-          ids = findNodesWithIntersection(node_by_layer_map[upper_layer],
-                                          pin_pol);
-          for (const int& index : ids) {
-            pin_nbrs[pin].push_back(node_by_layer_map[upper_layer][index]->id);
-          }
-        }
-        // if has via on lower layer connected to pin
-        if (lower_layer) {
-          ids = findNodesWithIntersection(node_by_layer_map[lower_layer],
-                                          pin_pol);
-          for (const int& index : ids) {
-            pin_nbrs[pin].push_back(node_by_layer_map[lower_layer][index]->id);
-          }
-        }
+        pin_polys.emplace_back(tech_layer->getRoutingLevel(), pin_idx);
+        query_layer(tech_layer, pin_rect, cur_nbrs);
+        query_layer(upper_layer, pin_rect, cur_nbrs);
+        query_layer(lower_layer, pin_rect, cur_nbrs);
       }
     }
   }
@@ -250,13 +264,19 @@ void AntennaChecker::Impl::saveGates(odb::dbNet* db_net,
 
   // run DSU from min_layer to max_layer
   std::vector<int> dsu_parent(node_count);
-  std::vector<int> dsu_size(node_count);
+  std::vector<int> dsu_size(node_count, 1);
   for (int i = 0; i < node_count; i++) {
-    dsu_size[i] = 1;
     dsu_parent[i] = i;
   }
 
   boost::disjoint_sets<int*, int*> dsu(dsu_size.data(), dsu_parent.data());
+
+  const int num_pins = static_cast<int>(net_iterms.size());
+  std::vector<int> root_pin_seen(node_count, -1);
+  std::vector<std::vector<odb::dbITerm*>> root_iterms(node_count);
+  std::vector<std::shared_ptr<const std::vector<odb::dbITerm*>>> root_shared(
+      node_count);
+  std::vector<int> touched_roots;
 
   odb::dbTech* tech = db_->getTech();
   odb::dbTechLayer* iter = tech->findRoutingLayer(1);
@@ -264,17 +284,21 @@ void AntennaChecker::Impl::saveGates(odb::dbNet* db_net,
   while (iter) {
     // Get lower layer
     lower_layer = iter->getLowerLayer();
+    auto iter_nodes_it = node_by_layer_map.find(iter);
+    const bool has_iter_nodes
+        = iter_nodes_it != node_by_layer_map.end()
+          && !iter_nodes_it->second.empty();
     if (lower_layer) {
       // Check only vias layer to add pin connections
       if (lower_layer->getRoutingLevel() != 0) {
         int layer_level = lower_layer->getRoutingLevel();
         // only include pin on layer below to the current
         while (!pin_polys.empty() && layer_level >= pin_polys.back().first) {
-          PinType pin = pin_polys.back().second;
+          const int pin_idx = pin_polys.back().second;
           int last_id = -1;
           pin_polys.pop_back();
           // Set union of all wires connected to pin
-          for (const int& nbr_id : pin_nbrs[pin]) {
+          for (const int nbr_id : pin_nbrs[pin_idx]) {
             if (last_id != -1
                 && dsu.find_set(last_id) != dsu.find_set(nbr_id)) {
               dsu.union_set(last_id, nbr_id);
@@ -283,29 +307,49 @@ void AntennaChecker::Impl::saveGates(odb::dbNet* db_net,
           }
         }
       }
-      // iterate each node of this layer to union set
-      for (auto& node_it : node_by_layer_map[iter]) {
-        int id_u = node_it->id;
-        // get lower neighbors and union
-        for (const int& lower_it : node_it->low_adj) {
-          int id_v = node_by_layer_map[lower_layer][lower_it]->id;
-          // if they are on different sets then union
-          if (dsu.find_set(id_u) != dsu.find_set(id_v)) {
-            dsu.union_set(id_u, id_v);
+      if (has_iter_nodes) {
+        auto lower_nodes_it = node_by_layer_map.find(lower_layer);
+        if (lower_nodes_it != node_by_layer_map.end()) {
+          const GraphNodes& lower_nodes = lower_nodes_it->second;
+          // iterate each node of this layer to union set
+          for (auto& node_it : iter_nodes_it->second) {
+            int id_u = node_it->id;
+            // get lower neighbors and union
+            for (const int lower_it : node_it->low_adj) {
+              int id_v = lower_nodes[lower_it]->id;
+              if (dsu.find_set(id_u) != dsu.find_set(id_v)) {
+                dsu.union_set(id_u, id_v);
+              }
+            }
           }
         }
       }
     }
-    for (auto& node_it : node_by_layer_map[iter]) {
-      int id_u = node_it->id;
-      // check gates in same set (first Nodes x gates)
-      for (const auto& gate_it : pin_nbrs) {
-        for (const int& nbr_id : gate_it.second) {
-          if (dsu.find_set(id_u) == dsu.find_set(nbr_id)) {
-            node_it->gates.insert(gate_it.first);
-            break;
+    if (has_iter_nodes) {
+      touched_roots.clear();
+      for (int p = 0; p < num_pins; ++p) {
+        for (const int nbr_id : pin_nbrs[p]) {
+          const int root = dsu.find_set(nbr_id);
+          if (root_pin_seen[root] != p) {
+            root_pin_seen[root] = p;
+            if (root_iterms[root].empty()) {
+              touched_roots.push_back(root);
+            }
+            root_iterms[root].push_back(net_iterms[p]);
           }
         }
+      }
+      for (const int root : touched_roots) {
+        root_shared[root] = std::make_shared<const std::vector<odb::dbITerm*>>(
+            std::move(root_iterms[root]));
+        root_iterms[root].clear();
+      }
+      for (auto& node_it : iter_nodes_it->second) {
+        node_it->gates = root_shared[dsu.find_set(node_it->id)];
+      }
+      for (const int root : touched_roots) {
+        root_shared[root].reset();
+        root_pin_seen[root] = -1;
       }
     }
     iter = iter->getUpperLayer();
@@ -434,23 +478,34 @@ void AntennaChecker::Impl::calculateAreas(
     }
     // group the layer nodes by the iterms they reach
     const int node_count = it.second.size();
+    utl::UnionFind groups(node_count);
+    std::unordered_map<const std::vector<odb::dbITerm*>*, int> rep_by_gates;
+    std::vector<int> unique_reps;
+    for (int i = 0; i < node_count; i++) {
+      const auto* g = it.second[i]->gates.get();
+      if (g == nullptr || g->empty()) {
+        continue;
+      }
+      auto [rep_it, inserted] = rep_by_gates.emplace(g, i);
+      if (inserted) {
+        unique_reps.push_back(i);
+      } else {
+        groups.unite(rep_it->second, i);
+      }
+    }
     std::vector<bool> has_gate(node_count, false);
     odb::PtrMap<odb::dbITerm, std::vector<int>> nodes_by_iterm;
-    for (int i = 0; i < node_count; i++) {
-      for (const auto& gate : it.second[i]->gates) {
-        if (!gate.is_iterm) {
-          continue;
-        }
-        nodes_by_iterm[gate.iterm].push_back(i);
-        if (isGateOn(getPin(gate.iterm->getMTerm()), layer)) {
-          has_gate[i] = true;
+    for (const int rep : unique_reps) {
+      for (odb::dbITerm* iterm : *it.second[rep]->gates) {
+        nodes_by_iterm[iterm].push_back(rep);
+        if (isGateOn(getPin(iterm->getMTerm()), layer)) {
+          has_gate[rep] = true;
         }
       }
     }
     // nodes sharing an iterm are one physical piece of metal (the pin
     // geometry bridges them, whatever the pin's direction), so merge them
     // transitively
-    utl::UnionFind groups(node_count);
     for (const auto& [iterm, node_ids] : nodes_by_iterm) {
       for (const int node_id : node_ids) {
         groups.unite(node_ids.front(), node_id);
@@ -458,9 +513,9 @@ void AntennaChecker::Impl::calculateAreas(
     }
     // a group is checked when any of its nodes reaches a valid gate
     std::vector<bool> group_has_gate(node_count, false);
-    for (int i = 0; i < node_count; i++) {
-      if (has_gate[i]) {
-        group_has_gate[groups.find(i)] = true;
+    for (const int rep : unique_reps) {
+      if (has_gate[rep]) {
+        group_has_gate[groups.find(rep)] = true;
       }
     }
     // sum the geometry of each checked group's nodes
@@ -471,8 +526,7 @@ void AntennaChecker::Impl::calculateAreas(
         continue;
       }
       NodeInfo& info = info_by_group[group];
-      const auto area = static_cast<int64_t>(gtl::area(it.second[i]->pol));
-      info.area += block_->dbuAreaToMicrons(area);
+      info.area += block_->dbuAreaToMicrons(it.second[i]->area);
       if (is_routing) {
         // Calculate side area of wire
         info.side_area += block_->dbuToMicrons(gtl::perimeter(it.second[i]->pol)
@@ -482,27 +536,41 @@ void AntennaChecker::Impl::calculateAreas(
     // each iterm contributes once to every group it touches: its gate and
     // diffusion areas on this layer, and any metal inside its block that
     // LEF reports as partial area
+    std::vector<size_t> iterm_groups;
     for (const auto& [iterm, node_ids] : nodes_by_iterm) {
-      std::set<size_t> iterm_groups;
+      iterm_groups.clear();
       for (const int node_id : node_ids) {
         const size_t group = groups.find(node_id);
-        if (group_has_gate[group]) {
-          iterm_groups.insert(group);
+        if (group_has_gate[group]
+            && std::ranges::find(iterm_groups, group) == iterm_groups.end()) {
+          iterm_groups.push_back(group);
         }
       }
+      if (iterm_groups.empty()) {
+        continue;
+      }
       const PinAntenna& pin = getPin(iterm->getMTerm());
+      const bool gate_on = isGateOn(pin, layer);
+      const double gate_area = valueAtOrBelow(pin.gate_area, layer);
+      const double diff_area = valueAtOrBelow(pin.diff_area, layer);
+      const double partial_area
+          = is_routing ? valueOnLayer(pin.partial_metal_area, layer)
+                       : valueOnLayer(pin.partial_cut_area, layer);
+      const double partial_side_area
+          = is_routing ? valueOnLayer(pin.partial_metal_side_area, layer) : 0.0;
       for (const size_t group : iterm_groups) {
         NodeInfo& info = info_by_group[group];
-        if (isGateOn(pin, layer)) {
-          info.iterms.push_back(iterm);
+        if (gate_on) {
+          if (!info.iterms) {
+            info.iterms = std::make_shared<std::vector<odb::dbITerm*>>();
+          }
+          info.iterms->push_back(iterm);
         }
-        info.iterm_gate_area += valueAtOrBelow(pin.gate_area, layer);
-        info.iterm_diff_area += valueAtOrBelow(pin.diff_area, layer);
+        info.iterm_gate_area += gate_area;
+        info.iterm_diff_area += diff_area;
+        info.area += partial_area;
         if (is_routing) {
-          info.area += valueOnLayer(pin.partial_metal_area, layer);
-          info.side_area += valueOnLayer(pin.partial_metal_side_area, layer);
-        } else {
-          info.area += valueOnLayer(pin.partial_cut_area, layer);
+          info.side_area += partial_side_area;
         }
       }
     }
@@ -858,7 +926,9 @@ int AntennaChecker::Impl::checkGates(odb::dbNet* db_net,
           const double diode_diff_area
               = valueAtOrBelow(diode_diff_areas, layer);
           NodeInfo violation_info = gate_info[gate][layer];
-          std::vector<odb::dbITerm*> gates = violation_info.iterms;
+          static const std::vector<odb::dbITerm*> kEmptyGates;
+          const std::vector<odb::dbITerm*>& gates
+              = violation_info.iterms ? *violation_info.iterms : kEmptyGates;
           odb::dbTechLayer* violation_layer = layer;
           int diode_count_per_gate = 0;
           // check violations only PAR & PSR
@@ -965,48 +1035,66 @@ void AntennaChecker::Impl::buildLayerMaps(odb::dbNet* db_net,
 {
   odb::dbWire* wires = db_net->getWire();
 
-  odb::PtrMap<odb::dbTechLayer, PolygonSet> set_by_layer;
+  odb::PtrMap<odb::dbTechLayer, Polygon90Set> set_by_layer;
 
   wiresToPolygonSetMap(wires, set_by_layer);
   addPinShapes(db_net, set_by_layer);
 
   int node_count = 0;
+  PolygonSet polys;
   for (const auto& layer_it : set_by_layer) {
-    for (const auto& pol_it : layer_it.second) {
-      bool is_via = layer_it.first->getRoutingLevel() == 0;
-      node_by_layer_map[layer_it.first].push_back(
+    polys.clear();
+    layer_it.second.get(polys);
+    const bool is_via = layer_it.first->getRoutingLevel() == 0;
+    GraphNodes& layer_nodes = node_by_layer_map[layer_it.first];
+    layer_nodes.reserve(polys.size());
+    for (const auto& pol_it : polys) {
+      layer_nodes.push_back(
           std::make_unique<GraphNode>(node_count, is_via, pol_it));
       node_count++;
     }
   }
 
+  odb::PtrMap<odb::dbTechLayer, LayerNodeIndex> index_by_layer;
+  for (const auto& [layer, nodes] : node_by_layer_map) {
+    index_by_layer.emplace(layer, LayerNodeIndex(nodes));
+  }
+
   // set connections between Polygons ( wire -> via -> wire)
   std::vector<int> upper_index, lower_index;
-  for (const auto& layer_it : set_by_layer) {
+  for (auto& [layer, via_nodes] : node_by_layer_map) {
     // iterate only via layers
-    if (layer_it.first->getRoutingLevel() == 0) {
-      int via_index = 0;
-      for (const auto& via_it : layer_it.second) {
-        lower_index = findNodesWithIntersection(
-            node_by_layer_map[layer_it.first->getLowerLayer()], via_it);
-        upper_index = findNodesWithIntersection(
-            node_by_layer_map[layer_it.first->getUpperLayer()], via_it);
-
-        // connect upper -> via
-        for (int& up_index : upper_index) {
-          node_by_layer_map[layer_it.first->getUpperLayer()][up_index]
-              ->low_adj.push_back(via_index);
+    if (layer->getRoutingLevel() == 0) {
+      odb::dbTechLayer* lower_layer = layer->getLowerLayer();
+      odb::dbTechLayer* upper_layer = layer->getUpperLayer();
+      auto lower_idx_it = lower_layer ? index_by_layer.find(lower_layer)
+                                      : index_by_layer.end();
+      auto upper_idx_it = upper_layer ? index_by_layer.find(upper_layer)
+                                      : index_by_layer.end();
+      GraphNodes* upper_nodes = upper_idx_it != index_by_layer.end()
+                                    ? &node_by_layer_map.at(upper_layer)
+                                    : nullptr;
+      for (int via_index = 0; via_index < static_cast<int>(via_nodes.size());
+           ++via_index) {
+        GraphNode& via_node = *via_nodes[via_index];
+        if (lower_idx_it != index_by_layer.end()) {
+          lower_idx_it->second.findIntersections(
+              via_node.pol, via_node.bbox, via_node.is_rect, lower_index);
+          for (const int low_index : lower_index) {
+            via_node.low_adj.push_back(low_index);
+          }
         }
-        // connect via -> lower
-        for (int& low_index : lower_index) {
-          node_by_layer_map[layer_it.first][via_index]->low_adj.push_back(
-              low_index);
+        if (upper_idx_it != index_by_layer.end()) {
+          upper_idx_it->second.findIntersections(
+              via_node.pol, via_node.bbox, via_node.is_rect, upper_index);
+          for (const int up_index : upper_index) {
+            (*upper_nodes)[up_index]->low_adj.push_back(via_index);
+          }
         }
-        via_index++;
       }
     }
   }
-  saveGates(db_net, node_by_layer_map, node_count);
+  saveGates(db_net, node_by_layer_map, index_by_layer, node_count);
 }
 
 AntennaChecker::Impl::NetGeometryInput
@@ -1149,6 +1237,47 @@ Violations AntennaChecker::Impl::getAntennaViolations(odb::dbNet* net,
   analyzeNet(net, diode_mterm, ratio_margin, antenna_violations, net_check);
 
   return antenna_violations;
+}
+
+std::vector<Violations> AntennaChecker::Impl::getAntennaViolations(
+    const std::vector<odb::dbNet*>& nets,
+    odb::dbMTerm* diode_mterm,
+    float ratio_margin,
+    const int num_threads)
+{
+  std::vector<Violations> all_violations(nets.size());
+  if (nets.empty()) {
+    return all_violations;
+  }
+  if (block_ == nullptr || layer_info_.empty()) {
+    initAntennaRules();
+  }
+
+  // Pre-allocate cache slots on the main thread so the parallel loop never
+  // contends on net_geometries_mutex_.
+  net_geometries_.reserve(net_geometries_.size() + nets.size());
+  std::vector<NetGeometry*> geom_ptrs(nets.size(), nullptr);
+  for (size_t i = 0; i < nets.size(); ++i) {
+    odb::dbNet* net = nets[i];
+    if (net != nullptr && !net->isSpecial() && net->getWire() != nullptr) {
+      geom_ptrs[i] = &net_geometries_[net];
+    }
+  }
+
+#pragma omp parallel for num_threads(num_threads) schedule(dynamic, 16)
+  for (int i = 0; i < static_cast<int>(nets.size()); ++i) {
+    if (geom_ptrs[i] == nullptr) {
+      continue;
+    }
+    NetCheck net_check;
+    analyzeNet(nets[i],
+               diode_mterm,
+               ratio_margin,
+               all_violations[i],
+               net_check,
+               geom_ptrs[i]);
+  }
+  return all_violations;
 }
 
 NetCheck AntennaChecker::Impl::checkNet(odb::dbNet* net,

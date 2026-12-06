@@ -537,33 +537,37 @@ bool PathSearch::settleFast(const int z,
             = reg_z[horiz ? static_cast<size_t>(pt) * tiles_y + tt2
                           : static_cast<size_t>(tt2) * tiles_y + pt];
         if (cell2 != 0) {
-          uint64_t w2;
-          if (has_below) {
-            w2 = below_word;
-          } else {
-            w2 = reader_.wiringWordUnchecked(z, i - 1, j);
-            counters_.fast_grid++;
-          }
-          const RipupLevel lw = FastGrid::field(w2, s_jog);
-          if (usable(lw)) {
-            const RipupLevel le = ((w2 >> FastGrid::kJogEdgeBit) & 1)
-                                      ? oracleEdgeLevel(z, i - 1, j, kJogEdge)
-                                      : std::max(own_jog, lw);
-            if (usable(le)) {
-              const Cost jog
-                  = jog_fac * std::abs(layer.tracks[i - 1] - layer.tracks[i]);
-              const Cost corr
-                  = (has_corridor && cell2 == 2)
-                        ? (jog * request.corridor_cost_percent / 100)
-                        : 0;
-              const At aw{z, i - 1, j};
-              const Cost c = jog + corr + own_pen + penaltyFast(aw, lw)
-                             + penaltyFast(aw, le);
-              Cost pkey = 0;
-              if (relaxLocal(
-                      z, i - 1, j, li - win.nj, g + c, kFromTrackAbove, 0, pkey)
-                  && pkey <= key) {
-                tie_pushed = true;
+          const Cost jog
+              = jog_fac * std::abs(layer.tracks[i - 1] - layer.tracks[i]);
+          const Cost corr
+              = (has_corridor && cell2 == 2)
+                    ? (jog * request.corridor_cost_percent / 100)
+                    : 0;
+          const Cost base_c = jog + corr + own_pen;
+          const size_t li2 = li - win.nj;
+          if (g + base_c < peekDist(li2)) {
+            uint64_t w2;
+            if (has_below) {
+              w2 = below_word;
+            } else {
+              w2 = reader_.wiringWordUnchecked(z, i - 1, j);
+              counters_.fast_grid++;
+            }
+            const RipupLevel lw = FastGrid::field(w2, s_jog);
+            if (usable(lw)) {
+              const RipupLevel le = ((w2 >> FastGrid::kJogEdgeBit) & 1)
+                                        ? oracleEdgeLevel(z, i - 1, j, kJogEdge)
+                                        : std::max(own_jog, lw);
+              if (usable(le)) {
+                const At aw{z, i - 1, j};
+                const Cost c
+                    = base_c + penaltyFast(aw, lw) + penaltyFast(aw, le);
+                Cost pkey = 0;
+                if (relaxLocal(
+                        z, i - 1, j, li2, g + c, kFromTrackAbove, 0, pkey)
+                    && pkey <= key) {
+                  tie_pushed = true;
+                }
               }
             }
           }
@@ -575,33 +579,37 @@ bool PathSearch::settleFast(const int z,
             = reg_z[horiz ? static_cast<size_t>(pt) * tiles_y + tt2
                           : static_cast<size_t>(tt2) * tiles_y + pt];
         if (cell2 != 0) {
-          uint64_t w2;
-          if (has_above) {
-            w2 = above_word;
-          } else {
-            w2 = reader_.wiringWordUnchecked(z, i + 1, j);
-            counters_.fast_grid++;
-          }
-          const RipupLevel lw = FastGrid::field(w2, s_jog);
-          if (usable(lw)) {
-            const RipupLevel le = ((own_word >> FastGrid::kJogEdgeBit) & 1)
-                                      ? oracleEdgeLevel(z, i, j, kJogEdge)
-                                      : std::max(own_jog, lw);
-            if (usable(le)) {
-              const Cost jog
-                  = jog_fac * std::abs(layer.tracks[i + 1] - layer.tracks[i]);
-              const Cost corr
-                  = (has_corridor && cell2 == 2)
-                        ? (jog * request.corridor_cost_percent / 100)
-                        : 0;
-              const At aw{z, i + 1, j};
-              const Cost c = jog + corr + own_pen + penaltyFast(aw, lw)
-                             + penaltyFast(av, le);
-              Cost pkey = 0;
-              if (relaxLocal(
-                      z, i + 1, j, li + win.nj, g + c, kFromTrackBelow, 0, pkey)
-                  && pkey <= key) {
-                tie_pushed = true;
+          const Cost jog
+              = jog_fac * std::abs(layer.tracks[i + 1] - layer.tracks[i]);
+          const Cost corr
+              = (has_corridor && cell2 == 2)
+                    ? (jog * request.corridor_cost_percent / 100)
+                    : 0;
+          const Cost base_c = jog + corr + own_pen;
+          const size_t li2 = li + win.nj;
+          if (g + base_c < peekDist(li2)) {
+            uint64_t w2;
+            if (has_above) {
+              w2 = above_word;
+            } else {
+              w2 = reader_.wiringWordUnchecked(z, i + 1, j);
+              counters_.fast_grid++;
+            }
+            const RipupLevel lw = FastGrid::field(w2, s_jog);
+            if (usable(lw)) {
+              const RipupLevel le = ((own_word >> FastGrid::kJogEdgeBit) & 1)
+                                        ? oracleEdgeLevel(z, i, j, kJogEdge)
+                                        : std::max(own_jog, lw);
+              if (usable(le)) {
+                const At aw{z, i + 1, j};
+                const Cost c
+                    = base_c + penaltyFast(aw, lw) + penaltyFast(av, le);
+                Cost pkey = 0;
+                if (relaxLocal(
+                        z, i + 1, j, li2, g + c, kFromTrackBelow, 0, pkey)
+                    && pkey <= key) {
+                  tie_pushed = true;
+                }
               }
             }
           }
@@ -631,35 +639,48 @@ bool PathSearch::settleFast(const int z,
            || same_net->pairAllowed(zv, vi, vj, entered.i, entered.j, z);
   };
 
-  // Via up: check own pad and fast-grid legality before touching layer z + 1
-  // labels or walking enteringVia.
+  // Via up: check own pad and destination lower-bound before reading FastGrid
+  // words or walking enteringVia.
   if (z + 1 < graph_.numLayers()) {
     const RipupLevel pad = FastGrid::field(own_word, s_via_up);
     if (usable(pad)) {
       const int i2 = layer.up_track[j];
       if (i2 >= 0) {
         const int j2 = layer.up_pos[i];
-        if (j2 >= 0 && region.contains(graph_.layers[z + 1], z + 1, i2, j2)) {
-          const int c_idx = grid_.viaIndex(z, j);
-          if (c_idx >= 0) {
-            const uint64_t vw = reader_.viaWordUnchecked(z, i, c_idx);
-            counters_.fast_grid++;
-            const RipupLevel cut = std::max(FastGrid::field(vw, s_cut0),
-                                            FastGrid::field(vw, s_cut1));
-            if (usable(cut)) {
-              const uint64_t tw = reader_.wiringWordUnchecked(z + 1, i2, j2);
+        size_t li2 = 0;
+        if (j2 >= 0 && region.contains(graph_.layers[z + 1], z + 1, i2, j2)
+            && local(z + 1, i2, j2, li2)) {
+          const Cost base_c = graph_.via_cost[z] + penaltyFast(av, pad);
+          if (g + base_c < peekDist(li2)) {
+            const int c_idx = grid_.viaIndex(z, j);
+            if (c_idx >= 0) {
+              const uint64_t vw = reader_.viaWordUnchecked(z, i, c_idx);
               counters_.fast_grid++;
-              const RipupLevel top = FastGrid::field(tw, s_via_down);
-              size_t li2 = 0;
-              if (usable(top) && via_ok(z, i, j) && local(z + 1, i2, j2, li2)) {
-                const At aw{z + 1, i2, j2};
-                const Cost c = graph_.via_cost[z] + penaltyFast(av, pad)
-                               + penaltyFast(av, cut) + penaltyFast(aw, top);
-                Cost pkey = 0;
-                if (relaxLocal(
-                        z + 1, i2, j2, li2, g + c, kFromLayerBelow, 0, pkey)
-                    && pkey <= key) {
-                  tie_pushed = true;
+              const RipupLevel cut = std::max(FastGrid::field(vw, s_cut0),
+                                              FastGrid::field(vw, s_cut1));
+              if (usable(cut)) {
+                const Cost c_cut = base_c + penaltyFast(av, cut);
+                if (g + c_cut < peekDist(li2)) {
+                  const uint64_t tw
+                      = reader_.wiringWordUnchecked(z + 1, i2, j2);
+                  counters_.fast_grid++;
+                  const RipupLevel top = FastGrid::field(tw, s_via_down);
+                  if (usable(top) && via_ok(z, i, j)) {
+                    const At aw{z + 1, i2, j2};
+                    const Cost c = c_cut + penaltyFast(aw, top);
+                    Cost pkey = 0;
+                    if (relaxLocal(z + 1,
+                                   i2,
+                                   j2,
+                                   li2,
+                                   g + c,
+                                   kFromLayerBelow,
+                                   0,
+                                   pkey)
+                        && pkey <= key) {
+                      tie_pushed = true;
+                    }
+                  }
                 }
               }
             }
@@ -669,36 +690,48 @@ bool PathSearch::settleFast(const int z,
     }
   }
 
-  // Via down: check own pad and fast-grid legality before touching layer z - 1
-  // labels or walking enteringVia.
+  // Via down: check own pad and destination lower-bound before reading FastGrid
+  // words or walking enteringVia.
   if (z > 0) {
     const RipupLevel top = FastGrid::field(own_word, s_via_down);
     if (usable(top)) {
       const int i2 = layer.down_track[j];
       if (i2 >= 0) {
         const int j2 = layer.down_pos[i];
-        if (j2 >= 0 && region.contains(graph_.layers[z - 1], z - 1, i2, j2)) {
-          const int c_idx = grid_.viaIndex(z - 1, j2);
-          if (c_idx >= 0) {
-            const uint64_t pw = reader_.wiringWordUnchecked(z - 1, i2, j2);
-            counters_.fast_grid++;
-            const RipupLevel pad = FastGrid::field(pw, s_via_up);
-            if (usable(pad)) {
-              const uint64_t vw = reader_.viaWordUnchecked(z - 1, i2, c_idx);
+        size_t li2 = 0;
+        if (j2 >= 0 && region.contains(graph_.layers[z - 1], z - 1, i2, j2)
+            && local(z - 1, i2, j2, li2)) {
+          const Cost base_c = graph_.via_cost[z - 1] + penaltyFast(av, top);
+          if (g + base_c < peekDist(li2)) {
+            const int c_idx = grid_.viaIndex(z - 1, j2);
+            if (c_idx >= 0) {
+              const uint64_t pw = reader_.wiringWordUnchecked(z - 1, i2, j2);
               counters_.fast_grid++;
-              const RipupLevel cut = std::max(FastGrid::field(vw, s_cut0),
-                                              FastGrid::field(vw, s_cut1));
-              size_t li2 = 0;
-              if (usable(cut) && via_ok(z - 1, i2, j2)
-                  && local(z - 1, i2, j2, li2)) {
+              const RipupLevel pad = FastGrid::field(pw, s_via_up);
+              if (usable(pad)) {
                 const At aw{z - 1, i2, j2};
-                const Cost c = graph_.via_cost[z - 1] + penaltyFast(av, top)
-                               + penaltyFast(aw, pad) + penaltyFast(aw, cut);
-                Cost pkey = 0;
-                if (relaxLocal(
-                        z - 1, i2, j2, li2, g + c, kFromLayerAbove, 0, pkey)
-                    && pkey <= key) {
-                  tie_pushed = true;
+                const Cost c_pad = base_c + penaltyFast(aw, pad);
+                if (g + c_pad < peekDist(li2)) {
+                  const uint64_t vw
+                      = reader_.viaWordUnchecked(z - 1, i2, c_idx);
+                  counters_.fast_grid++;
+                  const RipupLevel cut = std::max(FastGrid::field(vw, s_cut0),
+                                                  FastGrid::field(vw, s_cut1));
+                  if (usable(cut) && via_ok(z - 1, i2, j2)) {
+                    const Cost c = c_pad + penaltyFast(aw, cut);
+                    Cost pkey = 0;
+                    if (relaxLocal(z - 1,
+                                   i2,
+                                   j2,
+                                   li2,
+                                   g + c,
+                                   kFromLayerAbove,
+                                   0,
+                                   pkey)
+                        && pkey <= key) {
+                      tie_pushed = true;
+                    }
+                  }
                 }
               }
             }

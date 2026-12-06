@@ -41,17 +41,17 @@ struct BonnRouteDRParams
   // components and detached singletons. 0: full victim tear-down (default);
   // 1: partial rip-up; 2: partial rip-up with fallback to full victim tear-down
   // if partial reconnection fails.
-  int partial_ripup = 0;
+  int partial_ripup = 2;
   // Sec. 4.4: dynamically generate new off-track access paths during rip-up
   // mode when feasible or rip-up-free access options fall below
   // offtrack_regenerate, respecting worker.limit and max_ripup_level.
-  bool ripup_regenerate_access = false;
+  bool ripup_regenerate_access = true;
   // Sec. 4.4: dynamically generate new off-track access paths in speculative
   // tail passes while keeping generated options inside each net's scheduled
   // tile box (race-free, deterministic across thread counts, partition_check
   // clean). 0: off (default); 1: all tail passes; 2: deferred pass plus
   // 0-option pins in earlier tail passes.
-  int tail_regenerate_access = 0;
+  int tail_regenerate_access = 1;
   // Sec. 4.4 / 5.1: a net whose connection fails inside its partition
   // region gets a rip-up sequence there (victims resident in the region, at
   // most first_pass_ripup_level); the sequences of a region settle at most
@@ -350,7 +350,7 @@ struct BonnRouteDRParams
   // legal at the member, and generates its own catalogue when fewer than
   // min(offtrack_regenerate, catalogue size) remain. Selection per
   // instance. Needs access_classes.
-  bool offtrack_pin_classes = false;
+  bool offtrack_pin_classes = true;
   // Parallelize buildOffTrackAccess member mapping, legality checking,
   // selection and reservation setup via deterministic spatial checkerboard
   // rounds. 0: serial member resolution/reservations (baseline); 1: parallel
@@ -425,7 +425,7 @@ struct BonnRouteDRParams
   // measurement; the routing equals that of 1). 3: the paths are checked
   // and kept, no label search (an observation; the routing equals that of
   // 0). 0: off.
-  int same_net_labels = 0;
+  int same_net_labels = 1;
   // The label search of a connection settles at most this multiple of the
   // vertices its plain search settled (0: no bound).
   int same_net_label_effort = 32;
@@ -435,7 +435,7 @@ struct BonnRouteDRParams
   // With notch_fill: pairs of the net's metal that notch_fill can join
   // (SameNetLabelRules::notchFillable) are no violation of the label rules.
   // 0: every separated pair closer than the rules counts.
-  bool same_net_label_notch_exempt = false;
+  bool same_net_label_notch_exempt = true;
   // Same-net post-processing of each connection (Sec. 4.4).
   bool postprocess = true;
   // Fill the gap between two separated pieces of one net's metal (wires,
@@ -483,7 +483,7 @@ struct BonnRouteDRParams
   // fast_grid_memory_mb MB of dense arrays, layers taken bottom-up; the
   // other layers keep the run encoding. Same words, same results.
   bool fast_grid_dense = false;
-  int fast_grid_memory_mb = 8192;
+  int fast_grid_memory_mb = 512;
   // FlexDR clean-up after BonnRoute. FlexDR's iterations 0-2 run in
   // incremental mode, which reroutes only nets without initial routing
   // (the nets BonnRoute left) and keeps every BonnRoute net fixed; iteration
@@ -508,7 +508,7 @@ struct BonnRouteDRParams
   // overshooting segments. Iteration 0 then checks the geometry FlexDR keeps;
   // the Recheck markers of this check are dropped, since iteration 0 checks
   // every tile.
-  bool cleanup_normalize_initial_routing = false;
+  bool cleanup_normalize_initial_routing = true;
   // In FlexDR's marker-driven grid iterations (iteration 3 on), workers of
   // later checkerboard batches start ahead of their batch on idle threads;
   // a worker's result is kept when it read the design state its batch starts

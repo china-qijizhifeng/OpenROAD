@@ -180,14 +180,13 @@ void NegotiationLegalizer::legalize()
                "NegotiationLegalizer: negotiation pass on {} cells.",
                illegal.size());
     runNegotiation(illegal);
+    // Re-sync the DPL pixel grid after negotiation.  During negotiation,
+    // overlapping cells share a single pixel->cell slot; when one is ripped
+    // up, the other's presence is lost.  A full re-sync ensures every cell
+    // is correctly painted so subsequent DRC checks (numViolations, etc.)
+    // see the true placement state.
+    syncAllCellsToDplGrid();
   }
-
-  // Re-sync the DPL pixel grid after negotiation.  During negotiation,
-  // overlapping cells share a single pixel->cell slot; when one is ripped
-  // up, the other's presence is lost.  A full re-sync ensures every cell
-  // is correctly painted so subsequent DRC checks (numViolations, etc.)
-  // see the true placement state.
-  syncAllCellsToDplGrid();
 
   debugPause("Pause after negotiation pass");
 

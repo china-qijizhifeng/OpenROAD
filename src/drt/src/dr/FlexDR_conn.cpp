@@ -1230,30 +1230,31 @@ void FlexDRConnectivityChecker::check(int iter)
   for (auto& batch : batches) {
     ProfileTask profile("batch");
     const double batch_start = omp_get_wtime();
+    const size_t n = batch.size();
     // prefix a = all batch
     // net->figs
-    std::vector<NetRouteObjs> aNetRouteObjs(batchSize);
+    std::vector<NetRouteObjs> aNetRouteObjs(n);
     // net->layer->track->indices of RouteObj
     std::vector<PathSegsByLayerAndTrack> aHorzPathSegs(
-        batchSize, PathSegsByLayerAndTrack(numLayers));
+        n, PathSegsByLayerAndTrack(numLayers));
     std::vector<PathSegsByLayerAndTrack> aVertPathSegs(
-        batchSize, PathSegsByLayerAndTrack(numLayers));
+        n, PathSegsByLayerAndTrack(numLayers));
     // net->lnum->trackIdx->objIdxs
     std::vector<PathSegsByLayerAndTrackId> aHorzVictims(
-        batchSize, PathSegsByLayerAndTrackId(numLayers));
+        n, PathSegsByLayerAndTrackId(numLayers));
     std::vector<PathSegsByLayerAndTrackId> aVertVictims(
-        batchSize, PathSegsByLayerAndTrackId(numLayers));
+        n, PathSegsByLayerAndTrackId(numLayers));
     // net->lnum->trackIdx->seg_start_end_pairs
     std::vector<SpansByLayerAndTrackId> aHorzNewSegSpans(
-        batchSize, SpansByLayerAndTrackId(numLayers));
+        n, SpansByLayerAndTrackId(numLayers));
     std::vector<SpansByLayerAndTrackId> aVertNewSegSpans(
-        batchSize, SpansByLayerAndTrackId(numLayers));
+        n, SpansByLayerAndTrackId(numLayers));
 
     ProfileTask init_parallel("init-parallel");
     // parallel
     ThreadException exception;
-#pragma omp parallel for schedule(static)
-    for (int i = 0; i < (int) batch.size(); i++) {
+#pragma omp parallel for schedule(dynamic, 16)
+    for (int i = 0; i < (int) n; i++) {
       try {
         const auto net = batch[i];
         auto& initNetRouteObjs = aNetRouteObjs[i];
@@ -1306,13 +1307,13 @@ void FlexDRConnectivityChecker::check(int iter)
     // net->term/instTerm->pt_layer
     std::vector<frOrderedIdMap<frBlockObject*,
                                std::set<std::pair<odb::Point, frLayerNum>>>>
-        aPin2epMap(batchSize);
-    std::vector<std::vector<frBlockObject*>> aNetPins(batchSize);
+        aPin2epMap(n);
+    std::vector<std::vector<frBlockObject*>> aNetPins(n);
     std::vector<std::map<std::pair<odb::Point, frLayerNum>, std::set<int>>>
-        aNodeMap(batchSize);
-    std::vector<std::vector<char>> aAdjVisited(batchSize);
-    std::vector<std::vector<int>> aAdjPrevIdx(batchSize);
-    std::vector<char> status(batchSize, false);
+        aNodeMap(n);
+    std::vector<std::vector<char>> aAdjVisited(n);
+    std::vector<std::vector<int>> aAdjPrevIdx(n);
+    std::vector<char> status(n, false);
 
     merge_serial.done();
     const double astar_start = omp_get_wtime();
@@ -1320,8 +1321,8 @@ void FlexDRConnectivityChecker::check(int iter)
     ProfileTask astar_parallel("astar-parallel");
 
 // parallel
-#pragma omp parallel for schedule(static)
-    for (int i = 0; i < (int) batch.size(); i++) {
+#pragma omp parallel for schedule(dynamic, 16)
+    for (int i = 0; i < (int) n; i++) {
       try {
         const auto net = batch[i];
         auto& netRouteObjs = aNetRouteObjs[i];

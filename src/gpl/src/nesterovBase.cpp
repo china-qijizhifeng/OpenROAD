@@ -1173,13 +1173,13 @@ void BinGrid::scatterDensityAreaInPlace(
     return;
   }
 
-  // Use per-worker private grids when total scratch stays within 64 MiB; for
-  // large bin grids (e.g. 1024x1024+) or high core counts (32-64T), fall back
-  // to lock-free atomic int64_t accumulation (bit-identical integer addition,
+  // Use per-worker private grids only when total scratch stays L3-resident
+  // (<= 8 MiB); for 512x512+ bin grids or high core counts, fall back to
+  // lock-free atomic int64_t accumulation (bit-identical integer addition,
   // zero scratch clear/reduce bandwidth, no thread-count ceiling).
   const size_t bytes_per_worker = 2 * count * sizeof(int64_t);
   const size_t max_private_workers
-      = (64 * 1024 * 1024) / std::max<size_t>(1, bytes_per_worker);
+      = (32 * 1024 * 1024) / std::max<size_t>(1, bytes_per_worker);
   if (static_cast<size_t>(parallel_threads) > max_private_workers
       && count >= 65536) {
 #pragma omp parallel num_threads(parallel_threads)

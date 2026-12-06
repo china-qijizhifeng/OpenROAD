@@ -1225,6 +1225,13 @@ class BonnRouteDRImpl
   // wire on the lower layer where that wire is legal and neither via lies
   // on a pin of the net (pin contacts stay as routed). Returns the count.
   int64_t collapseBridges();
+  // Generalized bridge collapse: replace via up, two perpendicular wires
+  // (L-shape), via down by two perpendicular wires on the target layer.
+  int64_t collapseLBridges();
+  // Patch isolated stacked/boundary via pads on layers with min_area > 0
+  // that were not covered by per-connection cleanup (e.g. connection-boundary
+  // stacked vias). Returns {violations_found, patched}.
+  std::pair<int64_t, int64_t> patchIsolatedViaMinArea();
   struct BridgeStats
   {
     int64_t candidates = 0;
@@ -1485,6 +1492,12 @@ class BonnRouteDRImpl
   bool wide_nets_marked_ = false;
   bool fast_grid_deferred_ = false;
   std::atomic<uint64_t> deferred_fast_layers_{0};
+  std::unique_ptr<std::atomic<uint64_t>[]> deferred_dirty_tiles_;
+  size_t deferred_dirty_words_per_layer_ = 0;
+  size_t deferred_dirty_total_words_ = 0;
+  void resetDeferredDirtyTiles();
+  void markDeferredDirtyTiles(int z, const br::Rect& rect, int64_t need);
+  bool deferredTileDirty(int z, int tx, int ty) const;
   void buildPartitionHalos();
   // Sets NetData::wide_shapes from the net's wire type, pins, reservations
   // and the shapes of its access options (end of setup).

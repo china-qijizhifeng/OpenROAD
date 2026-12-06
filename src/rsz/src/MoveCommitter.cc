@@ -394,6 +394,7 @@ void MoveCommitter::beginEcoJournal() const
 {
   const ProfileScope scope("journal");
   debugPrint(resizer_.logger(), RSZ, "journal", 1, "journal begin");
+  resizer_.pushJournalArea();
   odb::dbDatabase::beginEco(resizer_.block());
   RepairSetupProfiler::journalBegin();
 }
@@ -403,6 +404,7 @@ void MoveCommitter::commitEcoJournal() const
   const ProfileScope scope("journal");
   debugPrint(resizer_.logger(), RSZ, "journal", 1, "journal commit");
   odb::dbDatabase::commitEco(resizer_.block());
+  resizer_.popJournalArea(false);
   RepairSetupProfiler::journalEnd(false);
 }
 
@@ -413,6 +415,7 @@ void MoveCommitter::restoreEcoJournal() const
   RepairSetupProfiler::event("journal_undo_begin",
                              {.count = std::nullopt, .trace = true});
   odb::dbDatabase::undoEco(resizer_.block());
+  resizer_.popJournalArea(true);
   RepairSetupProfiler::journalEnd(true);
 }
 

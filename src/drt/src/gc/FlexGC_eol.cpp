@@ -798,6 +798,12 @@ void FlexGCWorker::Impl::checkMetalEndOfLine_eol_TN(gcSegment* edge,
   auto& workerRegionQuery = getWorkerRegionQuery();
   workerRegionQuery.queryPolygonEdge(queryBox, edge->getLayerNum(), results);
   for (auto& [boostSeg, ptr] : results) {
+    if (edge->getPin() == ptr->getPin()) {
+      continue;
+    }
+    if (edge->isFixed() && ptr->isFixed()) {
+      continue;
+    }
     bool hasRoute = false;
     if (qualifiesAsEol(ptr, constraint, hasRoute)) {
       // ptr is the EOL segment

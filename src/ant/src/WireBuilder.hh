@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -57,9 +58,32 @@ class WireBuilder
   void makeNetWiresFromGuides(const std::vector<odb::dbNet*>& nets);
 
  private:
+  struct MTermCache
+  {
+    odb::dbTechLayer* top_layer{nullptr};
+    int top_layer_idx{0};
+    std::vector<odb::Rect> top_rects;
+  };
+  struct RouteLayerIndex
+  {
+    struct Entry
+    {
+      int x_min;
+      int x_max;
+      int y_min;
+      int y_max;
+    };
+    std::vector<Entry> sorted;
+    std::vector<int> prefix_max_x;
+  };
+  using RouteSegmentIndex
+      = std::unordered_map<const odb::dbTechLayer*, RouteLayerIndex>;
+
+  const MTermCache& getMTermCache(odb::dbMTerm* mterm);
   void makeNetWire(odb::dbNet* db_net, int gcell_dimension);
   void addWireTerms(odb::dbNet* db_net,
                     std::vector<GuideSegment>& route,
+                    const RouteSegmentIndex* route_index,
                     int grid_x,
                     int grid_y,
                     odb::dbTechLayer* tech_layer,
@@ -68,6 +92,7 @@ class WireBuilder
                     bool connect_to_segment);
   void makeWireToTerm(odb::dbWireEncoder& wire_encoder,
                       std::vector<GuideSegment>& route,
+                      const RouteSegmentIndex* route_index,
                       odb::dbTechLayer* tech_layer,
                       odb::dbTechLayer* conn_layer,
                       const std::vector<odb::Rect>& pin_rects,
@@ -81,10 +106,6 @@ class WireBuilder
   std::vector<GuideSegment> makeWireFromGuides(odb::dbNet* db_net,
                                                GuidePtPinsMap& route_pt_pins,
                                                int gcell_dimension);
-  bool checkGuideITermConnection(const GuidePoint& guide_pt,
-                                 odb::dbITerm* iterm,
-                                 const odb::Point& box_limit,
-                                 int gcell_dimension);
   bool checkGuideBTermConnection(const GuidePoint& guide_pt,
                                  odb::dbBTerm* bterm,
                                  const odb::Point& box_limit,
@@ -99,7 +120,8 @@ class WireBuilder
   bool pinOverlapsGSegment(const odb::Point& pin_position,
                            const odb::dbTechLayer* pin_layer,
                            const std::vector<odb::Rect>& pin_rects,
-                           const std::vector<GuideSegment>& route);
+                           const std::vector<GuideSegment>& route,
+                           const RouteSegmentIndex* route_index);
   void getBTermTopLayerRects(odb::dbBTerm* bterm,
                              std::vector<odb::Rect>& rects,
                              int& top_layer_idx);
@@ -112,6 +134,7 @@ class WireBuilder
   odb::dbBlock* block_{nullptr};
   utl::Logger* logger_{nullptr};
   odb::PtrMap<odb::dbTechLayer, odb::dbTechVia*> default_vias_;
+  std::unordered_map<odb::dbMTerm*, MTermCache> mterm_cache_;
 };
 
 }  // namespace ant

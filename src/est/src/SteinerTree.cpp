@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "db_sta/dbNetwork.hh"
@@ -31,6 +32,7 @@ using sta::NetConnectedPinIterator;
 void SteinerTree::setTree(const stt::Tree& tree)
 {
   tree_ = tree;
+  sides_populated_ = false;
 
   // Find driver steiner point.
   drvr_steiner_pt_ = kNullPt;
@@ -70,7 +72,7 @@ void SteinerTree::createSteinerPtToPinMap()
     auto pin = loc_pin_map_[pt].back();
     point_pin_array_[i] = pin;
   }
-  populateSides();
+  sides_populated_ = false;
 }
 
 int SteinerTree::branchCount() const
@@ -177,6 +179,9 @@ odb::Point SteinerTree::location(const SteinerPt pt) const
 
 SteinerPt SteinerTree::top() const
 {
+  if (!sides_populated_) {
+    populateSides();
+  }
   const SteinerPt driver = drvrPt();
   SteinerPt top = left(driver);
   if (top == kSteinerNull) {
@@ -187,6 +192,9 @@ SteinerPt SteinerTree::top() const
 
 SteinerPt SteinerTree::left(const SteinerPt pt) const
 {
+  if (!sides_populated_) {
+    populateSides();
+  }
   if (pt >= (int) left_.size()) {
     return kSteinerNull;
   }
@@ -195,6 +203,9 @@ SteinerPt SteinerTree::left(const SteinerPt pt) const
 
 SteinerPt SteinerTree::right(const SteinerPt pt) const
 {
+  if (!sides_populated_) {
+    populateSides();
+  }
   if (pt >= (int) right_.size()) {
     return kSteinerNull;
   }
@@ -215,9 +226,18 @@ void SteinerTree::validatePoint(const SteinerPt pt) const
 
 void SteinerTree::populateSides()
 {
+  std::as_const(*this).populateSides();
+}
+
+void SteinerTree::populateSides() const
+{
+  if (sides_populated_) {
+    return;
+  }
+  sides_populated_ = true;
   const int branch_count = branchCount();
-  left_.resize(branch_count, kSteinerNull);
-  right_.resize(branch_count, kSteinerNull);
+  left_.assign(branch_count, kSteinerNull);
+  right_.assign(branch_count, kSteinerNull);
   std::vector<SteinerPt> adj1(branch_count, kSteinerNull);
   std::vector<SteinerPt> adj2(branch_count, kSteinerNull);
   std::vector<SteinerPt> adj3(branch_count, kSteinerNull);
@@ -253,7 +273,7 @@ void SteinerTree::populateSides(const SteinerPt from,
                                 const SteinerPt to,
                                 const std::vector<SteinerPt>& adj1,
                                 const std::vector<SteinerPt>& adj2,
-                                const std::vector<SteinerPt>& adj3)
+                                const std::vector<SteinerPt>& adj3) const
 {
   if (to >= (int) pinlocs_.size()) {
     SteinerPt adj;
@@ -271,7 +291,7 @@ void SteinerTree::populateSides(const SteinerPt from,
                                 const SteinerPt adj,
                                 const std::vector<SteinerPt>& adj1,
                                 const std::vector<SteinerPt>& adj2,
-                                const std::vector<SteinerPt>& adj3)
+                                const std::vector<SteinerPt>& adj3) const
 {
   if (adj != from && adj != kSteinerNull) {
     if (adj == to) {

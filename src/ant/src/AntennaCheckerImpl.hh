@@ -34,6 +34,7 @@ class WireBuilder;
 
 ///////////////////////////////////////
 struct GraphNode;
+class LayerNodeIndex;
 
 struct NodeInfo
 {
@@ -56,7 +57,7 @@ struct NodeInfo
   // Defines the ratio between the current PSR and the allowed PSR
   double excess_ratio_psr = 0.0;
 
-  std::vector<odb::dbITerm*> iterms;
+  std::shared_ptr<std::vector<odb::dbITerm*>> iterms;
 
   // Accumulates per-layer ratios for CAR/CSR; iterm areas are per-gate
   // constants and must not be summed (see calculateAreas)
@@ -94,6 +95,11 @@ class AntennaChecker::Impl
   Violations getAntennaViolations(odb::dbNet* net,
                                   odb::dbMTerm* diode_mterm,
                                   float ratio_margin);
+  std::vector<Violations> getAntennaViolations(
+      const std::vector<odb::dbNet*>& nets,
+      odb::dbMTerm* diode_mterm,
+      float ratio_margin,
+      int num_threads);
   void initAntennaRules();
   void setReportFileName(const char* file_name);
   void makeNetWiresFromGuides(const std::vector<odb::dbNet*>& nets);
@@ -166,6 +172,8 @@ class AntennaChecker::Impl
                  NetGeometry* pre_geometry = nullptr);
   void saveGates(odb::dbNet* db_net,
                  LayerToGraphNodes& node_by_layer_map,
+                 const odb::PtrMap<odb::dbTechLayer, LayerNodeIndex>&
+                     index_by_layer,
                  int node_count);
   void calculateAreas(const LayerToGraphNodes& node_by_layer_map,
                       PinAntennas& pins,

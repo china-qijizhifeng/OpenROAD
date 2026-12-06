@@ -653,6 +653,7 @@ void Resizer::init()
   sta_->ensureLevelized();
   graph_ = sta_->graph();
   swappable_cells_cache_.clear();
+  better_rf_vt_cell_cache_.clear();
 }
 
 // remove all buffers if no buffers are specified
@@ -4914,22 +4915,21 @@ void Resizer::gateDelays(const sta::LibertyPort* drvr_port,
     slews[rf_index] = -sta::INF;
   }
   sta::LibertyCell* cell = drvr_port->libertyCell();
+  const bool has_input_slews = !input_slew_map_.empty();
+  sta::LoadPinIndexMap load_pin_index_map(network_);
   for (sta::TimingArcSet* arc_set : cell->timingArcSets()) {
     if (arc_set->to() == drvr_port && !arc_set->role()->isTimingCheck()) {
       for (sta::TimingArc* arc : arc_set->arcs()) {
         const sta::RiseFall* in_rf = arc->fromEdge()->asRiseFall();
         int out_rf_index = arc->toEdge()->asRiseFall()->index();
         // use annotated slews if available
-        sta::LibertyPort* port = arc->from();
-        float in_slew = 0.0;
-        auto it = input_slew_map_.find(port);
-        if (it != input_slew_map_.end()) {
-          const InputSlews& slew = it->second;
-          in_slew = slew[in_rf->index()];
-        } else {
-          in_slew = tgt_slews_[in_rf->index()];
+        float in_slew = tgt_slews_[in_rf->index()];
+        if (has_input_slews) {
+          auto it = input_slew_map_.find(arc->from());
+          if (it != input_slew_map_.end()) {
+            in_slew = it->second[in_rf->index()];
+          }
         }
-        sta::LoadPinIndexMap load_pin_index_map(network_);
         sta::ArcDcalcResult dcalc_result
             = arc_delay_calc->gateDelay(nullptr,
                                         arc,
@@ -4965,12 +4965,12 @@ void Resizer::gateDelays(const sta::LibertyPort* drvr_port,
     out_slews[rf_index] = -sta::INF;
   }
   sta::LibertyCell* cell = drvr_port->libertyCell();
+  sta::LoadPinIndexMap load_pin_index_map(network_);
   for (sta::TimingArcSet* arc_set : cell->timingArcSets()) {
     if (arc_set->to() == drvr_port && !arc_set->role()->isTimingCheck()) {
       for (sta::TimingArc* arc : arc_set->arcs()) {
         const sta::RiseFall* in_rf = arc->fromEdge()->asRiseFall();
         int out_rf_index = arc->toEdge()->asRiseFall()->index();
-        sta::LoadPinIndexMap load_pin_index_map(network_);
         sta::ArcDcalcResult dcalc_result
             = arc_delay_calc_->gateDelay(nullptr,
                                          arc,
@@ -4996,10 +4996,38 @@ sta::ArcDelay Resizer::gateDelay(const sta::LibertyPort* drvr_port,
                                  const sta::Scene* scene,
                                  const sta::MinMax* min_max)
 {
-  sta::ArcDelay delays[sta::RiseFall::index_count];
-  sta::Slew slews[sta::RiseFall::index_count];
-  gateDelays(drvr_port, load_cap, scene, min_max, delays, slews);
-  return delays[rf->index()];
+  sta::ArcDelay delay = -sta::INF;
+  sta::LibertyCell* cell = drvr_port->libertyCell();
+  const bool has_input_slews = !input_slew_map_.empty();
+  sta::LoadPinIndexMap load_pin_index_map(network_);
+  for (sta::TimingArcSet* arc_set : cell->timingArcSets()) {
+    if (arc_set->to() == drvr_port && !arc_set->role()->isTimingCheck()) {
+      for (sta::TimingArc* arc : arc_set->arcs()) {
+        if (arc->toEdge()->asRiseFall() != rf) {
+          continue;
+        }
+        const sta::RiseFall* in_rf = arc->fromEdge()->asRiseFall();
+        float in_slew = tgt_slews_[in_rf->index()];
+        if (has_input_slews) {
+          auto it = input_slew_map_.find(arc->from());
+          if (it != input_slew_map_.end()) {
+            in_slew = it->second[in_rf->index()];
+          }
+        }
+        sta::ArcDcalcResult dcalc_result
+            = arc_delay_calc_->gateDelay(nullptr,
+                                         arc,
+                                         in_slew,
+                                         load_cap,
+                                         nullptr,
+                                         load_pin_index_map,
+                                         scene,
+                                         min_max);
+        delay = max(delay, dcalc_result.gateDelay());
+      }
+    }
+  }
+  return delay;
 }
 
 sta::ArcDelay Resizer::gateDelay(const sta::LibertyPort* drvr_port,
@@ -6697,7 +6725,28 @@ void Resizer::computeSkewBudget(const SkewBudgetOptions& opts)
 // Journal to roll back changes
 void Resizer::initForJournalRestore()
 {
-  init();
+  if (graph_ == nullptr) {
+    sta_->ensureLevelized();
+    graph_ = sta_->graph();
+  }
+}
+
+void Resizer::pushJournalArea()
+{
+  journal_area_stack_.push_back(design_area_);
+}
+
+void Resizer::popJournalArea(const bool restore)
+{
+  if (!journal_area_stack_.empty()) {
+    const double saved = journal_area_stack_.back();
+    journal_area_stack_.pop_back();
+    if (restore) {
+      design_area_ = saved;
+    }
+  } else if (restore && max_area_) {
+    initDesignArea();
+  }
 }
 
 void Resizer::recountDesignAreaAfterUndo()
@@ -6757,6 +6806,7 @@ void Resizer::journalBegin()
 {
   const ProfileScope scope("journal");
   debugPrint(logger_, RSZ, "journal", 1, "journal begin");
+  pushJournalArea();
   odb::dbDatabase::beginEco(block_);
   RepairSetupProfiler::journalBegin();
 }
@@ -6769,6 +6819,7 @@ void Resizer::journalEnd()
     updateIncrementalTiming(estimate_parasitics_, sta_);
   }
   odb::dbDatabase::commitEco(block_);
+  popJournalArea(false);
   RepairSetupProfiler::journalEnd(false);
 }
 
@@ -6777,6 +6828,7 @@ void Resizer::journalCommit()
   const ProfileScope scope("journal");
   debugPrint(logger_, RSZ, "journal", 1, "journal commit");
   odb::dbDatabase::commitEco(block_);
+  popJournalArea(false);
   RepairSetupProfiler::journalEnd(false);
 }
 
@@ -6798,12 +6850,13 @@ void Resizer::journalRestore()
 {
   const ProfileScope scope("journal");
   debugPrint(logger_, RSZ, "journal", 1, "journal restore starts >>>");
-  init();
+  initForJournalRestore();
 
   if (odb::dbDatabase::ecoEmpty(block_)) {
     RepairSetupProfiler::event("journal_undo_begin",
                                {.count = std::nullopt, .trace = true});
     odb::dbDatabase::undoEco(block_);
+    popJournalArea(true);
     RepairSetupProfiler::journalEnd(true);
     debugPrint(logger_,
                RSZ,
@@ -6817,6 +6870,7 @@ void Resizer::journalRestore()
   RepairSetupProfiler::event("journal_undo_begin",
                              {.count = std::nullopt, .trace = true});
   odb::dbDatabase::undoEco(block_);
+  popJournalArea(true);
   RepairSetupProfiler::journalEnd(true);
   updateIncrementalTiming(estimate_parasitics_, sta_);
 
@@ -7840,9 +7894,14 @@ sta::LibertyCell* Resizer::selectBetterRfDriveVtCell(
   if (!curr_cell) {
     return nullptr;
   }
+  auto cache_it = better_rf_vt_cell_cache_.find(curr_cell);
+  if (cache_it != better_rf_vt_cell_cache_.end()) {
+    return cache_it->second;
+  }
   const sta::LibertyCellSeq equiv_cells = getVTEquivCells(curr_cell);
   auto it = std::ranges::find(equiv_cells, curr_cell);
   if (it == equiv_cells.end()) {
+    better_rf_vt_cell_cache_[curr_cell] = nullptr;
     return nullptr;
   }
   sta::LibertyCell* running_best = curr_cell;
@@ -7885,7 +7944,9 @@ sta::LibertyCell* Resizer::selectBetterRfDriveVtCell(
       running_best = cand_cell;
     }
   }
-  return running_best != curr_cell ? running_best : nullptr;
+  sta::LibertyCell* result = running_best != curr_cell ? running_best : nullptr;
+  better_rf_vt_cell_cache_[curr_cell] = result;
+  return result;
 }
 
 // Check if current instance can be swapped to the

@@ -2775,6 +2775,7 @@ void BonnRouteDRImpl::buildOffTrackAccess(const std::vector<char>& pre_skip)
         = br::buildCheckerboardPlan(tile_boxes, block_size);
     const bool defer_fast_grid = params_.offtrack_parallel_setup == 2;
     if (defer_fast_grid) {
+      resetDeferredDirtyTiles();
       fast_grid_deferred_ = true;
       deferred_fast_layers_.store(0, std::memory_order_relaxed);
     }

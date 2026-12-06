@@ -99,7 +99,12 @@ void Opendp::fillerPlacement(const dbMasterSeq& filler_masters,
                              const char* prefix,
                              bool verbose)
 {
-  if (network_->getNumCells() == 0) {
+  odb::dbBlock* cur_block
+      = db_->getChip() != nullptr ? db_->getChip()->getBlock() : nullptr;
+  if (network_->getNumCells() == 0 || cur_block != block_
+      || (cur_block != nullptr
+          && static_cast<size_t>(cur_block->getInsts().size())
+                 != imported_db_inst_count_)) {
     importDb();
     adjustNodesOrient();
   }

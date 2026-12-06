@@ -70,9 +70,9 @@ class gcNet : public gcBlockObject
   void addPin(const gtl::rectangle_data<frCoord>& rect, frLayerNum layerNum)
   {
     gtl::polygon_90_with_holes_data<frCoord> shape;
-    std::vector<frCoord> coords
+    const frCoord coords[4]
         = {gtl::xl(rect), gtl::yl(rect), gtl::xh(rect), gtl::yh(rect)};
-    shape.set_compact(coords.begin(), coords.end());
+    shape.set_compact(coords, coords + 4);
     auto pin = std::make_unique<gcPin>(shape, layerNum, this);
     pin->setId(pins_[layerNum].size());
     pins_[layerNum].push_back(std::move(pin));

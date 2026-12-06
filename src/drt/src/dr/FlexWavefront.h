@@ -3,9 +3,10 @@
 
 #pragma once
 
-#include <bitset>
-#include <memory>
-#include <queue>
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
 
 #include "db/infra/frBox.h"
 #include "dr/FlexMazeTypes.h"
@@ -13,9 +14,18 @@
 #include "frBaseTypes.h"
 
 namespace drt {
+
+static_assert(WAVEFRONTBITSIZE <= 8,
+              "FlexWavefrontGrid packs backTraceBuffer_ into uint8_t");
+
 class FlexWavefrontGrid
 {
  public:
+  static constexpr uint8_t kDirMask = (1u << DIRBITSIZE) - 1u;
+  static constexpr uint8_t kWavefrontBitMask = (1u << WAVEFRONTBITSIZE) - 1u;
+  static constexpr uint8_t kHighDirMask
+      = static_cast<uint8_t>(kDirMask << (WAVEFRONTBITSIZE - DIRBITSIZE));
+
   FlexWavefrontGrid(int xIn,
                     int yIn,
                     int zIn,
@@ -26,18 +36,18 @@ class FlexWavefrontGrid
                     frCoord distIn,
                     frCost pathCostIn,
                     frCost costIn,
-                    const std::bitset<WAVEFRONTBITSIZE>& backTraceBufferIn = {})
-      : xIdx_(xIn),
-        yIdx_(yIn),
-        zIdx_(zIn),
+                    uint8_t backTraceBufferIn = 0)
+      : cost_(costIn),
+        dist_(distIn),
         pathCost_(pathCostIn),
-        cost_(costIn),
+        xIdx_(xIn),
+        yIdx_(yIn),
+        zIdx_(static_cast<int16_t>(zIn)),
+        prevViaUp_(prevViaUpIn ? 1u : 0u),
+        backTraceBuffer_(backTraceBufferIn),
         vLengthX_(vLengthXIn),
         vLengthY_(vLengthYIn),
-        dist_(distIn),
-        prevViaUp_(prevViaUpIn),
-        tLength_(tLengthIn),
-        backTraceBuffer_(backTraceBufferIn)
+        tLength_(tLengthIn)
   {
   }
   bool operator<(const FlexWavefrontGrid& b) const
@@ -61,8 +71,10 @@ class FlexWavefrontGrid
     if (yIdx_ != b.yIdx_) {
       return yIdx_ > b.yIdx_;  // prefer smaller y for stable tie-breaking
     }
-    if (getLastDir() != b.getLastDir()) {
-      return getLastDir() > b.getLastDir();
+    const uint8_t lastDirA = backTraceBuffer_ & kDirMask;
+    const uint8_t lastDirB = b.backTraceBuffer_ & kDirMask;
+    if (lastDirA != lastDirB) {
+      return lastDirA > lastDirB;
     }
     if (prevViaUp_ != b.prevViaUp_) {
       return prevViaUp_ > b.prevViaUp_;
@@ -76,7 +88,7 @@ class FlexWavefrontGrid
     if (vLengthY_ != b.vLengthY_) {
       return vLengthY_ > b.vLengthY_;
     }
-    return backTraceBuffer_.to_ulong() > b.backTraceBuffer_.to_ulong();
+    return backTraceBuffer_ > b.backTraceBuffer_;
   }
   // getters
   frMIdx x() const { return xIdx_; }
@@ -84,20 +96,15 @@ class FlexWavefrontGrid
   frMIdx z() const { return zIdx_; }
   frCost getPathCost() const { return pathCost_; }
   frCost getCost() const { return cost_; }
-  const std::bitset<WAVEFRONTBITSIZE>& getBackTraceBuffer() const
-  {
-    return backTraceBuffer_;
-  }
+  uint8_t getBackTraceBuffer() const { return backTraceBuffer_; }
   frCoord getLength() const { return vLengthX_; }
   void getVLength(frCoord& vLengthXIn, frCoord& vLengthYIn) const
   {
     vLengthXIn = vLengthX_;
     vLengthYIn = vLengthY_;
   }
-  bool isPrevViaUp() const { return prevViaUp_; }
+  bool isPrevViaUp() const { return prevViaUp_ != 0; }
   frCoord getTLength() const { return tLength_; }
-  frUInt4 getId() const { return id_; }
-  frUInt4 getParentId() const { return parent_id_; }
   // setters
 
   void resetLength()
@@ -105,55 +112,114 @@ class FlexWavefrontGrid
     vLengthX_ = 0;
     vLengthY_ = 0;
   }
-  void setPrevViaUp(bool in) { prevViaUp_ = in; }
+  void setPrevViaUp(bool in) { prevViaUp_ = in ? 1u : 0u; }
   frDirEnum getLastDir() const
   {
-    auto currDirVal = backTraceBuffer_.to_ulong() & 0b111u;
-    return static_cast<frDirEnum>(currDirVal);
+    return static_cast<frDirEnum>(backTraceBuffer_ & kDirMask);
   }
-  bool isBufferFull() const
+  bool isBufferFull() const { return (backTraceBuffer_ & kHighDirMask) != 0; }
+  frDirEnum shiftAddBuffer(const frDirEnum dir)
   {
-    std::bitset<WAVEFRONTBITSIZE> mask = WAVEFRONTBUFFERHIGHMASK;
-    return (mask & backTraceBuffer_).any();
-  }
-  frDirEnum shiftAddBuffer(const frDirEnum& dir)
-  {
-    auto retBS = static_cast<frDirEnum>(
-        (backTraceBuffer_ >> (WAVEFRONTBITSIZE - DIRBITSIZE)).to_ulong());
-    backTraceBuffer_ <<= DIRBITSIZE;
-    std::bitset<WAVEFRONTBITSIZE> newBS = (unsigned) dir;
-    backTraceBuffer_ |= newBS;
-    return retBS;
+    const auto ret = static_cast<frDirEnum>(
+        backTraceBuffer_ >> (WAVEFRONTBITSIZE - DIRBITSIZE));
+    backTraceBuffer_ = static_cast<uint8_t>(
+        ((backTraceBuffer_ << DIRBITSIZE) | static_cast<uint8_t>(dir))
+        & kWavefrontBitMask);
+    return ret;
   }
   void setSrcTaperBox(const frBox3D* b) { srcTaperBox_ = b; }
   const frBox3D* getSrcTaperBox() const { return srcTaperBox_; }
-  void setId(const frUInt4 in) { id_ = in; }
-  void setParentId(const frUInt4 in) { parent_id_ = in; }
 
  private:
-  frMIdx xIdx_, yIdx_, zIdx_;
-  frCost pathCost_;  // path cost
-  frCost cost_;      // path + est cost
+  frCost cost_;              // path + est cost
+  frCoord dist_;             // to maze center
+  frCost pathCost_;          // path cost
+  frMIdx xIdx_;
+  frMIdx yIdx_;
+  int16_t zIdx_;
+  uint8_t prevViaUp_;
+  uint8_t backTraceBuffer_;
   frCoord vLengthX_;
   frCoord vLengthY_;
-  frCoord dist_;  // to maze center
-  bool prevViaUp_;
   frCoord tLength_;  // length since last turn
-  std::bitset<WAVEFRONTBITSIZE> backTraceBuffer_;
   const frBox3D* srcTaperBox_ = nullptr;
-  frUInt4 id_{0};
-  frUInt4 parent_id_{0};
 };
 
-class myPriorityQueue : public std::priority_queue<FlexWavefrontGrid>
+static_assert(sizeof(FlexWavefrontGrid) <= 48,
+              "Keep FlexWavefrontGrid compact");
+
+// 4-ary max-heap with hole-sifting for lower heap height and better cache
+// locality than std::priority_queue's binary heap.
+class myPriorityQueue
 {
  public:
-  void cleanup() { this->c.clear(); }
+  bool empty() const { return data_.empty(); }
+  std::size_t size() const { return data_.size(); }
+  const FlexWavefrontGrid& top() const { return data_.front(); }
+
+  void push(const FlexWavefrontGrid& val)
+  {
+    std::size_t idx = data_.size();
+    data_.push_back(val);
+    while (idx > 0) {
+      const std::size_t parent = (idx - 1) >> 2;
+      if (data_[parent] < val) {
+        data_[idx] = data_[parent];
+        idx = parent;
+      } else {
+        break;
+      }
+    }
+    data_[idx] = val;
+  }
+
+  void pop()
+  {
+    const FlexWavefrontGrid last = data_.back();
+    data_.pop_back();
+    const std::size_t n = data_.size();
+    if (n == 0) {
+      return;
+    }
+    std::size_t idx = 0;
+    while (true) {
+      const std::size_t first = (idx << 2) + 1;
+      if (first >= n) {
+        break;
+      }
+      std::size_t best = first;
+      const std::size_t end = std::min(first + 4, n);
+      for (std::size_t c = first + 1; c < end; ++c) {
+        if (data_[best] < data_[c]) {
+          best = c;
+        }
+      }
+      if (last < data_[best]) {
+        data_[idx] = data_[best];
+        idx = best;
+      } else {
+        break;
+      }
+    }
+    data_[idx] = last;
+  }
+
+  FlexWavefrontGrid popTop()
+  {
+    FlexWavefrontGrid res = data_.front();
+    pop();
+    return res;
+  }
+
+  void cleanup() { data_.clear(); }
   void fit()
   {
-    this->c.clear();
-    this->c.shrink_to_fit();
+    data_.clear();
+    data_.shrink_to_fit();
   }
+
+ private:
+  std::vector<FlexWavefrontGrid> data_;
 };
 
 class FlexWavefront
@@ -162,6 +228,7 @@ class FlexWavefront
   bool empty() const { return wavefrontPQ_.empty(); }
   const FlexWavefrontGrid& top() const { return wavefrontPQ_.top(); }
   void pop() { wavefrontPQ_.pop(); }
+  FlexWavefrontGrid popTop() { return wavefrontPQ_.popTop(); }
   void push(const FlexWavefrontGrid& in) { wavefrontPQ_.push(in); }
   unsigned int size() const { return wavefrontPQ_.size(); }
   void cleanup() { wavefrontPQ_.cleanup(); }

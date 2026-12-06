@@ -106,9 +106,8 @@ bool cachedReads(const bool dense, const bool overlaid)
   FastGridOverlay overlay;
   overlay.owner = 42;
   if (overlaid) {
-    const auto key = FastGridOverlay::key(0, 1);
-    overlay.wiring[key] = {{0, 32, 1}};
-    overlay.via[key] = {{0, 32, 1}};
+    overlay.addWiringRun(0, 1, {0, 32, 1});
+    overlay.addViaRun(0, 1, {0, 32, 1});
   }
   FastGridReader reader;
   reader.reset(&grid, overlaid ? &overlay : nullptr);

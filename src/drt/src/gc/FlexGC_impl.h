@@ -58,6 +58,7 @@ class FlexGCWorkerRegionQuery
   void querySpcRectangle(const box_t& box,
                          frLayerNum layerNum,
                          std::vector<rq_box_value_t<gcRect>>& result) const;
+  bool spcRectanglesEmpty(frLayerNum layerNum) const;
   void queryMaxRectangle(const odb::Rect& box,
                          frLayerNum layerNum,
                          std::vector<rq_box_value_t<gcRect*>>& result) const;
@@ -170,6 +171,7 @@ class FlexGCWorker::Impl
   std::vector<rq_box_value_t<gcRect*>> skip_same_net_result_;
   std::vector<rq_box_value_t<gcRect*>> metal_spacing_result_;
   std::vector<rq_box_value_t<gcRect>> metal_spacing_result_shapes_;
+  std::vector<rq_box_value_t<gcRect*>> corner_spacing_outer_result_;
   std::vector<rq_box_value_t<gcRect*>> corner_spacing_result_;
 
   FlexGCWorkerRegionQuery& getWorkerRegionQuery() { return rq_; }
@@ -194,6 +196,7 @@ class FlexGCWorker::Impl
   void initNet_pins_polygonEdges(gcNet* net);
   void initNet_pins_polygonEdges_getFixedPolygonEdges(
       gcNet* net,
+      const std::vector<int>& layer_fixed_mode,
       std::vector<std::set<std::pair<odb::Point, odb::Point>>>&
           fixedPolygonEdges);
   void initNet_pins_polygonEdges_helper_outer(
@@ -201,6 +204,7 @@ class FlexGCWorker::Impl
       gcPin* pin,
       gcPolygon* poly,
       frLayerNum i,
+      int fixed_mode,
       const std::vector<std::set<std::pair<odb::Point, odb::Point>>>&
           fixedPolygonEdges);
   void initNet_pins_polygonEdges_helper_inner(
@@ -208,6 +212,7 @@ class FlexGCWorker::Impl
       gcPin* pin,
       const gtl::polygon_90_data<frCoord>& hole_poly,
       frLayerNum i,
+      int fixed_mode,
       const std::vector<std::set<std::pair<odb::Point, odb::Point>>>&
           fixedPolygonEdges);
   void initNet_pins_polygonCorners(gcNet* net);
@@ -216,10 +221,12 @@ class FlexGCWorker::Impl
   void initNet_pins_polygonCorners_helper(
       gcNet* net,
       gcPin* pin,
+      int fixed_mode,
       std::map<frLayerNum, std::unordered_set<odb::Point>>& fixed_corner_cache);
   void initNet_pins_maxRectangles(gcNet* net);
   void initNet_pins_maxRectangles_getFixedMaxRectangles(
       gcNet* net,
+      const std::vector<int>& layer_fixed_mode,
       std::vector<std::set<std::pair<odb::Point, odb::Point>>>&
           fixedMaxRectangles);
   void initNet_pins_maxRectangles_helper(
@@ -227,6 +234,7 @@ class FlexGCWorker::Impl
       gcPin* pin,
       const gtl::rectangle_data<frCoord>& rect,
       frLayerNum i,
+      int fixed_mode,
       const std::vector<std::set<std::pair<odb::Point, odb::Point>>>&
           fixedMaxRectangles);
 
@@ -250,7 +258,8 @@ class FlexGCWorker::Impl
   bool hasRoute(gcRect* rect, gtl::rectangle_data<frCoord> markerRect);
   void checkMetalSpacing_main(gcRect* rect,
                               bool checkNDRs = true,
-                              bool isSpcRect = false);
+                              bool isSpcRect = false,
+                              frCoord baseMaxSpcVal = -1);
   void checkMetalSpacing_main(gcRect* rect1,
                               gcRect* rect2,
                               bool checkNDRs = true,
@@ -316,15 +325,20 @@ class FlexGCWorker::Impl
                                             frCoord& maxSpcValX,
                                             frCoord& maxSpcValY);
 
-  void checkMetalCornerSpacing_main(gcCorner* corner);
+  void checkMetalCornerSpacing_main(gcCorner* corner,
+                                    frCoord maxSpcValX = -1,
+                                    frCoord maxSpcValY = -1);
   void checkMetalCornerSpacing_main(gcCorner* corner,
                                     gcRect* rect,
                                     frLef58CornerSpacingConstraint* con);
 
   void checkWidthTableOrth(gcCorner* corner);
   void checkWidthTableOrth_main(gcCorner* corner1, gcCorner* corner2);
-  void checkMetalShape(bool allow_patching = false);
-  void checkMetalShape_main(gcPin* pin, bool allow_patching);
+  void checkMetalShape(bool allow_patching = false,
+                       bool need_min_step_patch = false);
+  void checkMetalShape_main(gcPin* pin,
+                            bool allow_patching,
+                            bool need_min_step_patch = false);
   void checkMetalShape_minWidth(const gtl::rectangle_data<frCoord>& rect,
                                 frLayerNum layerNum,
                                 gcNet* net,

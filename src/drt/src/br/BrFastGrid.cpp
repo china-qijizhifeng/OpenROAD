@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <unordered_map>
 #include <utility>
@@ -583,13 +584,52 @@ void FastGridReader::reset(const FastGrid* grid, const FastGridOverlay* overlay)
 {
   grid_ = grid;
   overlay_ = overlay != nullptr && overlay->owner != kNoNet ? overlay : nullptr;
+  dense_layer_mask_ = 0;
+  uint64_t ov_wiring_mask = 0;
+  uint64_t ov_via_mask = 0;
+  if (grid_ != nullptr) {
+    const int nl = std::min(grid_->graph().numLayers(), 64);
+    for (int z = 0; z < nl; ++z) {
+      if (grid_->dense(z)) {
+        dense_layer_mask_ |= (uint64_t{1} << z);
+      }
+      wiring_bounds_[z] = {std::numeric_limits<int32_t>::max(),
+                           std::numeric_limits<int32_t>::min()};
+      via_bounds_[z] = {std::numeric_limits<int32_t>::max(),
+                        std::numeric_limits<int32_t>::min()};
+    }
+  }
+  if (overlay_ != nullptr) {
+    const int nw = std::min(static_cast<int>(overlay_->wiring.size()), 64);
+    for (int z = 0; z < nw; ++z) {
+      const FastGridOverlay::LayerData& ld = overlay_->wiring[z];
+      if (!ld.empty()) {
+        ov_wiring_mask |= (uint64_t{1} << z);
+        wiring_bounds_[z] = {ld.min_track, ld.max_track};
+      }
+    }
+    const int nv = std::min(static_cast<int>(overlay_->via.size()), 64);
+    for (int z = 0; z < nv; ++z) {
+      const FastGridOverlay::LayerData& ld = overlay_->via[z];
+      if (!ld.empty()) {
+        ov_via_mask |= (uint64_t{1} << z);
+        via_bounds_[z] = {ld.min_track, ld.max_track};
+      }
+    }
+  }
+  fast_wiring_mask_ = dense_layer_mask_ & ~ov_wiring_mask;
+  fast_via_mask_ = dense_layer_mask_ & ~ov_via_mask;
   for (Cursor& c : wiring_) {
     c.z = -1;
     c.row = nullptr;
+    c.overlay_begin = nullptr;
+    c.overlay_end = nullptr;
   }
   for (Cursor& c : via_) {
     c.z = -1;
     c.row = nullptr;
+    c.overlay_begin = nullptr;
+    c.overlay_end = nullptr;
   }
 }
 
@@ -613,34 +653,27 @@ RipupLevel FastGridReader::level(const int z,
       [this](int zz, int ii, int cc) { return viaWord(zz, ii, cc); });
 }
 
-uint64_t FastGridReader::applyOverlay(
-    const std::unordered_map<uint64_t, std::vector<FastGridOverlay::Run>>& runs,
-    const int z,
-    const int i,
-    const int j,
-    const uint64_t word,
-    int& lo,
-    int& hi)
+uint64_t FastGridReader::applyOverlay(const FastGridOverlay::Run* begin,
+                                      const FastGridOverlay::Run* end,
+                                      const int j,
+                                      const uint64_t word,
+                                      int& lo,
+                                      int& hi)
 {
-  const auto it = runs.find(FastGridOverlay::key(z, i));
-  if (it == runs.end()) {
-    return word;
-  }
-  const std::vector<FastGridOverlay::Run>& r = it->second;
   // First overlay run ending at or after j.
   const auto at = std::lower_bound(
-      r.begin(), r.end(), j, [](const FastGridOverlay::Run& run, int x) {
+      begin, end, j, [](const FastGridOverlay::Run& run, int x) {
         return run.hi < x;
       });
-  if (at != r.end() && at->lo <= j) {
+  if (at != end && at->lo <= j) {
     lo = std::max(lo, at->lo);
     hi = std::min(hi, at->hi);
     return at->word;
   }
-  if (at != r.end()) {
+  if (at != end) {
     hi = std::min(hi, at->lo - 1);
   }
-  if (at != r.begin()) {
+  if (at != begin) {
     lo = std::max(lo, (at - 1)->hi + 1);
   }
   return word;
@@ -676,39 +709,67 @@ FastGrid::RunsView FastGrid::wiringRuns(const int z,
   return v;
 }
 
-uint64_t FastGridReader::fillDense(
-    Cursor& c,
-    const std::unordered_map<uint64_t, std::vector<FastGridOverlay::Run>>*
-        runs,
-    const uint64_t* row,
-    const int z,
-    const int i,
-    const int j)
+FastGrid::RunsView FastGrid::viaRuns(const int z,
+                                     const int i,
+                                     const int c) const
+{
+  if (AccessFootprint* footprint = AccessFootprint::currentForRead())
+      [[unlikely]] {
+    recordVia(*footprint, AccessKind::kFastGridRead, z, i, c, c);
+  }
+  const Layer& fl = layers_[z];
+  const int k = fl.via_chunk[c];
+  const int tc = fl.track_chunk[i];
+  RunsView v;
+  v.first = fl.via_chunk_first[k];
+  v.count = fl.via_chunk_first[k + 1] - v.first;
+  if (fl.dense) {
+    v.dense = denseViaRow(z, i) + v.first;
+    return v;
+  }
+  const TileRuns* t = fl.via[static_cast<size_t>(tc) * fl.pos_chunks + k].get();
+  if (t != nullptr) {
+    const int track = i - fl.chunk_first_track[tc];
+    const uint32_t a = t->track_first[track];
+    v.n = static_cast<int>(t->track_first[track + 1] - a);
+    v.starts = t->starts.data() + a;
+    v.words = t->words.data() + a;
+  }
+  return v;
+}
+
+uint64_t FastGridReader::fillDense(Cursor& c,
+                                   const FastGridOverlay::LayerData* layer_data,
+                                   const uint64_t* row,
+                                   const int z,
+                                   const int i,
+                                   const int j)
 {
   // A new track: find its overlay runs once; the cursor keeps them.
   if (c.z != z || c.i != i) {
     c.z = z;
     c.i = i;
     c.run = -1;
-    c.overlay = nullptr;
-    if (runs != nullptr) {
-      const auto it = runs->find(FastGridOverlay::key(z, i));
-      if (it != runs->end()) {
-        c.overlay = &it->second;
+    c.overlay_begin = nullptr;
+    c.overlay_end = nullptr;
+    if (layer_data != nullptr) {
+      if (const FastGridOverlay::TrackSlice* slice = layer_data->findTrack(i)) {
+        c.overlay_begin = layer_data->runs.data() + slice->begin;
+        c.overlay_end = layer_data->runs.data() + slice->end;
       }
     }
   }
-  if (c.overlay == nullptr) {
+  if (c.overlay_begin == nullptr) {
     c.row = row;
     return row[j];
   }
   c.row = nullptr;
-  const std::vector<FastGridOverlay::Run>& r = *c.overlay;
   const auto at = std::lower_bound(
-      r.begin(), r.end(), j, [](const FastGridOverlay::Run& run, int x) {
-        return run.hi < x;
-      });
-  if (at != r.end() && at->lo <= j) {
+      c.overlay_begin,
+      c.overlay_end,
+      j,
+      [](const FastGridOverlay::Run& run, int x) { return run.hi < x; });
+  if (at != c.overlay_end && at->lo <= j) {
     c.lo = at->lo;
     c.hi = at->hi;
     c.word = at->word;
@@ -725,16 +786,14 @@ uint64_t FastGridReader::fillWiring(Cursor& c,
                                     const int i,
                                     const int j)
 {
+  const FastGridOverlay::LayerData* layer_data
+      = overlay_ != nullptr ? overlay_->wiringLayer(z) : nullptr;
   if (grid_->dense(z)) {
-    return fillDense(c,
-                     overlay_ != nullptr ? &overlay_->wiring : nullptr,
-                     grid_->denseWiringRow(z, i),
-                     z,
-                     i,
-                     j);
+    return fillDense(c, layer_data, grid_->denseWiringRow(z, i), z, i, j);
   }
   c.row = nullptr;
-  c.overlay = nullptr;
+  c.overlay_begin = nullptr;
+  c.overlay_end = nullptr;
   // Same track and tile: the next run, or a search in the cached runs.
   if (c.z == z && c.i == i && c.run >= 0 && j >= c.runs.first
       && j < c.runs.first + c.runs.count) {
@@ -757,10 +816,9 @@ uint64_t FastGridReader::fillWiring(Cursor& c,
     c.word = v.words[r];
     return c.word;
   }
-  const bool overlaid
-      = overlay_ != nullptr
-        && overlay_->wiring.contains(FastGridOverlay::key(z, i));
-  if (!overlaid) {
+  const FastGridOverlay::TrackSlice* slice
+      = layer_data != nullptr ? layer_data->findTrack(i) : nullptr;
+  if (slice == nullptr) {
     c.z = z;
     c.i = i;
     c.runs = grid_->wiringRuns(z, i, j);
@@ -785,7 +843,12 @@ uint64_t FastGridReader::fillWiring(Cursor& c,
   int lo;
   int hi;
   uint64_t w = grid_->wiringRun(z, i, j, lo, hi);
-  w = applyOverlay(overlay_->wiring, z, i, j, w, lo, hi);
+  w = applyOverlay(layer_data->runs.data() + slice->begin,
+                   layer_data->runs.data() + slice->end,
+                   j,
+                   w,
+                   lo,
+                   hi);
   c.z = z;
   c.i = i;
   c.lo = lo;
@@ -800,22 +863,70 @@ uint64_t FastGridReader::fillVia(Cursor& c,
                                  const int i,
                                  const int v)
 {
+  const FastGridOverlay::LayerData* layer_data
+      = overlay_ != nullptr ? overlay_->viaLayer(z) : nullptr;
   if (grid_->dense(z)) {
-    return fillDense(c,
-                     overlay_ != nullptr ? &overlay_->via : nullptr,
-                     grid_->denseViaRow(z, i),
-                     z,
-                     i,
-                     v);
+    return fillDense(c, layer_data, grid_->denseViaRow(z, i), z, i, v);
   }
   c.row = nullptr;
-  c.overlay = nullptr;
+  c.overlay_begin = nullptr;
+  c.overlay_end = nullptr;
+  // Same track and tile: the next run, or a search in the cached runs.
+  if (c.z == z && c.i == i && c.run >= 0 && v >= c.runs.first
+      && v < c.runs.first + c.runs.count) {
+    const FastGrid::RunsView& rv = c.runs;
+    const int x = v - rv.first;
+    int r = c.run;
+    if (r + 1 < rv.n && x >= rv.starts[r + 1]
+        && (r + 2 >= rv.n || x < rv.starts[r + 2])) {
+      r++;
+    } else if (r > 0 && x < rv.starts[r] && x >= rv.starts[r - 1]) {
+      r--;
+    } else {
+      r = static_cast<int>(std::upper_bound(rv.starts, rv.starts + rv.n, x)
+                           - rv.starts)
+          - 1;
+    }
+    c.run = r;
+    c.lo = rv.first + rv.starts[r];
+    c.hi = rv.first + (r + 1 < rv.n ? rv.starts[r + 1] : rv.count) - 1;
+    c.word = rv.words[r];
+    return c.word;
+  }
+  const FastGridOverlay::TrackSlice* slice
+      = layer_data != nullptr ? layer_data->findTrack(i) : nullptr;
+  if (slice == nullptr) {
+    c.z = z;
+    c.i = i;
+    c.runs = grid_->viaRuns(z, i, v);
+    const FastGrid::RunsView& rv = c.runs;
+    if (rv.n == 0) {
+      c.run = -1;
+      c.lo = rv.first;
+      c.hi = rv.first + rv.count - 1;
+      c.word = 0;
+      return 0;
+    }
+    const int x = v - rv.first;
+    const int r
+        = static_cast<int>(std::upper_bound(rv.starts, rv.starts + rv.n, x)
+                           - rv.starts)
+          - 1;
+    c.run = r;
+    c.lo = rv.first + rv.starts[r];
+    c.hi = rv.first + (r + 1 < rv.n ? rv.starts[r + 1] : rv.count) - 1;
+    c.word = rv.words[r];
+    return c.word;
+  }
   int lo;
   int hi;
   uint64_t w = grid_->viaRun(z, i, v, lo, hi);
-  if (overlay_ != nullptr) {
-    w = applyOverlay(overlay_->via, z, i, v, w, lo, hi);
-  }
+  w = applyOverlay(layer_data->runs.data() + slice->begin,
+                   layer_data->runs.data() + slice->end,
+                   v,
+                   w,
+                   lo,
+                   hi);
   c.z = z;
   c.i = i;
   c.lo = lo;

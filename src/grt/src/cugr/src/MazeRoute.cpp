@@ -1,6 +1,7 @@
 #include "MazeRoute.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <limits>
 #include <memory>
@@ -164,86 +165,97 @@ void SparseGraph::init(const GridGraphView<CostT>& wire_cost_view,
 
 void MazeRoute::run()
 {
-  std::vector<CostT> min_costs(graph_.getNumVertices(),
-                               std::numeric_limits<CostT>::max());
+  const int num_vertices = graph_.getNumVertices();
+  std::vector<CostT> min_costs(num_vertices, std::numeric_limits<CostT>::max());
 
-  // lambda to compare solutions; vertex index is a tiebreaker to ensure
-  // deterministic heap ordering across different STL implementations.
-  auto compare_solution = [&](const std::shared_ptr<Solution>& lhs,
-                              const std::shared_ptr<Solution>& rhs) {
-    if (lhs->cost != rhs->cost) {
-      return lhs->cost > rhs->cost;
+  struct HeapItem
+  {
+    CostT cost;
+    int vertex;
+    int node_idx;
+  };
+  // vertex index is a tiebreaker to ensure deterministic heap ordering across
+  // different STL implementations.
+  auto compare_item = [](const HeapItem& lhs, const HeapItem& rhs) {
+    if (lhs.cost != rhs.cost) {
+      return lhs.cost > rhs.cost;
     }
-    return lhs->vertex > rhs->vertex;
+    return lhs.vertex > rhs.vertex;
   };
 
-  std::priority_queue<std::shared_ptr<Solution>,
-                      std::vector<std::shared_ptr<Solution>>,
-                      decltype(compare_solution)>
-      queue(compare_solution);
+  std::vector<HeapItem> heap_storage;
+  heap_storage.reserve(std::max(64, num_vertices));
+  std::priority_queue<HeapItem, std::vector<HeapItem>, decltype(compare_item)>
+      queue(compare_item, std::move(heap_storage));
 
-  // lambda to update solution
-  auto update_solution = [&](const std::shared_ptr<Solution>& solution) {
-    queue.push(solution);
-    min_costs[solution->vertex]
-        = std::min(solution->cost, min_costs[solution->vertex]);
+  arena_.clear();
+  arena_.reserve(std::max(64, num_vertices * 2));
+
+  auto push_solution = [&](const CostT cost, const int vertex, const int prev) {
+    const int idx = static_cast<int>(arena_.size());
+    arena_.push_back({cost, vertex, prev});
+    queue.push({cost, vertex, idx});
+    if (cost < min_costs[vertex]) {
+      min_costs[vertex] = cost;
+    }
   };
 
+  solutions_.clear();
   solutions_.reserve(net_->getNumPins());
 
-  std::vector<bool> visited(net_->getNumPins(), false);
+  std::vector<uint8_t> visited(net_->getNumPins(), 0);
   const int start_pin_index = 0;
-  visited[start_pin_index] = true;
+  visited[start_pin_index] = 1;
   int num_detached = graph_.getNumPseudoPins() - 1;
-  update_solution(std::make_shared<Solution>(
-      0, graph_.getPinVertex(start_pin_index), nullptr));
+  push_solution(0, graph_.getPinVertex(start_pin_index), -1);
 
   while (num_detached > 0) {
-    std::shared_ptr<Solution> found_solution;
+    int found_idx = -1;
     int found_pin_index = 0;
     while (!queue.empty()) {
-      auto solution = queue.top();
+      const HeapItem item = queue.top();
       queue.pop();
-      found_pin_index = graph_.getVertexPin(solution->vertex);
+      found_pin_index = graph_.getVertexPin(item.vertex);
       if (found_pin_index != -1 && !visited[found_pin_index]) {
-        found_solution = std::move(solution);
+        found_idx = item.node_idx;
         break;
       }
       // Pruning
-      if (solution->cost > min_costs[solution->vertex]) {
+      if (item.cost > min_costs[item.vertex]) {
         continue;
       }
+      const int prev_idx = arena_[item.node_idx].prev;
+      const int prev_vertex = prev_idx >= 0 ? arena_[prev_idx].vertex : -1;
       for (int edge_index = 0; edge_index < 3; edge_index++) {
-        const int next_vertex
-            = graph_.getNextVertex(solution->vertex, edge_index);
-        if (next_vertex == -1
-            || (solution->prev && next_vertex == solution->prev->vertex)) {
+        const int next_vertex = graph_.getNextVertex(item.vertex, edge_index);
+        if (next_vertex == -1 || next_vertex == prev_vertex) {
           continue;
         }
         const CostT next_cost
-            = solution->cost + graph_.getEdgeCost(solution->vertex, edge_index);
+            = item.cost + graph_.getEdgeCost(item.vertex, edge_index);
         if (next_cost < min_costs[next_vertex]) {
-          update_solution(
-              std::make_shared<Solution>(next_cost, next_vertex, solution));
+          push_solution(next_cost, next_vertex, item.node_idx);
         }
       }
     }
 
-    solutions_.emplace_back(found_solution);
-    if (found_pin_index == -1) {
+    solutions_.push_back(found_idx);
+    if (found_pin_index == -1 || found_idx == -1) {
       logger_->error(utl::GRT,
                      282,
                      "Failed to find connected pin on net {}.",
                      net_->getName());
     }
-    visited[found_pin_index] = true;
+    visited[found_pin_index] = 1;
     num_detached -= 1;
 
-    // Update the cost of the vertices_ on the path
-    std::shared_ptr<Solution> temp = std::move(found_solution);
-    while (temp && temp->cost != 0) {
-      update_solution(std::make_shared<Solution>(0, temp->vertex, temp->prev));
-      temp = temp->prev;
+    // Update the cost of the vertices on the path
+    int temp = found_idx;
+    while (temp >= 0 && arena_[temp].cost != 0) {
+      const int v = arena_[temp].vertex;
+      const int p = arena_[temp].prev;
+      push_solution(0, v, p);
+      temp = p;
     }
   }
 
@@ -262,37 +274,37 @@ std::shared_ptr<SteinerTreeNode> MazeRoute::getSteinerTree() const
     return tree;
   }
 
-  std::vector<bool> visited(net_->getNumPins(), false);
   robin_hood::unordered_map<int, std::shared_ptr<SteinerTreeNode>> created;
-  for (auto& solution : solutions_) {
-    std::shared_ptr<Solution> temp = solution;
+  for (const int solution_idx : solutions_) {
+    int temp = solution_idx;
     std::shared_ptr<SteinerTreeNode> last_node = nullptr;
-    while (temp) {
-      auto it = created.find(temp->vertex);
+    while (temp >= 0) {
+      const SolutionNode& cur = arena_[temp];
+      auto it = created.find(cur.vertex);
       if (it == created.end()) {
-        const PointT point = graph_.getPoint(temp->vertex);
+        const PointT point = graph_.getPoint(cur.vertex);
         auto node = std::make_shared<SteinerTreeNode>(point);
-        created.emplace(temp->vertex, node);
+        created.emplace(cur.vertex, node);
         if (last_node) {
           node->addChild(last_node);
         }
-        if (!temp->prev) {
+        if (cur.prev < 0) {
           tree = node;
         }
-        if (!last_node || !temp->prev) {
+        if (!last_node || cur.prev < 0) {
           // Both the start and the end of the path should contain pins
-          const int pin_index = graph_.getVertexPin(temp->vertex);
+          const int pin_index = graph_.getVertexPin(cur.vertex);
           if (pin_index == -1) {
             logger_->error(utl::GRT,
                            284,
                            "Pin index not found for vertex {} on net {}.",
-                           temp->vertex,
+                           cur.vertex,
                            net_->getName());
           }
           node->setFixedLayers(graph_.getPseudoPin(pin_index).layers);
         }
         last_node = std::move(node);
-        temp = temp->prev;
+        temp = cur.prev;
       } else {
         if (last_node) {
           it->second->addChild(last_node);

@@ -241,6 +241,16 @@ class Grid
 
   // Indexed by row (GridY)
   std::vector<RowSitesMap> row_sites_;
+  struct UniformRowSite
+  {
+    odb::dbSite* site = nullptr;
+    odb::dbOrientType orient;
+    GridX x_start{0};
+    GridX x_end{0};
+    bool uniform = false;
+    bool multiple = false;
+  };
+  std::vector<UniformRowSite> uniform_row_sites_;
 
   // Power via/patch metal outside the stripes (core relative) and its net,
   // by level

@@ -72,9 +72,6 @@ bool RepairAntennas::checkAntennaViolations(
   }
 
   antenna_violations_.clear();
-  for (odb::dbNet* db_net : nets_to_repair) {
-    antenna_violations_[db_net];
-  }
 
   routing_source_ = grouter_->haveDetailedRoutes(nets_to_repair)
                         ? RoutingSource::DetailedRouting
@@ -83,29 +80,27 @@ bool RepairAntennas::checkAntennaViolations(
 
   arc_->makeNetWiresFromGuides(nets_to_repair);
   arc_->initAntennaRules();
-  omp_set_num_threads(num_threads);
-#pragma omp parallel for num_threads(num_threads) schedule(dynamic, 16)
-  for (int i = 0; i < nets_to_repair.size(); i++) {
-    odb::dbNet* db_net = nets_to_repair[i];
-    checkNetViolations(db_net, diode_mterm, ratio_margin);
-  }
+  std::vector<ant::Violations> all_violations = arc_->getAntennaViolations(
+      nets_to_repair, diode_mterm, ratio_margin, num_threads);
 
   if (destroy_wires) {
     destroyNetWires(nets_to_repair);
   }
 
   has_new_violations_ = false;
-  // remove nets with zero violations
-  for (auto it = antenna_violations_.begin();
-       it != antenna_violations_.end();) {
-    if (it->second.empty()) {
-      it = antenna_violations_.erase(it);
-    } else {
-      // check if the net is new to repair
-      if (last_nets.find(it->first->getConstName()) == last_nets.end()) {
+  for (size_t i = 0; i < nets_to_repair.size(); ++i) {
+    if (!all_violations[i].empty()) {
+      odb::dbNet* db_net = nets_to_repair[i];
+      antenna_violations_[db_net] = std::move(all_violations[i]);
+      debugPrint(logger_,
+                 GRT,
+                 "repair_antennas",
+                 1,
+                 "antenna violations {}",
+                 db_net->getConstName());
+      if (last_nets.find(db_net->getConstName()) == last_nets.end()) {
         has_new_violations_ = true;
       }
-      ++it;
     }
   }
 
@@ -245,7 +240,19 @@ void RepairAntennas::repairAntennas(odb::dbMTerm* diode_mterm)
 
 void RepairAntennas::legalizePlacedCells()
 {
-  opendp_->detailedPlacementQuiet();
+  bool all_diodes_firm = (routing_source_ == RoutingSource::DetailedRouting
+                          && illegal_diode_placement_count_ == 0);
+  if (all_diodes_firm) {
+    for (odb::dbInst* diode_inst : diode_insts_) {
+      if (diode_inst->getPlacementStatus() != odb::dbPlacementStatus::FIRM) {
+        all_diodes_firm = false;
+        break;
+      }
+    }
+  }
+  if (!all_diodes_firm) {
+    opendp_->detailedPlacementQuiet();
+  }
   // After legalize placement, diodes and violated insts don't need to be FIRM
   setDiodesAndGatesPlacementStatus(odb::dbPlacementStatus::PLACED);
 }

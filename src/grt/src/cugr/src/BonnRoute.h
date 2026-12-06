@@ -79,6 +79,10 @@ struct BonnRouteParams
   // Randomized rounding seed and re-choose passes.
   unsigned seed = 1;
   int repair_passes = 8;
+  // Zero-overflow objective polish passes after repair_passes: switches nets
+  // to lower-objective candidates already explored in resource sharing when
+  // doing so does not increase overflow on any edge.
+  int objective_polish_passes = 2;
   // Pins as vertex sets V_p (Sec. 2.1): the cells of the pin's access
   // points (shape cells for a pin without any); false = one pre-selected
   // cell per pin.
@@ -282,16 +286,18 @@ class BonnRouteGlobal
     // candidate it maps to (written only when the net's result is applied).
     std::vector<TreeKey> tree_keys;
     int last = -1;
-    double last_log_cost = 0.0;  // log of the oracle value (absolute prices)
+    double last_log_cost = 0.0;      // log of the oracle value (absolute prices)
+    double last_linear_limit = 0.0;  // exp(last_log_cost + log_tol - shift_)
     int chosen = -1;
     bool trivial = false;
     // Single-cell net: the pin stack at `trivial_point`.
     PointT trivial_point;
     int trivial_low = 0;
     int trivial_top = 0;
-    // ln of the congestion-free objective of the phase-0 oracle; together
+    // Congestion-free objective of the phase-0 oracle and its ln; together
     // with the objective price it bounds opt_n(y) from below (reuse
     // certificate, see resourceSharing()).
+    double base_objective = 0.0;
     double log_base_objective = -1e300;
     // Critical-path capacitance weight for timing_extra_space (>= 0).
     double timing_weight = 0.0;
@@ -323,6 +329,39 @@ class BonnRouteGlobal
     int16_t x;
     int16_t y;
   };
+  struct GoalTarget
+  {
+    int16_t l;
+    int16_t pad;
+    int32_t x;
+    int32_t y;
+  };
+  // Lower bound h of one oracle call (see goalBound()).
+  struct GoalContext
+  {
+    // Full cost per unit of |dx|, |dy| and per via; objective part alone.
+    double cx = 0.0;
+    double cy = 0.0;
+    double cv = 0.0;
+    double ox = 0.0;
+    double oy = 0.0;
+    double ov = 0.0;
+    const uint8_t* via_steps = nullptr;  // [mask][from][to]
+    std::vector<GoalTarget> targets;
+    bool exact = true;
+    int lx = 0;
+    int hx = 0;
+    int ly = 0;
+    int hy = 0;
+    int ll = 0;
+    int hl = 0;
+    // ALT: landmark distances of the targets per landmark, as an interval.
+    const float* alt = nullptr;
+    double alt_scale = 0.0;
+    std::vector<float> alt_lo;
+    std::vector<float> alt_hi;
+    uint32_t version = 0;
+  };
   // Per-thread Dijkstra state over the search region, reset by epoch stamps.
   // Each thread's instance is cache-line aligned: the heap's end pointer is
   // written on every push and pop, and must not share a line with another
@@ -337,6 +376,17 @@ class BonnRouteGlobal
     std::vector<int32_t> term;
     std::vector<std::pair<double, int64_t>> heap;
     std::vector<GoalEntry> goal_heap;
+    GoalContext goal;
+    // Reusable per-oracle-call buffers (avoids malloc/free per call).
+    std::vector<int32_t> pin_head;
+    std::vector<int32_t> pin_tail;
+    std::vector<int32_t> pin_term;
+    std::vector<int32_t> pin_next;
+    std::vector<char> connected;
+    std::vector<std::array<int64_t, 2>> edges;
+    std::vector<int> edge_pins;
+    std::vector<int64_t> pending;
+    std::vector<int64_t> added;
     uint32_t epoch = 0;
     int64_t pops = 0;
     int64_t settled = 0;
@@ -399,39 +449,6 @@ class BonnRouteGlobal
       heap.clear();
       goal_heap.clear();
     }
-  };
-  struct GoalTarget
-  {
-    int l;
-    int x;
-    int y;
-    int64_t vertex;  // global (layer, x, y) index for the landmarks
-  };
-  // Lower bound h of one oracle call (see goalBound()).
-  struct GoalContext
-  {
-    // Full cost per unit of |dx|, |dy| and per via; objective part alone.
-    double cx = 0.0;
-    double cy = 0.0;
-    double cv = 0.0;
-    double ox = 0.0;
-    double oy = 0.0;
-    double ov = 0.0;
-    const uint8_t* via_steps = nullptr;  // [mask][from][to]
-    std::vector<GoalTarget> targets;
-    bool exact = true;
-    int lx = 0;
-    int hx = 0;
-    int ly = 0;
-    int hy = 0;
-    int ll = 0;
-    int hl = 0;
-    // ALT: landmark distances of the targets per landmark, as an interval.
-    const float* alt = nullptr;
-    double alt_scale = 0.0;
-    std::vector<float> alt_lo;
-    std::vector<float> alt_hi;
-    uint32_t version = 0;
   };
   struct OracleResult
   {
@@ -641,6 +658,7 @@ class BonnRouteGlobal
   std::vector<double> weight_;             // exp(ln y_r - shift_) / norm_cap
   double objective_bound_ = 1.0;
   double shift_ = 0.0;
+  double renorm_log_tolerance_ = 0.0;
   // Separate high-contention atomic/concurrent price scalars onto distinct
   // cache lines to avoid 32-64 core false sharing in concurrent_prices mode.
   alignas(64) double log_objective_price_ = 0.0;

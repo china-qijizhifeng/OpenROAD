@@ -48,6 +48,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <tuple>
 #include <unordered_map>
@@ -146,6 +147,7 @@ class FastGrid
     const uint64_t* dense = nullptr;
   };
   RunsView wiringRuns(int z, int i, int j) const;
+  RunsView viaRuns(int z, int i, int c) const;
   uint64_t viaRun(int z, int i, int c, int& lo, int& hi) const;
   // Level of a vertex or edge kind for wire type `wire_type`; wire types
   // outside the fast grid and marked edges go to the oracle.
@@ -363,15 +365,127 @@ struct FastGridOverlay
     int32_t hi;
     uint64_t word;
   };
+  struct TrackSlice
+  {
+    int32_t track;
+    uint32_t begin;
+    uint32_t end;
+  };
+  struct LayerData
+  {
+    std::vector<TrackSlice> tracks;  // sorted by track
+    std::vector<Run> runs;           // flat contiguous runs across tracks
+    int32_t min_track = std::numeric_limits<int32_t>::max();
+    int32_t max_track = std::numeric_limits<int32_t>::min();
+
+    void clear()
+    {
+      tracks.clear();
+      runs.clear();
+      min_track = std::numeric_limits<int32_t>::max();
+      max_track = std::numeric_limits<int32_t>::min();
+    }
+    bool empty() const { return tracks.empty(); }
+    const TrackSlice* findTrack(const int32_t i) const
+    {
+      if (i < min_track || i > max_track) {
+        return nullptr;
+      }
+      const size_t n = tracks.size();
+      if (n <= 8) {
+        for (size_t k = 0; k < n; ++k) {
+          if (tracks[k].track == i) {
+            return &tracks[k];
+          }
+          if (tracks[k].track > i) {
+            return nullptr;
+          }
+        }
+        return nullptr;
+      }
+      const auto it = std::lower_bound(
+          tracks.begin(),
+          tracks.end(),
+          i,
+          [](const TrackSlice& s, const int32_t t) { return s.track < t; });
+      if (it != tracks.end() && it->track == i) {
+        return &(*it);
+      }
+      return nullptr;
+    }
+    void addRun(const int32_t track, const Run& run)
+    {
+      if (!tracks.empty() && tracks.back().track == track) {
+        if (tracks.back().end == runs.size() && tracks.back().end > tracks.back().begin
+            && runs.back().hi + 1 == run.lo && runs.back().word == run.word) {
+          runs.back().hi = run.hi;
+          return;
+        }
+        runs.push_back(run);
+        tracks.back().end = static_cast<uint32_t>(runs.size());
+        return;
+      }
+      if (!tracks.empty() && track < tracks.back().track) {
+        const uint32_t pos = static_cast<uint32_t>(runs.size());
+        runs.push_back(run);
+        auto it = std::lower_bound(
+            tracks.begin(),
+            tracks.end(),
+            track,
+            [](const TrackSlice& s, const int32_t t) { return s.track < t; });
+        tracks.insert(it, {track, pos, pos + 1});
+      } else {
+        const uint32_t pos = static_cast<uint32_t>(runs.size());
+        runs.push_back(run);
+        tracks.push_back({track, pos, pos + 1});
+      }
+      if (track < min_track) {
+        min_track = track;
+      }
+      if (track > max_track) {
+        max_track = track;
+      }
+    }
+  };
   int32_t owner = kNoNet;
-  // Key (z << 32) | track; runs sorted by position (via: via position).
-  std::unordered_map<uint64_t, std::vector<Run>> wiring;
-  std::unordered_map<uint64_t, std::vector<Run>> via;
+  std::vector<LayerData> wiring;  // indexed by layer z
+  std::vector<LayerData> via;     // indexed by layer z
   void clear()
   {
     owner = kNoNet;
-    wiring.clear();
-    via.clear();
+    for (LayerData& l : wiring) {
+      l.clear();
+    }
+    for (LayerData& l : via) {
+      l.clear();
+    }
+  }
+  void ensureLayers(const int num_layers)
+  {
+    if (static_cast<int>(wiring.size()) < num_layers) {
+      wiring.resize(num_layers);
+    }
+    if (static_cast<int>(via.size()) < num_layers) {
+      via.resize(num_layers);
+    }
+  }
+  const LayerData* wiringLayer(const int z) const
+  {
+    return static_cast<size_t>(z) < wiring.size() ? &wiring[z] : nullptr;
+  }
+  const LayerData* viaLayer(const int z) const
+  {
+    return static_cast<size_t>(z) < via.size() ? &via[z] : nullptr;
+  }
+  void addWiringRun(const int z, const int track, const Run& run)
+  {
+    ensureLayers(z + 1);
+    wiring[z].addRun(track, run);
+  }
+  void addViaRun(const int z, const int track, const Run& run)
+  {
+    ensureLayers(z + 1);
+    via[z].addRun(track, run);
   }
   static uint64_t key(const int z, const int i)
   {
@@ -406,6 +520,18 @@ class FastGridReader
   // be nullptr (checked once per search).
   uint64_t wiringWordUnchecked(const int z, const int i, const int j)
   {
+    if (static_cast<unsigned>(z) < 64u) {
+      const uint64_t bit = uint64_t{1} << z;
+      if ((fast_wiring_mask_ & bit) != 0) {
+        return grid_->denseWiringRow(z, i)[j];
+      }
+      if ((dense_layer_mask_ & bit) != 0) {
+        const TrackBounds& b = wiring_bounds_[z];
+        if (i < b.lo || i > b.hi) {
+          return grid_->denseWiringRow(z, i)[j];
+        }
+      }
+    }
     Cursor& c = wiring_[slot(z, i)];
     if (c.z == z && c.i == i) {
       if (c.row != nullptr) {
@@ -419,6 +545,18 @@ class FastGridReader
   }
   uint64_t viaWordUnchecked(const int z, const int i, const int v)
   {
+    if (static_cast<unsigned>(z) < 64u) {
+      const uint64_t bit = uint64_t{1} << z;
+      if ((fast_via_mask_ & bit) != 0) {
+        return grid_->denseViaRow(z, i)[v];
+      }
+      if ((dense_layer_mask_ & bit) != 0) {
+        const TrackBounds& b = via_bounds_[z];
+        if (i < b.lo || i > b.hi) {
+          return grid_->denseViaRow(z, i)[v];
+        }
+      }
+    }
     Cursor& c = via_[slot(z, i)];
     if (c.z == z && c.i == i) {
       if (c.row != nullptr) {
@@ -438,16 +576,7 @@ class FastGridReader
         [[unlikely]] {
       grid_->recordWiring(*footprint, AccessKind::kFastGridRead, z, i, j, j);
     }
-    Cursor& c = wiring_[slot(z, i)];
-    if (c.z == z && c.i == i) {
-      if (c.row != nullptr) {
-        return c.row[j];
-      }
-      if (j >= c.lo && j <= c.hi) {
-        return c.word;
-      }
-    }
-    return fillWiring(c, z, i, j);
+    return wiringWordUnchecked(z, i, j);
   }
   uint64_t viaWord(const int z, const int i, const int v)
   {
@@ -455,16 +584,7 @@ class FastGridReader
         [[unlikely]] {
       grid_->recordVia(*footprint, AccessKind::kFastGridRead, z, i, v, v);
     }
-    Cursor& c = via_[slot(z, i)];
-    if (c.z == z && c.i == i) {
-      if (c.row != nullptr) {
-        return c.row[v];
-      }
-      if (v >= c.lo && v <= c.hi) {
-        return c.word;
-      }
-    }
-    return fillVia(c, z, i, v);
+    return viaWordUnchecked(z, i, v);
   }
   const FastGrid& grid() const { return *grid_; }
   int32_t ignoredOwner() const
@@ -484,10 +604,11 @@ class FastGridReader
     FastGrid::RunsView runs;
     int32_t run = -1;
     // Dense layer: the words of the track when it has no overlay runs
-    // (every position is read from it), else nullptr and `overlay` holds
-    // the track's overlay runs.
+    // (every position is read from it), else nullptr and overlay_begin..end
+    // hold the track's overlay runs.
     const uint64_t* row = nullptr;
-    const std::vector<FastGridOverlay::Run>* overlay = nullptr;
+    const FastGridOverlay::Run* overlay_begin = nullptr;
+    const FastGridOverlay::Run* overlay_end = nullptr;
   };
   static constexpr int kSlots = 256;
   static int slot(const int z, const int i)
@@ -497,26 +618,31 @@ class FastGridReader
   uint64_t fillWiring(Cursor& c, int z, int i, int j);
   uint64_t fillVia(Cursor& c, int z, int i, int v);
   // Dense layers: row pointer, or the overlay run / single position.
-  uint64_t fillDense(
-      Cursor& c,
-      const std::unordered_map<uint64_t, std::vector<FastGridOverlay::Run>>*
-          runs,
-      const uint64_t* row,
-      int z,
-      int i,
-      int j);
-  static uint64_t applyOverlay(
-      const std::unordered_map<uint64_t, std::vector<FastGridOverlay::Run>>&
-          runs,
-      int z,
-      int i,
-      int j,
-      uint64_t word,
-      int& lo,
-      int& hi);
+  uint64_t fillDense(Cursor& c,
+                     const FastGridOverlay::LayerData* layer_data,
+                     const uint64_t* row,
+                     int z,
+                     int i,
+                     int j);
+  static uint64_t applyOverlay(const FastGridOverlay::Run* begin,
+                               const FastGridOverlay::Run* end,
+                               int j,
+                               uint64_t word,
+                               int& lo,
+                               int& hi);
 
+  struct TrackBounds
+  {
+    int32_t lo = 0;
+    int32_t hi = -1;
+  };
   const FastGrid* grid_ = nullptr;
   const FastGridOverlay* overlay_ = nullptr;
+  uint64_t dense_layer_mask_ = 0;
+  uint64_t fast_wiring_mask_ = 0;
+  uint64_t fast_via_mask_ = 0;
+  std::array<TrackBounds, 64> wiring_bounds_{};
+  std::array<TrackBounds, 64> via_bounds_{};
   std::array<Cursor, kSlots> wiring_;
   std::array<Cursor, kSlots> via_;
 };

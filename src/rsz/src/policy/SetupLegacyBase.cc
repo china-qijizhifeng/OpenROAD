@@ -277,7 +277,7 @@ void SetupLegacyBase::acceptEndpointState(
   if (!endpoint_state.journal_open) {
     return;
   }
-  committer_.commitJournal();
+  committer_.commitJournal(/*update_timing=*/false);
   endpoint_state.journal_open = false;
 }
 

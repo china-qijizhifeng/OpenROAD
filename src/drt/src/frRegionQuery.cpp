@@ -685,11 +685,15 @@ void frRegionQuery::Impl::init()
     }
   }
 
+#pragma omp parallel for num_threads(router_cfg->MAX_THREADS) \
+    schedule(dynamic, 1) if (router_cfg->MAX_THREADS > 1 && numLayers > 1)
   for (auto i = 0; i < numLayers; i++) {
     shapes.at(i) = boost::move(RTree<frBlockObject*>(allShapes.at(i)));
     allShapes.at(i).clear();
     allShapes.at(i).shrink_to_fit();
-    if (router_cfg->VERBOSE > 0) {
+  }
+  if (router_cfg->VERBOSE > 0) {
+    for (auto i = 0; i < numLayers; i++) {
       logger->info(
           DRT, 24, "  Complete {}.", design->getTech()->getLayer(i)->getName());
     }
@@ -728,11 +732,15 @@ void frRegionQuery::Impl::initOrigGuide(
       }
     }
   }
+#pragma omp parallel for num_threads(router_cfg->MAX_THREADS) \
+    schedule(dynamic, 1) if (router_cfg->MAX_THREADS > 1 && numLayers > 1)
   for (auto i = 0; i < numLayers; i++) {
     origGuides.at(i) = boost::move(RTree<frNet*>(allShapes.at(i)));
     allShapes.at(i).clear();
     allShapes.at(i).shrink_to_fit();
-    if (router_cfg->VERBOSE > 0) {
+  }
+  if (router_cfg->VERBOSE > 0) {
+    for (auto i = 0; i < numLayers; i++) {
       logger->info(
           DRT, 28, "  Complete {}.", design->getTech()->getLayer(i)->getName());
     }
@@ -769,11 +777,15 @@ void frRegionQuery::Impl::initGuide()
       }
     }
   }
+#pragma omp parallel for num_threads(router_cfg->MAX_THREADS) \
+    schedule(dynamic, 1) if (router_cfg->MAX_THREADS > 1 && numLayers > 1)
   for (auto i = 0; i < numLayers; i++) {
     guides.at(i) = boost::move(RTree<frGuide*>(allGuides.at(i)));
     allGuides.at(i).clear();
     allGuides.at(i).shrink_to_fit();
-    if (router_cfg->VERBOSE > 0) {
+  }
+  if (router_cfg->VERBOSE > 0) {
+    for (auto i = 0; i < numLayers; i++) {
       logger->info(DRT,
                    35,
                    "  Complete {} (guide).",
@@ -828,6 +840,8 @@ void frRegionQuery::Impl::initDRObj()
     }
   }
 
+#pragma omp parallel for num_threads(router_cfg->MAX_THREADS) \
+    schedule(dynamic, 1) if (router_cfg->MAX_THREADS > 1 && numLayers > 1)
   for (auto i = 0; i < numLayers; i++) {
     drObjs.at(i) = boost::move(RTree<frBlockObject*>(allShapes.at(i)));
     allShapes.at(i).clear();

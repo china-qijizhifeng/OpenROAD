@@ -93,16 +93,11 @@ class SparseGraph
   std::vector<int> pin_vertex_;
 };
 
-struct Solution
+struct SolutionNode
 {
-  Solution(CostT c, int v, const std::shared_ptr<Solution>& p)
-      : cost(c), vertex(v), prev(p)
-  {
-  }
-
-  const CostT cost;
-  const int vertex;
-  const std::shared_ptr<Solution> prev;
+  CostT cost;
+  int vertex;
+  int prev;
 };
 
 class MazeRoute
@@ -126,7 +121,8 @@ class MazeRoute
   SparseGraph graph_;
   utl::Logger* logger_;
 
-  std::vector<std::shared_ptr<Solution>> solutions_;
+  std::vector<SolutionNode> arena_;
+  std::vector<int> solutions_;
 };
 
 }  // namespace grt

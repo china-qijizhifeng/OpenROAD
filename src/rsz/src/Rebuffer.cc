@@ -670,19 +670,28 @@ bool Rebuffer::bufferSizeCanDriveLoad(const BufferSize& size,
                                       const BnetPtr& bnet,
                                       int extra_wire_length)
 {
-  double wire_res, wire_cap;
-  estimate_parasitics_->wireSignalRC(corner_, wire_res, wire_cap);
+  if (extra_wire_length == 0) {
+    const float load_cap = bnet->cap();
+    if (load_cap > size.margined_max_cap) {
+      return false;
+    }
+    const float load_slew = size.driver_resistance * load_cap;
+    return load_slew <= maxSlewMargined(bnet->maxLoadSlew());
+  }
 
-  const float segment_cap = resizer_->dbuToMeters(extra_wire_length) * wire_cap;
-  const float segment_res = resizer_->dbuToMeters(extra_wire_length) * wire_res;
+  const float length_m = resizer_->dbuToMeters(extra_wire_length);
+  const float segment_cap = length_m * wire_signal_cap_;
+  const float total_cap = bnet->cap() + segment_cap;
+  if (total_cap > size.margined_max_cap) {
+    return false;
+  }
+  const float segment_res = length_m * wire_signal_res_;
 
   const float load_slew
-      = size.driver_resistance * (bnet->cap() + segment_cap)
+      = size.driver_resistance * total_cap
         + segment_cap * segment_res * resizer_->slew_shape_factor_ / 2;
 
-  bool load_slew_satisfied = load_slew <= maxSlewMargined(bnet->maxLoadSlew());
-  bool max_cap_satisfied = (bnet->cap() + segment_cap) <= size.margined_max_cap;
-  return load_slew_satisfied && max_cap_satisfied;
+  return load_slew <= maxSlewMargined(bnet->maxLoadSlew());
 }
 
 int Rebuffer::wireLengthLimitImpliedByLoadSlew(sta::LibertyCell* cell)
@@ -2173,6 +2182,8 @@ void Rebuffer::init(const bool find_max_wire_length)
 void Rebuffer::initOnCorner(sta::Scene* corner)
 {
   corner_ = corner;
+  estimate_parasitics_->wireSignalRC(
+      corner_, wire_signal_res_, wire_signal_cap_);
   characterizeBuffers();
 }
 
@@ -2199,12 +2210,12 @@ float Rebuffer::findBufferLoadLimitImpliedByDriverSlew(sta::LibertyCell* cell)
   max_slew = maxSlewMargined(max_slew);
   float in_slew = maxSlewMargined(resizer_->maxInputSlew(inp, corner_));
 
+  sta::LoadPinIndexMap load_pin_index_map(network_);
   auto objective = [&](float load_cap) {
     sta::Slew slew = -sta::INF;
     for (sta::TimingArcSet* arc_set : cell->timingArcSets()) {
       if (!arc_set->role()->isTimingCheck()) {
         for (sta::TimingArc* arc : arc_set->arcs()) {
-          sta::LoadPinIndexMap load_pin_index_map(network_);
           sta::ArcDcalcResult dcalc_result
               = delayCalc()->gateDelay(nullptr,
                                        arc,

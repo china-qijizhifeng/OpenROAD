@@ -74,6 +74,8 @@ bool BonnRouteParams::set(const std::string& name, const double value)
     seed = static_cast<unsigned>(value);
   } else if (name == "repair_passes") {
     repair_passes = static_cast<int>(value);
+  } else if (name == "objective_polish_passes") {
+    objective_polish_passes = std::max(0, static_cast<int>(value));
   } else if (name == "pin_sets") {
     pin_sets = value != 0.0;
   } else if (name == "full_graph") {

@@ -950,6 +950,10 @@ void TritonRoute::dr(const bool dr_obj_initialized)
          .start_grid_workers_ahead
          = bonnroute_params_->cleanup_grid_workers_ahead,
          .reroutes_per_net = bonnroute_params_->cleanup_reroutes_per_net});
+  } else if (!distributed_) {
+    dr_->setInitialRoutingCleanup({.incremental_iterations = 2,
+                                   .check_only_workers = true,
+                                   .start_grid_workers_ahead = false});
   }
   if (router_cfg_->SINGLE_STEP_DR) {
     dr_->init();
@@ -1307,6 +1311,7 @@ int TritonRoute::main()
   const bool use_change_tracking = change_tracking_valid_ && !distributed_
                                    && !router_cfg_->DO_PA
                                    && !router_cfg_->SINGLE_STEP_DR;
+  const bool design_was_updated = getDesign()->getTopBlock() != nullptr;
   initDesign();
   bool has_routable_nets = false;
   bool has_grt_guides = false;
@@ -1417,16 +1422,16 @@ int TritonRoute::main()
   // arXiv:2111.06169 Sec. 5.2: a -bonnroute call on a design that already
   // carries routing routes the changed nets with BonnRoute against it;
   // FlexDR then only checks the changed regions and repairs markers.
-  bool has_routing = false;
-  if (run_bonnroute && bonnroute_params_->incremental
-      && !router_cfg_->SINGLE_STEP_DR) {
-    for (const auto& net : getDesign()->getTopBlock()->getNets()) {
-      if (net->hasInitialRouting()) {
-        has_routing = true;
-        break;
-      }
+  bool any_initial_routing = false;
+  for (const auto& net : getDesign()->getTopBlock()->getNets()) {
+    if (net->hasInitialRouting()) {
+      any_initial_routing = true;
+      break;
     }
   }
+  const bool has_routing = run_bonnroute && bonnroute_params_->incremental
+                           && !router_cfg_->SINGLE_STEP_DR
+                           && any_initial_routing;
   bonnroute_cleanup_ = false;
   bool track_assignment_after_bonnroute = false;
   if (has_routing) {
@@ -1454,7 +1459,9 @@ int TritonRoute::main()
         = run_bonnroute && bonnroute_params_->left_net_track_assignment
           && !bonnroute_params_->reservations;
     if (!track_assignment_after_bonnroute) {
-      ta();
+      ta(!run_bonnroute && any_initial_routing
+             ? TrackAssignmentNets::kIncrementalFallback
+             : TrackAssignmentNets::kAll);
     }
     if (run_bonnroute) {
       // The routing space stays for the incremental calls only where the
@@ -1488,7 +1495,7 @@ int TritonRoute::main()
       }
     }
   }
-  bool dr_obj_initialized = false;
+  bool dr_obj_initialized = design_was_updated && !run_bonnroute;
   if (track_assignment_after_bonnroute) {
     bool has_unrouted_with_guides = false;
     for (const auto& net : getDesign()->getTopBlock()->getNets()) {

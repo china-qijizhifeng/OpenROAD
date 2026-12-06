@@ -315,7 +315,13 @@ void FlexDRWorker::initNetObjs(
     }
   }
 
-  if (isFollowGuide()) {
+  const bool skip_guides_for_check_only
+      = check_only_without_reroutable_nets_
+        && getRipupMode() == RipUpMode::INCR
+        && std::ranges::all_of(nets, [](const frNet* net) {
+             return net->hasInitialRouting();
+           });
+  if (isFollowGuide() && !skip_guides_for_check_only) {
     frRegionQuery::Objects<frNet> origGuides;
     for (auto lNum = getTech()->getBottomLayerNum();
          lNum <= getTech()->getTopLayerNum();
@@ -1624,6 +1630,36 @@ void FlexDRWorker::initNets(const frDesign* design)
   auto& netExtObjs = objects->ext_objs;
   auto& netOrigGuides = objects->orig_guides;
   auto& netGuides = objects->guides;
+  const bool fast_check_only
+      = check_only_without_reroutable_nets_
+        && getRipupMode() == RipUpMode::INCR
+        && std::ranges::all_of(nets, [](const frNet* net) {
+             return net->hasInitialRouting();
+           });
+  if (fast_check_only) {
+    const auto& box = getRouteBox();
+    for (auto& net : nets) {
+      auto dNet = std::make_unique<drNet>(net, router_cfg_);
+      for (auto& obj : netExtObjs[net]) {
+        dNet->addRoute(std::move(obj), true);
+      }
+      for (auto& obj : netRouteObjs[net]) {
+        bool is_ext = false;
+        if (obj->typeId() == drcPathSeg) {
+          auto* ps = static_cast<drPathSeg*>(obj.get());
+          const auto [bp, ep] = ps->getPoints();
+          is_ext = !(box.intersects(bp) && box.intersects(ep));
+        }
+        dNet->addRoute(std::move(obj), is_ext);
+      }
+      dNet->setId(nets_.size());
+      initNet_addNet(std::move(dNet));
+      if (net->hasNDR()) {
+        ndrs_.emplace_back(net->getNondefaultRule());
+      }
+    }
+    return;
+  }
   if (isInitDR()) {
     initNets_initDR(
         design, nets, netRouteObjs, netExtObjs, netOrigGuides, netGuides);
@@ -3173,6 +3209,9 @@ void FlexDRWorker::initMazeCost_planarTerm(const frDesign* design)
 
 void FlexDRWorker::initMazeCost_connFig()
 {
+  // gcWorker_->init(design) just ingested every drNet's ExtConnFigs and
+  // RouteConnFigs and STR-packed the GC R-trees; do not tear down and rebuild
+  // gcNets here.
   for (auto& [fr_net, nets] : owner2nets_) {
     for (auto& net : nets) {
       for (auto& connFig : net->getExtConnFigs()) {
@@ -3181,8 +3220,6 @@ void FlexDRWorker::initMazeCost_connFig()
       for (auto& connFig : net->getRouteConnFigs()) {
         addPathCost(connFig.get(), false, true);
       }
-      gcWorker_->updateDRNet(net);
-      gcWorker_->updateGCWorker();
     }
     modEolCosts_poly(gcWorker_->getNet(fr_net), ModCostType::addRouteShape);
   }
