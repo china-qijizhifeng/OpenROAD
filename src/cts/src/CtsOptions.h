@@ -17,6 +17,7 @@
 
 #include "CtsObserver.h"
 #include "Util.h"
+#include "cts/SinkSkewSchedule.h"
 #include "odb/PtrSetMap.h"
 #include "odb/db.h"
 #include "odb/dbBlockCallBackObj.h"
@@ -331,6 +332,8 @@ class CtsOptions : public odb::dbBlockCallBackObj
 
   bool applyUsefulSkew() const { return usefulSkew_; }
   void setUsefulSkew(bool value) { usefulSkew_ = value; }
+  const SinkSkewSchedule& skewSchedule() const { return skewSchedule_; }
+  SinkSkewSchedule& mutableSkewSchedule() { return skewSchedule_; }
 
   // NDR strategies
   void setApplyNDR(NdrStrategy strategy) { ndrStrategy_ = strategy; }
@@ -428,6 +431,7 @@ class CtsOptions : public odb::dbBlockCallBackObj
   double sinkBufferMaxCapDerate_ = sinkBufferMaxCapDerateDefault_;
   bool dummyLoad_ = true;
   bool usefulSkew_ = false;
+  SinkSkewSchedule skewSchedule_;
   float delayBufferDerate_ = 1.0;  // no derate
   std::string ctsLibrary_;
   MasterCount buffer_count_;

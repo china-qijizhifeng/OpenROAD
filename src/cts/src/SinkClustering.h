@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cmath>
 #include <limits>
 #include <map>
 #include <string>
@@ -39,6 +40,10 @@ class SinkClustering
 
   void addPoint(double x, double y) { points_.emplace_back(x, y); }
   void addCap(float cap) { pointsCap_.emplace_back(cap); }
+  void addTargetLatency(double target_seconds)
+  {
+    pointsTargetLatency_.emplace_back(target_seconds);
+  }
   void run(unsigned groupSize,
            float maxDiameter,
            int scaleFactor,
@@ -85,7 +90,15 @@ class SinkClustering
                   unsigned idxB,
                   const Point<double>& b) const
   {
-    return a.computeDist(b) + pointsInsDelay_[idxA] + pointsInsDelay_[idxB];
+    double cost
+        = a.computeDist(b) + pointsInsDelay_[idxA] + pointsInsDelay_[idxB];
+    if (skew_cluster_weight_ > 0.0 && idxA < pointsTargetLatency_.size()
+        && idxB < pointsTargetLatency_.size()) {
+      cost += skew_cluster_weight_
+              * std::abs(pointsTargetLatency_[idxA]
+                         - pointsTargetLatency_[idxB]);
+    }
+    return cost;
   }
 
   bool isLimitExceeded(unsigned size,
@@ -104,6 +117,7 @@ class SinkClustering
   // HTree_->getSinkInsertionDelay(points_[idx])). Used to avoid a hash-map
   // lookup per distance evaluation in the matching inner loops.
   std::vector<double> pointsInsDelay_;
+  std::vector<double> pointsTargetLatency_;
   std::vector<std::pair<double, unsigned>> thetaIndexVector_;
   std::vector<Matching> matchings_;
   std::map<unsigned, std::vector<Point<double>>> sinkClusters_;
@@ -116,6 +130,7 @@ class SinkClustering
   int scaleFactor_;
   static constexpr double kMaxCapFactor = 10;
   HTreeBuilder* HTree_;
+  double skew_cluster_weight_ = 0.0;
   bool firstRun_ = true;
   double xSpan_ = 0.0;
   double ySpan_ = 0.0;

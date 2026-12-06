@@ -75,6 +75,12 @@ class TritonCTS
   std::string getRootBufferToString();
   void resetRootBuffer() { rootBuffers_.clear(); }
   void setSinkBuffer(const char* buffers);
+  // Concurrent Clock & Data (CCD): register per-sink useful-skew target
+  // latencies (seconds) and spatial-vs-skew clustering weight alpha (0 disables
+  // skew-aware clustering to keep legacy zero-skew CTS bit-exact).
+  void setSinkTargetLatency(const odb::dbInst* inst, double target_seconds);
+  void setSkewClusterWeight(double alpha);
+  void clearSinkTargetLatencies();
 
  private:
   std::string selectRootBuffer(std::vector<std::string>& buffers);

@@ -13,6 +13,22 @@ package(
 )
 
 cc_library(
+    name = "skew_schedule",
+    srcs = [
+        "src/SinkSkewSchedule.cpp",
+    ],
+    hdrs = [
+        "include/cts/SinkSkewSchedule.h",
+    ],
+    includes = [
+        "include",
+    ],
+    deps = [
+        "//src/odb/src/db",
+    ],
+)
+
+cc_library(
     name = "cts_impl",
     srcs = [
         "src/Clock.cpp",
@@ -47,6 +63,7 @@ cc_library(
     ],
     visibility = ["//src/cts:__subpackages__"],
     deps = [
+        ":skew_schedule",
         "//src/dbSta",
         "//src/dbSta:dbNetwork",
         "//src/est",
@@ -66,6 +83,7 @@ cc_library(
 cc_library(
     name = "cts",
     hdrs = [
+        "include/cts/SinkSkewSchedule.h",
         "include/cts/TritonCTS.h",
         "src/CtsOptions.h",
     ],
@@ -74,6 +92,7 @@ cc_library(
     ],
     deps = [
         ":cts_impl",
+        ":skew_schedule",
         "//src/odb/src/db",
         "//src/utl",
     ],
