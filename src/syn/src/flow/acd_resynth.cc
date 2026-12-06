@@ -261,7 +261,8 @@ void Resynthesis::resynthesize(const int max_leaves,
                                const bool exclude_buffers,
                                const bool allow_lateral,
                                const float timing_opt_effort,
-                               const bool apply)
+                               const bool apply,
+                               const int max_heads)
 {
   stats_ = Stats();
   init();
@@ -282,6 +283,7 @@ void Resynthesis::resynthesize(const int max_leaves,
   exclude_buffers_ = exclude_buffers;
   allow_lateral_ = allow_lateral;
   timing_opt_effort_ = timing_opt_effort;
+  max_heads_ = max_heads;
   substitutions_.clear();
 
   odb::dbBlock* block = db_network_->block();
@@ -292,17 +294,34 @@ void Resynthesis::resynthesize(const int max_leaves,
 
   // Take the heads up front: once evaluateCut starts editing the netlist it
   // is no longer sound to walk the instance list as we go.
-  std::vector<const sta::Pin*> heads;
+  std::vector<std::pair<float, const sta::Pin*>> scored_heads;
   for (odb::dbInst* inst : block->getInsts()) {
     for (odb::dbITerm* pin : inst->getITerms()) {
       if (isSignalOutput(pin)) {
         sta::Pin* sta_pin = db_network_->dbToSta(pin);
-        if (sta_->slack(graph_->pinDrvrVertex(sta_pin), sta::MinMax::max())
-            < 0) {
-          heads.push_back(sta_pin);
+        const float slk = sta::delayAsFloat(
+            sta_->slack(graph_->pinDrvrVertex(sta_pin), sta::MinMax::max()));
+        if (slk < 0.0f) {
+          scored_heads.emplace_back(slk, sta_pin);
         }
       }
     }
+  }
+  if (max_heads_ > 0 && static_cast<int>(scored_heads.size()) > max_heads_) {
+    std::sort(scored_heads.begin(),
+              scored_heads.end(),
+              [this](const auto& a, const auto& b) {
+                if (a.first != b.first) {
+                  return a.first < b.first;
+                }
+                return db_network_->id(a.second) < db_network_->id(b.second);
+              });
+    scored_heads.resize(static_cast<size_t>(max_heads_));
+  }
+  std::vector<const sta::Pin*> heads;
+  heads.reserve(scored_heads.size());
+  for (const auto& [slk, sp] : scored_heads) {
+    heads.push_back(sp);
   }
 
   debugPrint(logger_,
@@ -1461,6 +1480,14 @@ void Resynthesis::flushPendingCuts()
 
     if (res.cand_slack <= task.orig_slack + epsilon_) {
       continue;
+    }
+    if (max_heads_ > 0) {
+      const double orig_area = networkArea(task.orig_net);
+      const double cand_area = networkArea(res.cand);
+      if (orig_area > 0.0 && cand_area > orig_area * 1.35
+          && (res.cand_slack - task.orig_slack) < 3.0f * epsilon_) {
+        continue;
+      }
     }
 
     const float gain = res.cand_slack - task.orig_slack;

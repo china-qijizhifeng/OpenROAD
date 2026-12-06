@@ -250,6 +250,9 @@ class EstimateParasitics : public sta::dbStaState, public ParasiticsService
   void ensureWireParasitic(const sta::Pin* drvr_pin, const sta::Net* net);
   void highlightSteiner(const sta::Pin* drvr);
   double calibrateParasitics(int corner_idx = 0);
+  void setCalibratedRcScale(double c_scale, double r_scale = 1.0);
+  double calibratedCapScale() const { return calibrated_c_scale_; }
+  double calibratedResScale() const { return calibrated_r_scale_; }
 
   sta::dbNetwork* getDbNetwork() { return db_network_; }
   odb::dbBlock* getBlock() { return block_; }
@@ -375,6 +378,8 @@ class EstimateParasitics : public sta::dbStaState, public ParasiticsService
 
   ParasiticsSrc parasitics_src_ = ParasiticsSrc::kNone;
   bool spef_read_ = false;
+  double calibrated_c_scale_ = 1.0;
+  double calibrated_r_scale_ = 1.0;
 
   std::unordered_set<const sta::Net*, NetHash> parasitics_invalid_;
 

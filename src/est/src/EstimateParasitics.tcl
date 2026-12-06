@@ -536,3 +536,17 @@ proc add_wire_rc_layers { techs clk signal layer } {
 
 # namespace
 }
+
+sta::define_cmd_args "set_rc_calibration_scale" {[-cap_scale c] [-res_scale r] [-reset]}
+
+proc set_rc_calibration_scale { args } {
+  sta::parse_key_args "set_rc_calibration_scale" args  keys {-cap_scale -res_scale} flags {-reset}
+  set c_scale 1.0
+  set r_scale 1.0
+  if { ![info exists flags(-reset)] } {
+    if { [info exists keys(-cap_scale)] } { set c_scale $keys(-cap_scale) }
+    if { [info exists keys(-res_scale)] } { set r_scale $keys(-res_scale) }
+  }
+  sta::check_argc_eq0 "set_rc_calibration_scale" $args
+  est::set_rc_calibration_scale_cmd $c_scale $r_scale
+}

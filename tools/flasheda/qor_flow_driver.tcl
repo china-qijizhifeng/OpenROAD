@@ -175,7 +175,7 @@ if { $enable_m2 } {
     if { $enable_m4 && [info commands syn::physical_remap] ne "" } {
       if { [sta::worst_slack -max] < 0.0 } {
         stage_run "prects_physical_remap" {
-          syn::physical_remap -max_leaves 4 -max_cells 6 -apply
+          syn::physical_remap -top_k_cones 180 -max_leaves 4 -max_cells 6 -apply
           detailed_placement
           estimate_parasitics -placement
           repair_design -slew_margin $slew_margin -cap_margin $cap_margin
@@ -270,6 +270,31 @@ if { $enable_m4 } {
       run_track_assignment
     }
   }
+  stage_run "postgrt_timing_opt" {
+    set rc_c_scale [expr {$platform eq "asap7" ? 1.05 : 1.22}]
+    if { [info commands set_rc_calibration_scale] ne "" } {
+      set_rc_calibration_scale -cap_scale $rc_c_scale -res_scale 1.0
+    }
+    estimate_parasitics -global_routing
+    set clk_period [get_property [lindex [all_clocks] 0] period]
+    set grt_setup_gb [expr {$clk_period * 0.015}]
+    set grt_hold_gb  [expr {$clk_period * 0.005}]
+    if { [sta::worst_slack -max] < $grt_setup_gb || [sta::worst_slack -min] < $grt_hold_gb } {
+      global_route -start_incremental
+      if { [sta::worst_slack -max] < $grt_setup_gb } {
+        repair_timing -setup -setup_margin $grt_setup_gb -phases "LEGACY FUSION LAST_GASP" -max_passes 4
+      }
+      if { [sta::worst_slack -min] < $grt_hold_gb } {
+        repair_timing -hold -hold_margin $grt_hold_gb
+      }
+      detailed_placement
+      pin_access
+      global_route -end_incremental
+    }
+    if { [info commands set_rc_calibration_scale] ne "" } {
+      set_rc_calibration_scale -reset
+    }
+  }
 }
 
 stage_run "ant_grt" {
@@ -334,11 +359,9 @@ if { $enable_m4 && $rcx_rules_file ne "" } {
     set wns_max [sta::worst_slack -max]
     set wns_min [sta::worst_slack -min]
     if { $wns_max < 0.0 || $wns_min < 0.0 } {
-      set eco_changed 0
       if { [info commands post_route_co_eco] ne "" } {
-        set eco_changed [post_route_co_eco -max_rounds 2]
+        post_route_co_eco -max_rounds 2
       }
-      # Footprint-compatible in-place Co-ECO preserves exact cell geometry and routed wires.
     }
   }
 }

@@ -514,25 +514,22 @@ proc repair_area { args } {
   return [rsz::repair_area_cmd $slack_margin $max_passes $match_fp $verbose]
 }
 
-sta::define_cmd_args "post_route_co_eco" { \
-  [-max_rounds rounds] \
-  [-setup_margin sec] \
-  [-hold_margin sec] \
-  [-verbose] }
+sta::define_cmd_args "post_route_co_eco" {   [-max_rounds rounds]   [-setup_margin sec]   [-hold_margin sec]   [-max_patches count]   [-allow_reroute]   [-verbose] }
 
 proc post_route_co_eco { args } {
-  sta::parse_key_args "post_route_co_eco" args \
-    keys {-max_rounds -setup_margin -hold_margin} \
-    flags {-verbose}
+  sta::parse_key_args "post_route_co_eco" args     keys {-max_rounds -setup_margin -hold_margin -max_patches}     flags {-allow_reroute -verbose}
   set max_rounds 2
   if { [info exists keys(-max_rounds)] } { set max_rounds $keys(-max_rounds) }
   set setup_margin 0.0
   if { [info exists keys(-setup_margin)] } { set setup_margin $keys(-setup_margin) }
   set hold_margin 50e-12
   if { [info exists keys(-hold_margin)] } { set hold_margin $keys(-hold_margin) }
+  set max_patches 24
+  if { [info exists keys(-max_patches)] } { set max_patches $keys(-max_patches) }
+  set allow_reroute [info exists flags(-allow_reroute)]
   set verbose [info exists flags(-verbose)]
   sta::check_argc_eq0 "post_route_co_eco" $args
-  return [rsz::post_route_co_eco_cmd $max_rounds $setup_margin $hold_margin $verbose]
+  return [rsz::post_route_co_eco_cmd $max_rounds $setup_margin $hold_margin $allow_reroute $max_patches $verbose]
 }
 
 sta::define_cmd_args "fusion_pareto_explore" { [-branches n] [-verbose] }

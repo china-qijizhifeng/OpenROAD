@@ -318,8 +318,8 @@ void EstimateParasitics::layerRC(odb::dbTechLayer* layer,
   if (static_cast<size_t>(layer_num) < layer_res_.size()) {
     const auto& res_v = layer_res_[layer_num];
     const auto& cap_v = layer_cap_[layer_num];
-    res = corner_idx < res_v.size() ? res_v[corner_idx] : 0.0;
-    cap = corner_idx < cap_v.size() ? cap_v[corner_idx] : 0.0;
+    res = (corner_idx < res_v.size() ? res_v[corner_idx] : 0.0) * calibrated_r_scale_;
+    cap = (corner_idx < cap_v.size() ? cap_v[corner_idx] : 0.0) * calibrated_c_scale_;
   } else {
     res = 0.0;
     cap = 0.0;
@@ -412,8 +412,8 @@ double EstimateParasitics::wireSignalResistance(const sta::Scene* scene) const
   if (signal_res.empty()) {
     return 0.0;
   }
-  return (signal_res[scene->index()].h_res + signal_res[scene->index()].v_res)
-         / 2;
+  return ((signal_res[scene->index()].h_res + signal_res[scene->index()].v_res)
+          / 2) * calibrated_r_scale_;
 }
 
 double EstimateParasitics::wireSignalHResistance(const sta::Scene* scene) const
@@ -422,7 +422,7 @@ double EstimateParasitics::wireSignalHResistance(const sta::Scene* scene) const
   if (signal_res.empty()) {
     return 0.0;
   }
-  return signal_res[scene->index()].h_res;
+  return signal_res[scene->index()].h_res * calibrated_r_scale_;
 }
 
 double EstimateParasitics::wireSignalVResistance(const sta::Scene* scene) const
@@ -431,7 +431,7 @@ double EstimateParasitics::wireSignalVResistance(const sta::Scene* scene) const
   if (signal_res.empty()) {
     return 0.0;
   }
-  return signal_res[scene->index()].v_res;
+  return signal_res[scene->index()].v_res * calibrated_r_scale_;
 }
 
 double EstimateParasitics::wireSignalCapacitance(const sta::Scene* scene) const
@@ -440,8 +440,8 @@ double EstimateParasitics::wireSignalCapacitance(const sta::Scene* scene) const
   if (signal_cap.empty()) {
     return 0.0;
   }
-  return (signal_cap[scene->index()].h_cap + signal_cap[scene->index()].v_cap)
-         / 2;
+  return ((signal_cap[scene->index()].h_cap + signal_cap[scene->index()].v_cap)
+          / 2) * calibrated_c_scale_;
 }
 
 double EstimateParasitics::wireSignalHCapacitance(const sta::Scene* scene) const
@@ -450,7 +450,7 @@ double EstimateParasitics::wireSignalHCapacitance(const sta::Scene* scene) const
   if (signal_cap.empty()) {
     return 0.0;
   }
-  return signal_cap[scene->index()].h_cap;
+  return signal_cap[scene->index()].h_cap * calibrated_c_scale_;
 }
 
 double EstimateParasitics::wireSignalVCapacitance(const sta::Scene* scene) const
@@ -459,7 +459,7 @@ double EstimateParasitics::wireSignalVCapacitance(const sta::Scene* scene) const
   if (signal_cap.empty()) {
     return 0.0;
   }
-  return signal_cap[scene->index()].v_cap;
+  return signal_cap[scene->index()].v_cap * calibrated_c_scale_;
 }
 
 void EstimateParasitics::wireSignalRC(const sta::Scene* scene,
@@ -2432,6 +2432,12 @@ IncrementalParasiticsGuard::~IncrementalParasiticsGuard()
 }
 
 
+void EstimateParasitics::setCalibratedRcScale(double c_scale, double r_scale)
+{
+  calibrated_c_scale_ = std::clamp(c_scale, 0.5, 2.5);
+  calibrated_r_scale_ = std::clamp(r_scale, 0.5, 2.5);
+}
+
 double EstimateParasitics::calibrateParasitics(int corner_idx)
 {
   if (block_ == nullptr) {
@@ -2443,7 +2449,7 @@ double EstimateParasitics::calibrateParasitics(int corner_idx)
   const double dbu_to_m
       = 1.0 / (static_cast<double>(block_->getDbUnitsPerMicron()) * 1e6);
 
-  double unit_cap = wireSignalCapacitance(sta_->cmdScene());
+  double unit_cap = wireSignalCapacitance(sta_->cmdScene()) / std::max(1e-6, calibrated_c_scale_);
   if (unit_cap <= 0.0) {
     unit_cap = 1.5e-10;
   }

@@ -476,11 +476,11 @@ repair_area_cmd(double slack_margin_fraction, int max_passes, bool match_cell_fo
   return resizer->repairArea(slack_margin_fraction, max_passes, match_cell_footprint, verbose);
 }
 
-bool
-post_route_co_eco_cmd(int max_rounds, double setup_margin, double hold_margin, bool verbose)
+int
+post_route_co_eco_cmd(int max_rounds, double setup_margin, double hold_margin, bool allow_reroute, int max_patches, bool verbose)
 {
   ensureLinked();
-  return getResizer()->postRouteCoEco(max_rounds, setup_margin, hold_margin, verbose);
+  return getResizer()->postRouteCoEco(max_rounds, setup_margin, hold_margin, allow_reroute, max_patches, verbose);
 }
 
 bool

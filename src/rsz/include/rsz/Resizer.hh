@@ -426,10 +426,12 @@ class Resizer : public sta::dbStaState, public sta::dbNetworkObserver
                   bool match_cell_footprint,
                   bool verbose,
                   bool allow_unbuffer = true);
-  bool postRouteCoEco(int max_rounds,
-                      double setup_margin,
-                      double hold_margin,
-                      bool verbose);
+  int postRouteCoEco(int max_rounds,
+                     double setup_margin,
+                     double hold_margin,
+                     bool allow_reroute = false,
+                     int max_patches = 24,
+                     bool verbose = false);
   bool runFusionParetoExplore(int max_branches, bool verbose);
 
   ////////////////////////////////////////////////////////////////
