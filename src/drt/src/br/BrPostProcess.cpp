@@ -69,11 +69,188 @@ int64_t BonnRouteDRImpl::collapseBridges()
           return s.intersects(t);
         };
   const bool update_fast_grid = record_fixed_ || incremental_active_;
-  int64_t collapsed = 0;
-  for (NetData& net : nets_) {
+  // Parallel read-only pre-screen: nets whose bridge candidates are all
+  // structurally blocked, on pins, or blocked by fixed shapes (kNotRemovable)
+  // can never collapse a bridge even after other nets collapse theirs.
+  const size_t num_nets = nets_.size();
+  std::vector<uint8_t> may_collapse(num_nets, 0);
+  const int threads = std::max(1, static_cast<int>(workers_.size()));
+  std::vector<BridgeStats> thread_bridge_stats(threads);
+  std::vector<BridgeStats> thread_lower_stats(threads);
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 64)
+  for (size_t ni = 0; ni < num_nets; ni++) {
+    const NetData& net = nets_[ni];
     if (!net.routed || net.vias.size() < 2) {
       continue;
     }
+    BridgeStats local_upper;
+    BridgeStats local_lower;
+    bool possible = false;
+    for (size_t ia = 0; ia < net.vias.size() && !possible; ia++) {
+      for (size_t ib = ia + 1; ib < net.vias.size() && !possible; ib++) {
+        const OutVia va = net.vias[ia];
+        const OutVia vb = net.vias[ib];
+        const frLayerNum lower = va.def->getLayer1Num();
+        const frLayerNum upper = va.def->getLayer2Num();
+        if (vb.def->getLayer1Num() != lower || vb.def->getLayer2Num() != upper
+            || va.point == vb.point
+            || (va.point.x() != vb.point.x()
+                && va.point.y() != vb.point.y())) {
+          continue;
+        }
+        for (int mode = 0; mode < 2 && !possible; mode++) {
+          if (mode == 1 && !params_.collapse_lower_bridges) {
+            continue;
+          }
+          const frLayerNum span = mode == 0 ? upper : lower;
+          const frLayerNum jogl = mode == 0 ? lower : upper;
+          BridgeStats& stats = mode == 0 ? local_upper : local_lower;
+          const int zl = jogl >= 0 && jogl < static_cast<int>(z_of_fr_.size())
+                             ? z_of_fr_[jogl]
+                             : -1;
+          if (zl < 0 || onTracksOnly(jogl)) {
+            continue;
+          }
+          if (mode == 0 && zl < static_cast<int>(net.layer_wire_penalty.size())
+              && net.layer_wire_penalty[zl] > 0) {
+            continue;
+          }
+          const odb::Point A = va.point;
+          const odb::Point B = vb.point;
+          int bridge = -1;
+          int other_wires = 0;
+          int patches = 0;
+          for (size_t k = 0; k < net.wires.size(); k++) {
+            const OutWire& w = net.wires[k];
+            if (w.layer != span || !segments_touch(w, A, B)) {
+              continue;
+            }
+            const bool same = !w.patch
+                              && ((w.begin == A && w.end == B)
+                                  || (w.begin == B && w.end == A));
+            if (same && bridge < 0) {
+              bridge = static_cast<int>(k);
+            } else if (w.patch) {
+              patches++;
+            } else {
+              other_wires++;
+            }
+          }
+          if (bridge < 0) {
+            continue;
+          }
+          stats.candidates++;
+          if (other_wires > 0 || patches > 0) {
+            (patches > 0 && other_wires == 0 ? stats.patch
+                                             : stats.other_wire)++;
+            continue;
+          }
+          bool clean = true;
+          for (size_t k = 0; k < net.vias.size() && clean; k++) {
+            if (k == ia || k == ib) {
+              continue;
+            }
+            const OutVia& v = net.vias[k];
+            if ((v.def->getLayer1Num() == span
+                 || v.def->getLayer2Num() == span)
+                && on_segment(v.point, A, B)) {
+              clean = false;
+            }
+          }
+          for (const auto& [layer, p] : net.pin_points) {
+            if (layer == span && on_segment(p, A, B)) {
+              clean = false;
+            }
+          }
+          if (!clean) {
+            stats.other_via_or_pin++;
+            continue;
+          }
+          bool on_pin = false;
+          for (const odb::Point& p : {A, B}) {
+            for (const frLayerNum layer : {lower, upper}) {
+              forEachNetPinAt(design_->getRegionQuery(),
+                              net.net,
+                              layer,
+                              p,
+                              [&](const frBlockObject*, const odb::Rect&) {
+                                on_pin = true;
+                              });
+            }
+          }
+          if (on_pin) {
+            stats.pin_contact++;
+            continue;
+          }
+          const OutWire jog{jogl, A, B, false, net.wire_type};
+          const RShape jog_shape = wireShape(jog);
+          const int g = gridLayer(jogl);
+          if (g >= 0) {
+            const br::Rect jog_rect = brRect(jog_shape.rect);
+            const br::RipupLevel level = checker_.shapeLevel(
+                g, jog_rect, shapeClass(jog_shape, g), 3, net.id);
+            if (level == br::kNotRemovable) {
+              stats.illegal++;
+              stats.illegal_fixed++;
+              continue;
+            }
+            if (level == br::kLegal) {
+              const int above = projectionLayer(g);
+              if (above >= 0) {
+                RShape projection = jog_shape;
+                projection.role = br::ShapeRole::kCutProjection;
+                const br::RipupLevel proj_level = checker_.shapeLevel(
+                    above, jog_rect, shapeClass(projection, above), 3, net.id);
+                if (proj_level == br::kNotRemovable) {
+                  stats.illegal++;
+                  stats.illegal_routed++;
+                  continue;
+                }
+              }
+            }
+          }
+          possible = true;
+        }
+      }
+    }
+    if (possible) {
+      may_collapse[ni] = 1;
+    } else {
+      const int tid = omp_get_thread_num();
+      auto add_stats = [](BridgeStats& dst, const BridgeStats& src) {
+        dst.candidates += src.candidates;
+        dst.other_wire += src.other_wire;
+        dst.patch += src.patch;
+        dst.other_via_or_pin += src.other_via_or_pin;
+        dst.pin_contact += src.pin_contact;
+        dst.illegal += src.illegal;
+        dst.illegal_fixed += src.illegal_fixed;
+        dst.illegal_routed += src.illegal_routed;
+      };
+      add_stats(thread_bridge_stats[tid], local_upper);
+      add_stats(thread_lower_stats[tid], local_lower);
+    }
+  }
+  for (int t = 0; t < threads; t++) {
+    auto add_stats = [](BridgeStats& dst, const BridgeStats& src) {
+      dst.candidates += src.candidates;
+      dst.other_wire += src.other_wire;
+      dst.patch += src.patch;
+      dst.other_via_or_pin += src.other_via_or_pin;
+      dst.pin_contact += src.pin_contact;
+      dst.illegal += src.illegal;
+      dst.illegal_fixed += src.illegal_fixed;
+      dst.illegal_routed += src.illegal_routed;
+    };
+    add_stats(bridge_stats_, thread_bridge_stats[t]);
+    add_stats(lower_bridge_stats_, thread_lower_stats[t]);
+  }
+  int64_t collapsed = 0;
+  for (size_t ni = 0; ni < num_nets; ni++) {
+    if (!may_collapse[ni]) {
+      continue;
+    }
+    NetData& net = nets_[ni];
     bool changed = true;
     while (changed) {
       changed = false;

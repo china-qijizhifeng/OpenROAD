@@ -508,7 +508,7 @@ struct BonnRouteDRParams
   // overshooting segments. Iteration 0 then checks the geometry FlexDR keeps;
   // the Recheck markers of this check are dropped, since iteration 0 checks
   // every tile.
-  bool cleanup_normalize_initial_routing = false;
+  bool cleanup_normalize_initial_routing = true;
   // In FlexDR's marker-driven grid iterations (iteration 3 on), workers of
   // later checkerboard batches start ahead of their batch on idle threads;
   // a worker's result is kept when it read the design state its batch starts

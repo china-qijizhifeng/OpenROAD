@@ -327,10 +327,10 @@ class BonnRouteGlobal
   };
   struct GoalTarget
   {
-    int l;
-    int x;
-    int y;
-    int64_t vertex;  // global (layer, x, y) index for the landmarks
+    int16_t l;
+    int16_t pad;
+    int32_t x;
+    int32_t y;
   };
   // Lower bound h of one oracle call (see goalBound()).
   struct GoalContext

@@ -385,6 +385,16 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
   const double obj = objectiveWeight();
   const bool net_extra = netUsesSpace(state);
   const bool extra = net_extra && !objective_only;
+  double ndr_costs[32];
+  std::vector<double> ndr_costs_vec;
+  double* ndr_cost = ndr_costs;
+  if (num_layers > 32) {
+    ndr_costs_vec.resize(num_layers);
+    ndr_cost = ndr_costs_vec.data();
+  }
+  for (int layer = 0; layer < num_layers; layer++) {
+    ndr_cost[layer] = net->getNdrCost(layer);
+  }
   double last_connection_cost = 0.0;
   auto& added = scratch.added;
   while (!heap_empty() && remaining > 0) {
@@ -477,7 +487,7 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
       continue;
     }
     if (l >= range.min_layer && l <= range.max_layer) {
-      const double factor = net->getNdrCost(l);
+      const double factor = ndr_cost[l];
       auto wire = [&](int ex, int ey) {
         if (objective_only) {
           return wireObjective(l, ex, ey);
@@ -512,8 +522,8 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
         // column already came up into l.
         const PadKind kind_l
             = (s == 1 && l > 0) ? PadKind::kColumnFromBelow : PadKind::kLower;
-        const double factor_l = net->getNdrCost(l);
-        const double factor_up = net->getNdrCost(l + 1);
+        const double factor_l = ndr_cost[l];
+        const double factor_up = ndr_cost[l + 1];
         c = obj * params_.via_weight
             + padCostQuotient(l, x, y, padQuotient(l, kind_l, x, y), factor_l)
             + padCostQuotient(l + 1,
@@ -529,8 +539,8 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
       if (!objective_only) {
         const PadKind kind_l
             = (s == 2) ? PadKind::kColumnFromAbove : PadKind::kUpper;
-        const double factor_l = net->getNdrCost(l);
-        const double factor_down = net->getNdrCost(l - 1);
+        const double factor_l = ndr_cost[l];
+        const double factor_down = ndr_cost[l - 1];
         c = obj * params_.via_weight
             + padCostQuotient(l, x, y, padQuotient(l, kind_l, x, y), factor_l)
             + padCostQuotient(l - 1,
@@ -792,10 +802,7 @@ void BonnRouteGlobal::setGoalTargets(GoalContext& goal,
     for (const auto& c : state.terminals[t].cells) {
       if (c[0] < num_layers) {
         goal.targets.push_back(
-            {c[0],
-             c[1],
-             c[2],
-             static_cast<int64_t>(edgeIndex(c[0], c[1], c[2]))});
+            {static_cast<int16_t>(c[0]), 0, c[1], c[2]});
       }
     }
   }
@@ -807,8 +814,8 @@ void BonnRouteGlobal::setGoalTargets(GoalContext& goal,
     goal.hx = std::max(goal.hx, t.x);
     goal.ly = std::min(goal.ly, t.y);
     goal.hy = std::max(goal.hy, t.y);
-    goal.ll = std::min(goal.ll, t.l);
-    goal.hl = std::max(goal.hl, t.l);
+    goal.ll = std::min(goal.ll, static_cast<int>(t.l));
+    goal.hl = std::max(goal.hl, static_cast<int>(t.l));
   }
   if (goal.alt != nullptr) {
     const int K = params_.landmarks;
@@ -816,7 +823,8 @@ void BonnRouteGlobal::setGoalTargets(GoalContext& goal,
       float lo = std::numeric_limits<float>::infinity();
       float hi = -std::numeric_limits<float>::infinity();
       for (const GoalTarget& t : goal.targets) {
-        const float d = goal.alt[t.vertex * K + k];
+        const int64_t vertex = static_cast<int64_t>(edgeIndex(t.l, t.x, t.y));
+        const float d = goal.alt[vertex * K + k];
         lo = std::min(lo, d);
         hi = std::max(hi, d);
       }
@@ -832,20 +840,36 @@ double BonnRouteGlobal::goalBound(const GoalContext& goal,
                                   const int x,
                                   const int y) const
 {
-  if (goal.targets.empty()) {
+  const size_t n_targets = goal.targets.size();
+  if (n_targets == 0) {
     return 0.0;
   }
   const int L = num_layers_;
+  const int stride = L * L;
+  const uint8_t* const vs0 = goal.via_steps + l * L;
   if (goal.alt == nullptr) {
     // Without landmarks only the full l1 bound is used.
     if (goal.exact) {
-      double full = std::numeric_limits<double>::infinity();
-      for (const GoalTarget& t : goal.targets) {
+      const GoalTarget* const ts = goal.targets.data();
+      if (n_targets == 1) {
+        const GoalTarget& t = ts[0];
         const int dx = std::abs(x - t.x);
         const int dy = std::abs(y - t.y);
         const int mask = (dx != 0 ? 1 : 0) | (dy != 0 ? 2 : 0);
-        const int vias = goal.via_steps[(mask * L + l) * L + t.l];
-        full = std::min(full, goal.cx * dx + goal.cy * dy + goal.cv * vias);
+        const int vias = vs0[mask * stride + t.l];
+        return goal.cx * dx + goal.cy * dy + goal.cv * vias;
+      }
+      const double cx = goal.cx;
+      const double cy = goal.cy;
+      const double cv = goal.cv;
+      double full = std::numeric_limits<double>::infinity();
+      for (size_t i = 0; i < n_targets; ++i) {
+        const GoalTarget& t = ts[i];
+        const int dx = std::abs(x - t.x);
+        const int dy = std::abs(y - t.y);
+        const int mask = (dx != 0 ? 1 : 0) | (dy != 0 ? 2 : 0);
+        const int vias = vs0[mask * stride + t.l];
+        full = std::min(full, cx * dx + cy * dy + cv * vias);
       }
       return full;
     }
@@ -866,7 +890,7 @@ double BonnRouteGlobal::goalBound(const GoalContext& goal,
       const int dx = std::abs(x - t.x);
       const int dy = std::abs(y - t.y);
       const int mask = (dx != 0 ? 1 : 0) | (dy != 0 ? 2 : 0);
-      const int vias = goal.via_steps[(mask * L + l) * L + t.l];
+      const int vias = vs0[mask * stride + t.l];
       full = std::min(full, goal.cx * dx + goal.cy * dy + goal.cv * vias);
       objective
           = std::min(objective, goal.ox * dx + goal.oy * dy + goal.ov * vias);

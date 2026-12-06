@@ -719,8 +719,9 @@ bool FlexDRWorker::end(frDesign* design)
                                       ? endRemoveMarkers(design)
                                       : 0;
   const int num_added_markers = endAddMarkers(design);
+  changed_geometry_ = !modNets.empty();
   changed_design_
-      = !modNets.empty() || num_removed_markers > 0 || num_added_markers > 0;
+      = changed_geometry_ || num_removed_markers > 0 || num_added_markers > 0;
   // release lock
   return true;
 }

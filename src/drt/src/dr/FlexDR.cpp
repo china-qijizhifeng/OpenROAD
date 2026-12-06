@@ -1173,8 +1173,17 @@ void FlexDR::endWorker(FlexDRWorker& worker,
   if (worker.isCheckOnly()) {
     num_check_only_workers_++;
   }
-  if (changed_regions != nullptr && worker.hasChangedDesign()) {
-    changed_regions->insert(worker.getExtBox());
+  if (changed_regions != nullptr) {
+    if (iter_ == 0 && !iter0_full_checked_
+        && incremental_changed_regions_ == nullptr) {
+      if (worker.hasChangedGeometry()
+          || (!worker.hasOnlyNetsWithInitialRouting()
+              && !worker.isSkippedWithoutNets())) {
+        changed_regions->insert(worker.getExtBox());
+      }
+    } else if (worker.hasChangedDesign()) {
+      changed_regions->insert(worker.getExtBox());
+    }
   }
   if (worker.isCongested()) {
     increaseClipsize_ = true;
@@ -2342,9 +2351,20 @@ void FlexDR::optimizationFlow(const SearchRepairArgs& args,
   const bool skip_unaffected
       = (args.ripupMode == RipUpMode::INCR || marker_cleanup) && !dist_on_
         && incremental_changed_regions_ != nullptr;
+  const bool track_iter0_changes
+      = iter_ == 0 && args.ripupMode == RipUpMode::INCR
+        && initial_routing_cleanup_.check_only_workers && !dist_on_
+        && incremental_changed_regions_ == nullptr;
+  std::unique_ptr<ChangedRegionIndex> iter0_changed_regions;
+  if (track_iter0_changes) {
+    iter0_changed_regions
+        = std::make_unique<ChangedRegionIndex>(std::vector<odb::Rect>{});
+  }
   const bool markers_only = args.ripupMode != RipUpMode::INCR;
   ChangedRegionIndex* changed_regions
-      = skip_unaffected ? incremental_changed_regions_.get() : nullptr;
+      = skip_unaffected
+            ? incremental_changed_regions_.get()
+            : (track_iter0_changes ? iter0_changed_regions.get() : nullptr);
   const int num_workers = iter_prog.total_num_workers;
   int num_unaffected_workers = 0;
 
@@ -2468,6 +2488,37 @@ void FlexDR::optimizationFlow(const SearchRepairArgs& args,
 
   if (!iter_) {
     removeGCell2BoundaryPin();
+    if (track_iter0_changes && num_check_only_workers_ > 0) {
+      const bool include_modified
+          = initial_routing_cleanup_.normalize_initial_routing;
+      for (const auto& net : getDesign()->getTopBlock()->getNets()) {
+        if (net->isSpecial() || net->isFixed()) {
+          continue;
+        }
+        const bool is_unrouted
+            = !net->hasInitialRouting()
+              && (!net->getGuides().empty() || !net->getShapes().empty()
+                  || !net->getVias().empty());
+        if (!is_unrouted && !(include_modified && net->isModified())) {
+          continue;
+        }
+        for (const auto& shape : net->getShapes()) {
+          iter0_changed_regions->insert(shape->getBBox());
+        }
+        for (const auto& via : net->getVias()) {
+          iter0_changed_regions->insert(via->getLayer1BBox());
+          iter0_changed_regions->insert(via->getLayer2BBox());
+        }
+        for (const auto& pwire : net->getPatchWires()) {
+          iter0_changed_regions->insert(pwire->getBBox());
+        }
+        for (const auto& guide : net->getGuides()) {
+          iter0_changed_regions->insert(guide->getBBox());
+        }
+      }
+      incremental_changed_regions_ = std::move(iter0_changed_regions);
+      iter0_full_checked_ = include_modified;
+    }
   }
 }
 
@@ -2493,6 +2544,13 @@ bool FlexDR::isAffectedByChanges(const FlexDRWorker& worker,
   }
   if (!markers_only && incremental_changed_regions_->intersects(affected_box)) {
     return true;
+  }
+  // When iteration 0 already checked the entire normalized design, static
+  // markers from iteration 0 cannot be repaired in RipUpMode::INCR (initial
+  // routing is fixed until iteration 3) and do not need a second check-only
+  // pass in unaffected tiles.
+  if (!markers_only && iter0_full_checked_ && iter_ > 0) {
+    return false;
   }
   std::vector<frMarker*> markers;
   getDesign()->getRegionQuery()->queryMarker(worker.getDrcBox(), markers);
@@ -3563,6 +3621,7 @@ int FlexDR::main()
 
   init();
   incremental_changed_regions_.reset();
+  iter0_full_checked_ = false;
   if (const auto& regions = router_->getIncrementalChangedRegions();
       regions.has_value()) {
     incremental_changed_regions_

@@ -255,6 +255,11 @@ class FlexDR
   // Regions changed since the previous detailed routing and by this run, for
   // incremental runs whose changes are known.
   std::unique_ptr<ChangedRegionIndex> incremental_changed_regions_;
+  // True when iteration 0 checked the whole die with initial-routing cleanup
+  // and recorded all geometry changes and unrouted signal nets in
+  // incremental_changed_regions_; static iteration-0 markers then do not need
+  // redundant check-only passes during iteration 1 (RipUpMode::INCR).
+  bool iter0_full_checked_{false};
   // DRT_ITER_MODE: when set for the running iteration, the flow state machine
   // still sees this (original) rip-up mode so only the rip-up scope changes.
   std::optional<RipUpMode> flow_args_mode_;
@@ -520,6 +525,7 @@ class FlexDRWorker
   bool isCongested() const { return isCongested_; }
   // Whether end() wrote routing or markers back to the design.
   bool hasChangedDesign() const { return changed_design_; }
+  bool hasChangedGeometry() const { return changed_geometry_; }
   void setBoundaryPins(
       frOrderedIdMap<frNet*, std::set<std::pair<odb::Point, frLayerNum>>>& bp)
   {
@@ -871,6 +877,7 @@ class FlexDRWorker
   bool dist_on_{false};
   bool isCongested_{false};
   bool changed_design_{false};
+  bool changed_geometry_{false};
   bool save_updates_{false};
   int worker_id_{0};
   WorkStatistics work_statistics_;
