@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include "fusion/FusionStore.h"
+#include "fusion/PinAccessRiskModel.h"
 #include "gpl/Replace.h"
 #include "grt/GlobalRouter.h"
 #include "grt/Rudy.h"
@@ -238,7 +240,8 @@ RouteBaseVars::RouteBaseVars(const PlaceOptions& options)
       rcK1(options.routabilityRcK1),
       rcK2(options.routabilityRcK2),
       rcK3(options.routabilityRcK3),
-      rcK4(options.routabilityRcK4)
+      rcK4(options.routabilityRcK4),
+      pinAccessRiskWeight(options.routabilityPinAccessRiskWeight)
 {
 }
 
@@ -673,6 +676,19 @@ void RouteBase::calculateRudyTiles()
 
   markTilesWithMovableArea();
 
+  std::unique_ptr<ord::fusion::PinAccessRiskModel> pa_model;
+  double pa_tracks_per_tile = 10.0;
+  if (rbVars_.pinAccessRiskWeight > 0.0f && db_ != nullptr
+      && db_->getChip() != nullptr && db_->getChip()->getBlock() != nullptr) {
+    ord::fusion::FusionStore pa_store(db_->getChip()->getBlock());
+    ord::fusion::PinAccessRiskModel::Config pa_cfg;
+    pa_cfg.nx = std::max(1, x_grids);
+    pa_cfg.ny = std::max(1, y_grids);
+    pa_cfg.tracks_per_tile = pa_tracks_per_tile;
+    pa_model = std::make_unique<ord::fusion::PinAccessRiskModel>(pa_cfg);
+    (void) pa_model->analyze(pa_store);
+  }
+
   for (auto& tile : tg_->tiles()) {
     const grt::Rudy::Tile& rudy_tile = rudy->getTile(tile->x(), tile->y());
     // Most of the tile's capacity is already gone, so how the cells are placed
@@ -683,7 +699,13 @@ void RouteBase::calculateRudyTiles()
     if (!tile->isActionable()) {
       continue;
     }
-    updateTileInflationRatio(tile, getTileCongestion(rudy_tile));
+    float tile_cong = getTileCongestion(rudy_tile);
+    if (pa_model != nullptr) {
+      const double blocked = pa_model->tileBlockedTracks(tile->x(), tile->y());
+      tile_cong += rbVars_.pinAccessRiskWeight
+                   * static_cast<float>(blocked / pa_tracks_per_tile);
+    }
+    updateTileInflationRatio(tile, tile_cong);
   }
 
   debugInflationRatioStats();

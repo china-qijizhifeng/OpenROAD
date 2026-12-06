@@ -19,6 +19,7 @@
 #include "ResourceSharingSizingPolicy.hh"
 #include "SetupCritVtSwapPolicy.hh"
 #include "SetupDirectionalPolicy.hh"
+#include "SetupFusionPolicy.hh"
 #include "SetupLastGaspPolicy.hh"
 #include "SetupLegacyBase.hh"
 #include "SetupLegacyPolicy.hh"
@@ -144,6 +145,10 @@ std::unique_ptr<OptimizationPolicy> Optimizer::makePolicyForPhase(
     return std::make_unique<ResourceSharingSizingPolicy>(
         resizer_, committer_, setup_context, config_);
   }
+  if (phase_name == "FUSION") {
+    return std::make_unique<SetupFusionPolicy>(
+        resizer_, committer_, setup_context, config_);
+  }
   // Only the phases of the README are listed; the experimental PARALLEL_EVAL
   // has a README section.
   resizer_.logger()->error(
@@ -152,7 +157,7 @@ std::unique_ptr<OptimizationPolicy> Optimizer::makePolicyForPhase(
       "Unknown phase name '{}'. Valid phase names are: LEGACY, WNS, "
       "WNS_PATH, WNS_CONE, TNS, ENDPOINT_FANIN, STARTPOINT_FANOUT, "
       "LAST_GASP, CRIT_VT_SWAP, REROUTE, GLOBAL_SIZING, RS_SIZING, "
-      "PARALLEL_EVAL (experimental)",
+      "FUSION, PARALLEL_EVAL (experimental)",
       phase_name);
   return nullptr;
 }

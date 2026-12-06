@@ -34,6 +34,7 @@
 #include "LatencyBalancer.h"
 #include "TechChar.h"
 #include "TreeBuilder.h"
+#include "cts/SinkSkewSchedule.h"
 #include "db_sta/dbNetwork.hh"
 #include "db_sta/dbSta.hh"
 #include "est/EstimateParasitics.h"
@@ -93,6 +94,14 @@ void TritonCTS::runTritonCts()
   odb::dbChip* chip = db_->getChip();
   odb::dbBlock* block = chip->getBlock();
   options_->addOwner(block);
+
+  // Opt-in CCD handoff: when skew clustering is enabled without an explicit
+  // schedule, automatically load rsz::computeSkewBudget() useful_skew_target
+  // properties from ODB into SinkSkewSchedule.
+  if (options_->skewSchedule().clusterWeight() > 0.0
+      && options_->skewSchedule().empty()) {
+    (void) options_->mutableSkewSchedule().loadFromBlockProperties(block);
+  }
 
   setupCharacterization();
   findClockRoots();

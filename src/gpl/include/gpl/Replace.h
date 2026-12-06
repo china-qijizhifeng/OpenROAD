@@ -132,6 +132,11 @@ struct PlaceOptions
   float routabilityRcK3 = 0.0;
   float routabilityRcK4 = 0.0;
 
+  // Opt-in weight folding front-loaded PinAccessRiskModel blocked-track ratios
+  // into RUDY tile congestion before cell inflation. 0.0 preserves bit-exact
+  // legacy routability behavior.
+  float routabilityPinAccessRiskWeight = 0.0;
+
   // OpenDB should have these values.
   int padLeft = 0;
   int padRight = 0;

@@ -33,6 +33,29 @@ void SinkSkewSchedule::setTargetLatencyById(const uint32_t inst_id,
   targets_by_id_[inst_id] = target_seconds;
 }
 
+uint32_t SinkSkewSchedule::loadFromBlockProperties(
+    odb::dbBlock* block,
+    const char* prop_name,
+    const bool normalize_one_sided)
+{
+  clear();
+  if (block == nullptr || prop_name == nullptr) {
+    return 0u;
+  }
+  uint32_t loaded = 0u;
+  for (odb::dbInst* inst : block->getInsts()) {
+    if (odb::dbDoubleProperty* prop
+        = odb::dbDoubleProperty::find(inst, prop_name)) {
+      setTargetLatencyById(inst->getId(), prop->getValue());
+      ++loaded;
+    }
+  }
+  if (normalize_one_sided && loaded > 0u) {
+    (void) normalizeOneSided();
+  }
+  return loaded;
+}
+
 bool SinkSkewSchedule::hasTargetLatency(const odb::dbInst* inst) const
 {
   if (inst == nullptr) {

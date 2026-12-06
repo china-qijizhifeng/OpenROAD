@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+#include "odb/db.h"
+
 namespace est {
 
 bool CalibrationKey::operator<(const CalibrationKey& other) const
@@ -187,6 +189,77 @@ uint32_t ParasiticCalibrator::calibrateFusionStore(
     ++updated;
   }
   return updated;
+}
+
+uint32_t ParasiticCalibrator::recordFromBlockExtraction(
+    odb::dbBlock* block,
+    const ord::fusion::FusionStore& store,
+    const int corner_idx,
+    const int layer_idx)
+{
+  if (block == nullptr || corner_idx < 0) {
+    return 0u;
+  }
+  const odb::dbTech* tech
+      = block->getDb() != nullptr ? block->getDb()->getTech() : nullptr;
+  const auto& geom = store.geom();
+  const auto& topo = store.topo();
+  const auto& analysis = store.analysis();
+
+  std::vector<CalibrationSample> samples;
+  const uint32_t num_nets = geom.net_alive.size();
+  for (uint32_t r = 1u; r < num_nets; ++r) {
+    if (geom.net_alive[r] == 0u || r >= analysis.net_rc_tier.size()
+        || r >= analysis.net_total_cap.size()) {
+      continue;
+    }
+    const auto tier
+        = static_cast<ord::fusion::ParasiticTier>(analysis.net_rc_tier[r]);
+    if (tier == ord::fusion::ParasiticTier::kNone
+        || tier == ord::fusion::ParasiticTier::kDetailRoute) {
+      continue;
+    }
+    const double pred_c = static_cast<double>(analysis.net_total_cap[r]);
+    if (pred_c <= 0.0) {
+      continue;
+    }
+    odb::dbNet* db_net = odb::dbNet::getValidNet(block, geom.net_db_id[r]);
+    if (db_net == nullptr) {
+      continue;
+    }
+    const double ref_c = db_net->getTotalCapacitance(
+        static_cast<uint32_t>(corner_idx), /*cc=*/true);
+    const double ref_r
+        = db_net->getTotalResistance(static_cast<uint32_t>(corner_idx));
+    if (ref_c <= 0.0) {
+      continue;
+    }
+
+    uint32_t pin_count = 0u;
+    if (r + 1u < topo.net_pin_offsets.size()) {
+      pin_count = topo.net_pin_offsets[r + 1u] - topo.net_pin_offsets[r];
+    }
+    const uint32_t fanout = pin_count > 0u ? (pin_count - 1u) : 0u;
+
+    CalibrationSample s;
+    s.key.tech = tech;
+    s.key.corner_idx = corner_idx;
+    s.key.layer_idx = layer_idx;
+    s.key.fanout_bucket = fanoutBucket(fanout);
+    s.key.source_tier = tier;
+    s.predicted_c = pred_c;
+    s.reference_c = ref_c;
+    if (ref_r > 0.0) {
+      s.predicted_r = ref_r;
+      s.reference_r = ref_r;
+    }
+    samples.push_back(s);
+  }
+
+  if (!samples.empty()) {
+    fitBatch(samples);
+  }
+  return static_cast<uint32_t>(samples.size());
 }
 
 SiDelayResult ParasiticCalibrator::estimateSiDeltaDelay(

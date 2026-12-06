@@ -71,11 +71,66 @@ void BonnRouteDR::routeIncremental(std::vector<odb::Rect>& regions)
   impl_->routeIncremental(regions);
 }
 
+void BonnRouteDR::setPatchEcoCallback(PatchEcoCallback cb)
+{
+  impl_->setPatchEcoCallback(std::move(cb));
+}
+
+br::PatchEcoRequest BonnRouteDR::buildPatchEcoRequest(
+    odb::dbBlock* block,
+    const std::vector<odb::dbNet*>& failing_nets,
+    const br::PatchEcoTrigger trigger)
+{
+  br::PatchEcoRequest req;
+  req.trigger = trigger;
+  if (block == nullptr || failing_nets.empty()) {
+    return req;
+  }
+
+  odb::Rect union_box;
+  bool has_box = false;
+  for (odb::dbNet* net : failing_nets) {
+    if (net == nullptr) {
+      continue;
+    }
+    req.failing_net_ids.push_back(net->getId());
+    for (odb::dbITerm* iterm : net->getITerms()) {
+      odb::dbInst* inst = iterm->getInst();
+      if (inst == nullptr) {
+        continue;
+      }
+      const odb::Rect ibox = inst->getBBox()->getBox();
+      if (!has_box) {
+        union_box = ibox;
+        has_box = true;
+      } else {
+        union_box.merge(ibox);
+      }
+      if (!inst->isFixed()) {
+        req.candidate_inst_ids.push_back(inst->getId());
+      }
+    }
+  }
+  if (has_box) {
+    req.patch_bbox = {
+        union_box.xMin(), union_box.yMin(), union_box.xMax(), union_box.yMax()};
+  }
+  std::sort(req.failing_net_ids.begin(), req.failing_net_ids.end());
+  req.failing_net_ids.erase(
+      std::unique(req.failing_net_ids.begin(), req.failing_net_ids.end()),
+      req.failing_net_ids.end());
+  std::sort(req.candidate_inst_ids.begin(), req.candidate_inst_ids.end());
+  req.candidate_inst_ids.erase(
+      std::unique(req.candidate_inst_ids.begin(), req.candidate_inst_ids.end()),
+      req.candidate_inst_ids.end());
+  return req;
+}
+
 BonnRouteDRImpl::BonnRouteDRImpl(frDesign* design,
-                         utl::Logger* logger,
-                         RouterConfiguration* router_cfg,
-                         const BonnRouteDRParams& params,
-                         odb::dbBlock* block)
+                                 utl::Logger* logger,
+                                 RouterConfiguration* router_cfg,
+                                 const BonnRouteDRParams& params,
+                                 odb::dbBlock* block)
     : design_(design),
       logger_(logger),
       router_cfg_(router_cfg),
@@ -392,6 +447,29 @@ void BonnRouteDRImpl::main()
       });
     }
     routeRipupQueue(failed_first, budget);
+    if (patch_eco_cb_ && block_ != nullptr) {
+      std::vector<int> still_ids;
+      std::vector<odb::dbNet*> failing_db_nets;
+      for (const int id : failed_first) {
+        if (!nets_[id].routed && nets_[id].net != nullptr) {
+          still_ids.push_back(id);
+          if (odb::dbNet* db_net
+              = block_->findNet(nets_[id].net->getName().c_str())) {
+            failing_db_nets.push_back(db_net);
+          }
+        }
+      }
+      if (!failing_db_nets.empty()) {
+        const br::PatchEcoRequest req = BonnRouteDR::buildPatchEcoRequest(
+            block_, failing_db_nets, br::PatchEcoTrigger::kDrcStuck);
+        if (!req.candidate_inst_ids.empty()) {
+          ++patch_eco_invocations_;
+          if (patch_eco_cb_(req)) {
+            routeRipupQueue(still_ids, budget);
+          }
+        }
+      }
+    }
     const auto still = std::ranges::count_if(
         failed_first, [&](const int id) { return !nets_[id].routed; });
     if (params_.verbose) {
@@ -723,8 +801,8 @@ void BonnRouteDRImpl::main()
     // halos assume it stays within narrowRuleReach().
     int reach_layers = 0;
     for (int g = 0; g < shape_classes_.numLayers(); g++) {
-      reach_layers += shape_classes_.narrowReach(g)
-                      > shape_classes_.narrowRuleReach(g);
+      reach_layers
+          += shape_classes_.narrowReach(g) > shape_classes_.narrowRuleReach(g);
     }
     logger_->report(
         "BonnRoute DR partition halo by top layer: {}; nets by halo tiles{}; "
@@ -1207,6 +1285,5 @@ void BonnRouteDRImpl::main()
     }
   }
 }
-
 
 }  // namespace drt

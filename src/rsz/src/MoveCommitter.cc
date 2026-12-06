@@ -131,6 +131,20 @@ MoveResult MoveCommitter::commit(MoveCandidate& candidate)
   return result;
 }
 
+void MoveCommitter::recordExternalCommittedMove(const MoveType type,
+                                                sta::Instance* inst)
+{
+  const size_t idx = typeIndex(type);
+  if (idx >= kTypeCount) {
+    return;
+  }
+  ++committed_by_type_[idx];
+  ++netlist_edits_;
+  if (inst != nullptr) {
+    committed_instances_by_type_[idx].insert(inst);
+  }
+}
+
 void MoveCommitter::setCurrentEndpoint(const sta::Pin* endpoint_pin)
 {
   RepairSetupProfiler::endpoint(endpoint_pin);
