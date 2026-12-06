@@ -104,8 +104,20 @@ class Opendp
   Opendp(const Opendp&) = delete;
   Opendp& operator=(const Opendp&) = delete;
 
+  struct LocalLegalizeResult
+  {
+    int64_t total_displacement = 0;  // Sum of Manhattan displacements (DBU)
+    uint32_t moved_count = 0;
+  };
+
   void legalCellPos(odb::dbInst* db_inst);  // call from rsz
   void initMacrosAndGrid();                 // call from rsz
+  // Deterministically legalizes a bounded set of instances in canonical dbId
+  // order, lazily initializing the placement grid if needed. Intended to run
+  // inside an active FusionTx / ODB ECO journal so displacement can be rolled
+  // back atomically on move rejection.
+  LocalLegalizeResult legalizeLocalWindow(
+      const std::vector<odb::dbInst*>& insts);
 
   // legalize/report
   // max_displacment is in sites. use zero for defaults.

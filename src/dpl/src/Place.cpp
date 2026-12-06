@@ -1545,6 +1545,46 @@ void Opendp::legalCellPos(odb::dbInst* db_inst)
                        core_.yMin() + cell.getBottom().v);
 }
 
+Opendp::LocalLegalizeResult Opendp::legalizeLocalWindow(
+    const std::vector<odb::dbInst*>& insts)
+{
+  LocalLegalizeResult result;
+  if (insts.empty()) {
+    return result;
+  }
+  if (grid_->getRowCount().v == 0) {
+    initMacrosAndGrid();
+  }
+
+  // Canonical ascending dbId order ensures deterministic displacement even if
+  // callers pass an unordered container.
+  std::vector<odb::dbInst*> ordered;
+  ordered.reserve(insts.size());
+  for (odb::dbInst* inst : insts) {
+    if (inst != nullptr && !inst->getPlacementStatus().isFixed()) {
+      ordered.push_back(inst);
+    }
+  }
+  std::sort(ordered.begin(),
+            ordered.end(),
+            [](const odb::dbInst* a, const odb::dbInst* b) {
+              return a->getId() < b->getId();
+            });
+  ordered.erase(std::unique(ordered.begin(), ordered.end()), ordered.end());
+
+  for (odb::dbInst* inst : ordered) {
+    const odb::Point before = inst->getLocation();
+    legalCellPos(inst);
+    const odb::Point after = inst->getLocation();
+    const int64_t disp = odb::Point::manhattanDistance(before, after);
+    if (disp > 0) {
+      result.total_displacement += disp;
+      ++result.moved_count;
+    }
+  }
+  return result;
+}
+
 DbuPt Opendp::initialLocation(const Node* cell, const bool padded) const
 {
   DbuPt loc;
