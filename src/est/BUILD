@@ -28,11 +28,13 @@ cc_library(
         "src/FusionParasiticsAdapter.cpp",
         "src/MakeWireParasitics.cpp",
         "src/OdbCallBack.cpp",
+        "src/ParasiticCalibrator.cpp",
         "src/SteinerTree.cpp",
     ],
     hdrs = [
         "include/est/EstimateParasitics.h",
         "include/est/FusionParasiticsAdapter.h",
+        "include/est/ParasiticCalibrator.h",
         "include/est/SteinerTree.h",
         "src/AbstractSteinerRenderer.h",
         "src/MakeWireParasitics.h",
@@ -70,6 +72,7 @@ cc_library(
     hdrs = [
         "include/est/EstimateParasitics.h",
         "include/est/FusionParasiticsAdapter.h",
+        "include/est/ParasiticCalibrator.h",
         "include/est/SteinerTree.h",
     ],
     includes = [

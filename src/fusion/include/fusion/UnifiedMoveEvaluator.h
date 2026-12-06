@@ -11,6 +11,7 @@
 
 #include "fusion/CongestionGrid.h"
 #include "fusion/FusionTx.h"
+#include "fusion/PinAccessRiskModel.h"
 
 namespace odb {
 class dbInst;
@@ -34,6 +35,7 @@ struct UnifiedCostWeights
   double delta_area = 0.0;
   double lambda_cong = 1.0;
   double lambda_pin = 0.5;
+  double lambda_pa = 1.0;
   double lambda_disp = 0.0;
 
   double min_improvement = 1e-9;
@@ -50,6 +52,7 @@ struct MoveMetrics
   double area = 0.0;
   double congestion_energy = 0.0;
   double pin_density_energy = 0.0;
+  double pin_access_energy = 0.0;
   int64_t displacement_dbu = 0;
 };
 
@@ -79,7 +82,8 @@ class UnifiedMoveEvaluator
   UnifiedMoveEvaluator(FusionContext& ctx,
                        CongestionGrid* congestion_grid = nullptr,
                        LocalLegalizerFn local_legalizer = nullptr,
-                       TimingPowerProbeFn timing_probe = nullptr);
+                       TimingPowerProbeFn timing_probe = nullptr,
+                       PinAccessRiskModel* pa_model = nullptr);
 
   static double computeDeltaCost(const MoveMetrics& before,
                                  const MoveMetrics& after,
@@ -103,6 +107,7 @@ class UnifiedMoveEvaluator
   CongestionGrid* congestion_grid_ = nullptr;
   LocalLegalizerFn local_legalizer_;
   TimingPowerProbeFn timing_probe_;
+  PinAccessRiskModel* pa_model_ = nullptr;
 
   uint64_t evaluated_count_ = 0;
   uint64_t accepted_count_ = 0;

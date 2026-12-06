@@ -15,11 +15,13 @@ namespace ord::fusion {
 UnifiedMoveEvaluator::UnifiedMoveEvaluator(FusionContext& ctx,
                                            CongestionGrid* congestion_grid,
                                            LocalLegalizerFn local_legalizer,
-                                           TimingPowerProbeFn timing_probe)
+                                           TimingPowerProbeFn timing_probe,
+                                           PinAccessRiskModel* pa_model)
     : ctx_(ctx),
       congestion_grid_(congestion_grid),
       local_legalizer_(std::move(local_legalizer)),
-      timing_probe_(std::move(timing_probe))
+      timing_probe_(std::move(timing_probe)),
+      pa_model_(pa_model)
 {
 }
 
@@ -45,6 +47,10 @@ MoveMetrics UnifiedMoveEvaluator::captureMetrics(
     m.congestion_energy = congestion_grid_->congestionEnergy();
     m.pin_density_energy = congestion_grid_->pinDensityEnergy();
   }
+  if (pa_model_ != nullptr) {
+    m.pin_access_energy
+        = pa_model_->analyze(ctx_.store()).total_pin_access_energy;
+  }
   m.displacement_dbu = displacement_dbu;
   if (timing_probe_) {
     timing_probe_(m);
@@ -63,12 +69,14 @@ double UnifiedMoveEvaluator::computeDeltaCost(const MoveMetrics& before,
   const double d_area = after.area - before.area;
   const double d_cong = after.congestion_energy - before.congestion_energy;
   const double d_pin = after.pin_density_energy - before.pin_density_energy;
+  const double d_pa = after.pin_access_energy - before.pin_access_energy;
   const double d_disp = static_cast<double>(after.displacement_dbu);
 
   return (-weights.alpha_tns * d_tns) + (-weights.beta_wns * d_wns)
          + (weights.gamma_hold * d_hold) + (weights.eta_power * d_power)
          + (weights.delta_area * d_area) + (weights.lambda_cong * d_cong)
-         + (weights.lambda_pin * d_pin) + (weights.lambda_disp * d_disp);
+         + (weights.lambda_pin * d_pin) + (weights.lambda_pa * d_pa)
+         + (weights.lambda_disp * d_disp);
 }
 
 MoveEvalResult UnifiedMoveEvaluator::evaluateAndApply(
