@@ -281,6 +281,7 @@ class FusionStore : public odb::IDeltaSubscriber
     uint32_t live_inst_count = 0;
     uint32_t live_net_count = 0;
     uint32_t live_pin_count = 0;
+    int64_t live_total_area_dbu2 = 0;
   };
 
   FusionStore() = default;
@@ -312,6 +313,8 @@ class FusionStore : public odb::IDeltaSubscriber
   uint32_t liveInstCount() const { return live_inst_count_; }
   uint32_t liveNetCount() const { return live_net_count_; }
   uint32_t livePinCount() const { return live_pin_count_; }
+  // O(1) incrementally maintained exact sum of live instance areas (DBU^2).
+  int64_t liveTotalAreaDbu2() const { return live_total_area_dbu2_; }
 
   uint64_t syncedEpoch() const { return synced_epoch_; }
   uint64_t incrementalUpdateCount() const { return incremental_update_count_; }
@@ -359,6 +362,7 @@ class FusionStore : public odb::IDeltaSubscriber
   uint32_t live_inst_count_ = 0;
   uint32_t live_net_count_ = 0;
   uint32_t live_pin_count_ = 0;
+  int64_t live_total_area_dbu2_ = 0;
 };
 
 }  // namespace ord::fusion

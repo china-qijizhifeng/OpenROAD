@@ -106,3 +106,44 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+cc_test(
+    name = "TestCowCheckpoint",
+    srcs = ["TestCowCheckpoint.cpp"],
+    deps = [
+        "//src/fusion",
+        "//src/odb/src/db",
+        "//src/odb/test/cpp/helper",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "TestComputeAndSurrogate",
+    srcs = ["TestComputeAndSurrogate.cpp"],
+    deps = [
+        "//src/fusion",
+        "//src/odb/src/db",
+        "//src/odb/test/cpp/helper",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "TestFusionEndToEndFlow",
+    srcs = ["TestFusionEndToEndFlow.cpp"],
+    deps = [
+        "//src/cts:skew_schedule",
+        "//src/dpl",
+        "//src/drt:bonnroute_core",
+        "//src/est",
+        "//src/fusion",
+        "//src/odb/src/db",
+        "//src/odb/test/cpp/helper",
+        "//src/syn:physical",
+        "//src/syn/src/ir",
+        "@googletest//:gtest",
+    ],
+)

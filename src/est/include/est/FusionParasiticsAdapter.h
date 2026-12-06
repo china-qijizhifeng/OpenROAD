@@ -48,6 +48,7 @@ class FusionParasiticsAdapter : public odb::IDeltaSubscriber,
   {
     std::vector<const sta::Net*> invalid_nets;
     std::vector<const sta::Net*> observer_nets;
+    std::vector<uint32_t> tx_dirty_net_ids;
   };
 
   EstimateParasitics* estimate_parasitics_ = nullptr;

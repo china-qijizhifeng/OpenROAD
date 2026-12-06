@@ -46,6 +46,7 @@ class CongestionGrid : public odb::IDeltaSubscriber
 
   int32_t nx() const { return config_.nx; }
   int32_t ny() const { return config_.ny; }
+  const Config& config() const { return config_; }
   const odb::Rect& area() const { return area_; }
 
   int32_t tileX(int32_t x) const;

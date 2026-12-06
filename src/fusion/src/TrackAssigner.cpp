@@ -77,12 +77,14 @@ TrackAssignResult TrackAssigner::assignPanel(
 
   // Normalize segment spans and build canonical deterministic processing order.
   std::vector<TrackSegment> norm = segments;
+  int32_t max_ndr = 0;
   for (TrackSegment& seg : norm) {
     if (seg.start > seg.end) {
       std::swap(seg.start, seg.end);
     }
     seg.criticality = std::clamp(seg.criticality, 0.0, 1.0);
     seg.ndr_extra_tracks = std::max(0, seg.ndr_extra_tracks);
+    max_ndr = std::max(max_ndr, seg.ndr_extra_tracks);
     seg.preferred_track
         = std::clamp(seg.preferred_track, 0, config_.num_tracks - 1);
   }
@@ -108,30 +110,35 @@ TrackAssignResult TrackAssigner::assignPanel(
                              b.segment_id);
   });
 
-  std::vector<std::vector<size_t>> track_members(
+  // Compact L1-friendly per-track placed segment spans.
+  struct PlacedSpan
+  {
+    int32_t start = 0;
+    int32_t end = 0;
+    uint32_t net_db_id = 0;
+    int32_t ndr_extra_tracks = 0;
+    size_t seg_idx = 0;
+  };
+  std::vector<std::vector<PlacedSpan>> track_spans(
       static_cast<size_t>(config_.num_tracks));
   std::vector<int32_t> assigned_track(norm.size(), -1);
   std::vector<bool> overflow_flags(norm.size(), false);
 
   auto conflicts_on_track
       = [&](const TrackSegment& seg, const int32_t track) -> bool {
-    for (int32_t t = 0; t < config_.num_tracks; ++t) {
+    // Only tracks within max_ndr of `track` can possibly violate spacing.
+    const int32_t t_lo = std::max(0, track - max_ndr);
+    const int32_t t_hi = std::min(config_.num_tracks - 1, track + max_ndr);
+    for (int32_t t = t_lo; t <= t_hi; ++t) {
       const int32_t track_dist = std::abs(t - track);
-      for (const size_t other_idx : track_members[static_cast<size_t>(t)]) {
-        const TrackSegment& other = norm[other_idx];
+      for (const PlacedSpan& other : track_spans[static_cast<size_t>(t)]) {
         if (other.net_db_id == seg.net_db_id && track_dist > 0) {
           continue;
         }
-        const int64_t prl = parallelRunLength(seg, other);
-        if (prl <= 0) {
+        if (seg.end <= other.start || other.end <= seg.start) {
           continue;
         }
         if (track_dist == 0) {
-          if (other.net_db_id != seg.net_db_id) {
-            return true;
-          }
-          // Same-net segments cannot share overlapping spans on same track
-          // cleanly unless merged; treat as conflict to keep tracks distinct.
           return true;
         }
         const int32_t required_spacing
@@ -144,27 +151,29 @@ TrackAssignResult TrackAssigner::assignPanel(
     return false;
   };
 
-  auto track_cost
-      = [&](const TrackSegment& seg, const int32_t track) -> double {
-    double cost = config_.displacement_weight
-                  * static_cast<double>(std::abs(track - seg.preferred_track));
+  auto track_cost = [&](const TrackSegment& seg,
+                        const int32_t track,
+                        const double base_cost) -> double {
+    double cost = base_cost;
     for (const int32_t adj : {track - 1, track + 1}) {
       if (adj < 0 || adj >= config_.num_tracks) {
         continue;
       }
-      for (const size_t other_idx : track_members[static_cast<size_t>(adj)]) {
-        const TrackSegment& other = norm[other_idx];
-        if (other.net_db_id == seg.net_db_id) {
+      for (const PlacedSpan& other_span :
+           track_spans[static_cast<size_t>(adj)]) {
+        if (other_span.net_db_id == seg.net_db_id) {
           continue;
         }
-        const int64_t prl = parallelRunLength(seg, other);
-        if (prl <= 0) {
+        const int32_t lo = std::max(seg.start, other_span.start);
+        const int32_t hi = std::min(seg.end, other_span.end);
+        if (hi <= lo) {
           continue;
         }
+        const TrackSegment& other = norm[other_span.seg_idx];
         const double sw = timingWindowSwitchingFactor(
             seg, other, config_.timing_window_margin);
         const double raw_c
-            = static_cast<double>(prl) * config_.unit_coupling_cap_per_dbu;
+            = static_cast<double>(hi - lo) * config_.unit_coupling_cap_per_dbu;
         // Static adjacency term (0.15) plus dominant co-active SI coupling.
         const double crit = 0.25 + seg.criticality + other.criticality;
         cost += config_.si_coupling_weight * raw_c * crit * (0.15 + sw);
@@ -179,18 +188,34 @@ TrackAssignResult TrackAssigner::assignPanel(
     double best_cost = std::numeric_limits<double>::infinity();
     int32_t best_disp = std::numeric_limits<int32_t>::max();
 
-    for (int32_t t = 0; t < config_.num_tracks; ++t) {
-      if (conflicts_on_track(seg, t)) {
-        continue;
+    // Expand outward from preferred_track so branch-and-bound prunes distant
+    // tracks as soon as displacement lower-bound exceeds best_cost.
+    const int32_t pref = seg.preferred_track;
+    const int32_t max_radius = std::max(pref, config_.num_tracks - 1 - pref);
+    for (int32_t r = 0; r <= max_radius; ++r) {
+      const double disp_lb
+          = config_.displacement_weight * static_cast<double>(r);
+      if (disp_lb > best_cost + 1e-12) {
+        break;
       }
-      const double c = track_cost(seg, t);
-      const int32_t disp = std::abs(t - seg.preferred_track);
-      if (c < best_cost - 1e-12
-          || (std::abs(c - best_cost) <= 1e-12
-              && (disp < best_disp || (disp == best_disp && t < best_track)))) {
-        best_cost = c;
-        best_disp = disp;
-        best_track = t;
+      const int32_t cands[2] = {pref - r, pref + r};
+      const int num_cands = (r == 0) ? 1 : 2;
+      for (int ci = 0; ci < num_cands; ++ci) {
+        const int32_t t = cands[ci];
+        if (t < 0 || t >= config_.num_tracks) {
+          continue;
+        }
+        if (conflicts_on_track(seg, t)) {
+          continue;
+        }
+        const double c = track_cost(seg, t, disp_lb);
+        if (c < best_cost - 1e-12
+            || (std::abs(c - best_cost) <= 1e-12
+                && (r < best_disp || (r == best_disp && t < best_track)))) {
+          best_cost = c;
+          best_disp = r;
+          best_track = t;
+        }
       }
     }
 
@@ -201,7 +226,8 @@ TrackAssignResult TrackAssigner::assignPanel(
       ++result.overflow_count;
     }
     assigned_track[idx] = best_track;
-    track_members[static_cast<size_t>(best_track)].push_back(idx);
+    track_spans[static_cast<size_t>(best_track)].push_back(
+        {seg.start, seg.end, seg.net_db_id, seg.ndr_extra_tracks, idx});
   }
 
   // Post-assignment exact PRL and Tier-2 parasitic accounting.
@@ -225,15 +251,18 @@ TrackAssignResult TrackAssigner::assignPanel(
       if (adj < 0 || adj >= config_.num_tracks) {
         continue;
       }
-      for (const size_t j : track_members[static_cast<size_t>(adj)]) {
-        const TrackSegment& other = norm[j];
-        if (other.net_db_id == seg.net_db_id) {
+      for (const PlacedSpan& other_span :
+           track_spans[static_cast<size_t>(adj)]) {
+        if (other_span.net_db_id == seg.net_db_id) {
           continue;
         }
-        const int64_t prl = parallelRunLength(seg, other);
-        if (prl <= 0) {
+        const int32_t lo = std::max(seg.start, other_span.start);
+        const int32_t hi = std::min(seg.end, other_span.end);
+        if (hi <= lo) {
           continue;
         }
+        const TrackSegment& other = norm[other_span.seg_idx];
+        const int64_t prl = static_cast<int64_t>(hi - lo);
         const double raw_c
             = static_cast<double>(prl) * config_.unit_coupling_cap_per_dbu;
         const double sw = timingWindowSwitchingFactor(

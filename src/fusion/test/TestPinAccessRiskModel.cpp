@@ -164,5 +164,65 @@ TEST_F(PinAccessRiskFixture, UnifiedMoveEvaluatorRejectsPinAccessConflict)
   EXPECT_TRUE(ctx.store().validateConsistency(&err)) << err;
 }
 
+TEST_F(PinAccessRiskFixture, IncrementalDeltaUpdatesMatchFullAnalysis)
+{
+  odb::dbInst* u1 = odb::dbInst::create(block_, master_, "u1");
+  odb::dbInst* u2 = odb::dbInst::create(block_, master_, "u2");
+  odb::dbInst* u3 = odb::dbInst::create(block_, master_, "u3");
+  odb::dbNet* n1 = odb::dbNet::create(block_, "n1");
+  odb::dbNet* n2 = odb::dbNet::create(block_, "n2");
+  odb::dbNet* n3 = odb::dbNet::create(block_, "n3");
+
+  u1->findITerm("y")->connect(n1);
+  u2->findITerm("a")->connect(n2);
+  u3->findITerm("a")->connect(n3);
+
+  u1->setOrigin(1000, 1000);
+  u1->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+  u2->setOrigin(5000, 1000);
+  u2->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+  u3->setOrigin(6000, 2000);
+  u3->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+
+  FusionContext ctx(block_);
+  PinAccessRiskModel::Config cfg;
+  cfg.nx = 4;
+  cfg.ny = 2;
+  cfg.min_pin_pitch_dbu = 500;
+  PinAccessRiskModel pa_model(cfg);
+  pa_model.attach(&ctx.store());
+  ctx.deltaBus().addSubscriber(&pa_model);
+
+  EXPECT_EQ(pa_model.totalConflictPairs(), 0u);
+
+  // Move u2 next to u1 -> incremental update must detect conflict.
+  u2->setLocation(2000, 1000);
+  (void) ctx.deltaBus().flush();
+  EXPECT_GT(pa_model.totalConflictPairs(), 0u);
+  EXPECT_GE(pa_model.incrementalUpdateCount(), 1u);
+  std::string err;
+  EXPECT_TRUE(pa_model.validateConsistency(ctx.store(), 1e-6, &err)) << err;
+
+  // Speculative mirror inside FusionTx + rollback -> must match full rebuild.
+  {
+    FusionTx tx(ctx);
+    u2->setLocationOrient(odb::dbOrientType::MY);
+    (void) ctx.deltaBus().flush();
+    EXPECT_EQ(pa_model.totalConflictPairs(), 0u);
+    EXPECT_TRUE(pa_model.validateConsistency(ctx.store(), 1e-6, &err)) << err;
+    tx.rollback();
+  }
+  EXPECT_GT(pa_model.totalConflictPairs(), 0u);
+  EXPECT_TRUE(pa_model.validateConsistency(ctx.store(), 1e-6, &err)) << err;
+
+  // Reconnect u2/a onto n1 -> conflict resolves incrementally.
+  u2->findITerm("a")->connect(n1);
+  (void) ctx.deltaBus().flush();
+  EXPECT_EQ(pa_model.totalConflictPairs(), 0u);
+  EXPECT_TRUE(pa_model.validateConsistency(ctx.store(), 1e-6, &err)) << err;
+
+  ctx.deltaBus().removeSubscriber(&pa_model);
+}
+
 }  // namespace
 }  // namespace ord::fusion

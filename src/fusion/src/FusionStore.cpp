@@ -107,6 +107,8 @@ uint32_t FusionStore::allocateInstRow(const uint32_t db_inst_id)
     row = free_inst_rows_.back();
     free_inst_rows_.pop_back();
     geom_.inst_generation[row] += 1u;
+    geom_.inst_w[row] = 0;
+    geom_.inst_h[row] = 0;
   } else {
     row = geom_.inst_db_id.size();
     geom_.inst_lx.push_back(0);
@@ -143,6 +145,10 @@ void FusionStore::releaseInstRow(const uint32_t db_inst_id)
     return;
   }
   db_inst_id_to_row_[db_inst_id] = 0u;
+  live_total_area_dbu2_
+      -= static_cast<int64_t>(geom_.inst_w[row]) * geom_.inst_h[row];
+  geom_.inst_w[row] = 0;
+  geom_.inst_h[row] = 0;
   geom_.inst_alive[row] = 0u;
   geom_.inst_db_id[row] = 0u;
   geom_.inst_generation[row] += 1u;
@@ -202,11 +208,15 @@ void FusionStore::releaseNetRow(const uint32_t db_net_id)
 
 void FusionStore::writeInstRow(const uint32_t row, odb::dbInst* inst)
 {
+  const int64_t prev_area
+      = static_cast<int64_t>(geom_.inst_w[row]) * geom_.inst_h[row];
   const odb::Rect bbox = inst->getBBox()->getBox();
   geom_.inst_lx[row] = bbox.xMin();
   geom_.inst_ly[row] = bbox.yMin();
   geom_.inst_w[row] = bbox.dx();
   geom_.inst_h[row] = bbox.dy();
+  live_total_area_dbu2_
+      += (static_cast<int64_t>(bbox.dx()) * bbox.dy()) - prev_area;
   geom_.inst_orient[row] = static_cast<uint8_t>(inst->getOrient().getValue());
   geom_.inst_status[row]
       = static_cast<uint8_t>(inst->getPlacementStatus().getValue());
@@ -372,6 +382,7 @@ void FusionStore::syncFromBlock(odb::dbBlock* block)
   live_inst_count_ = 0u;
   live_net_count_ = 0u;
   live_pin_count_ = 0u;
+  live_total_area_dbu2_ = 0;
 
   initSentinelRows();
   if (block_ == nullptr) {
@@ -578,6 +589,7 @@ FusionStore::Snapshot FusionStore::takeSnapshot() const
   snap.live_inst_count = live_inst_count_;
   snap.live_net_count = live_net_count_;
   snap.live_pin_count = live_pin_count_;
+  snap.live_total_area_dbu2 = live_total_area_dbu2_;
   return snap;
 }
 
@@ -594,6 +606,7 @@ void FusionStore::restoreSnapshot(const Snapshot& snapshot)
   live_inst_count_ = snapshot.live_inst_count;
   live_net_count_ = snapshot.live_net_count;
   live_pin_count_ = snapshot.live_pin_count;
+  live_total_area_dbu2_ = snapshot.live_total_area_dbu2;
 }
 
 bool FusionStore::validateConsistency(std::string* error_out) const

@@ -29,6 +29,9 @@ void FusionParasiticsAdapter::onDeltaFlush(const odb::ChangeSet& delta)
   for (const uint32_t net_id : delta.dirty_net_ids) {
     if (odb::dbNet* db_net = odb::dbNet::getValidNet(block, net_id)) {
       estimate_parasitics_->parasiticsInvalid(db_net);
+      if (!tx_stack_.empty()) {
+        tx_stack_.back().tx_dirty_net_ids.push_back(net_id);
+      }
     }
   }
 }
@@ -47,7 +50,14 @@ void FusionParasiticsAdapter::onTxBegin(uint32_t)
 void FusionParasiticsAdapter::onTxCommit(uint32_t)
 {
   if (!tx_stack_.empty()) {
+    SavedState committed = std::move(tx_stack_.back());
     tx_stack_.pop_back();
+    if (!tx_stack_.empty()) {
+      auto& parent = tx_stack_.back().tx_dirty_net_ids;
+      parent.insert(parent.end(),
+                    committed.tx_dirty_net_ids.begin(),
+                    committed.tx_dirty_net_ids.end());
+    }
   }
 }
 
@@ -58,8 +68,22 @@ void FusionParasiticsAdapter::onTxRollback(uint32_t)
   }
   const SavedState saved = std::move(tx_stack_.back());
   tx_stack_.pop_back();
+  // If parasitics were already updated mid-tx (draining the invalid net set),
+  // speculative RC values were written into STA; keep the rolled-back nets
+  // invalidated so restored geometry/masters are re-extracted cleanly.
+  const bool drained_mid_tx = !saved.tx_dirty_net_ids.empty()
+                              && !estimate_parasitics_->hasParasiticsInvalid();
   estimate_parasitics_->restoreInvalidNets(saved.invalid_nets,
                                            saved.observer_nets);
+  if (drained_mid_tx) {
+    if (odb::dbBlock* block = estimate_parasitics_->getBlock()) {
+      for (const uint32_t net_id : saved.tx_dirty_net_ids) {
+        if (odb::dbNet* db_net = odb::dbNet::getValidNet(block, net_id)) {
+          estimate_parasitics_->parasiticsInvalid(db_net);
+        }
+      }
+    }
+  }
 }
 
 }  // namespace est

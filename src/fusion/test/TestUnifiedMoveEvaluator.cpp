@@ -164,6 +164,7 @@ TEST_F(UnifiedMoveEvaluatorFixture, AcceptsImprovingMoveAndRejectsCongestedMove)
   EXPECT_EQ(eval.evaluatedCount(), 3u);
   EXPECT_EQ(eval.acceptedCount(), 1u);
   EXPECT_EQ(eval.rejectedCount(), 2u);
+  EXPECT_EQ(eval.baselineCacheHits(), 2u);
 
   ctx.deltaBus().removeSubscriber(&grid);
 }
