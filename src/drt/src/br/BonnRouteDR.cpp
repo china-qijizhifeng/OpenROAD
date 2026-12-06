@@ -569,6 +569,25 @@ void BonnRouteDRImpl::main()
                       collapsed,
                       timer.elapsed() - start);
     }
+    const double l_start = timer.elapsed();
+    const int64_t l_collapsed = collapseLBridges();
+    if (params_.verbose && l_collapsed > 0) {
+      logger_->report(
+          "BonnRoute DR L-bridge collapse: {} L-bridges ({} vias fewer), "
+          "{:.2f}s.",
+          l_collapsed,
+          2 * l_collapsed,
+          timer.elapsed() - l_start);
+    }
+  }
+  if (params_.postprocess) {
+    const auto [iso_found, iso_fixed] = patchIsolatedViaMinArea();
+    if (params_.verbose && iso_found > 0) {
+      logger_->report(
+          "BonnRoute DR isolated-via min-area: {} pieces, {} extended.",
+          iso_found,
+          iso_fixed);
+    }
   }
   if (params_.verbose) {
     logger_->report("BonnRoute DR routing digest {:016x}.", routingDigest());

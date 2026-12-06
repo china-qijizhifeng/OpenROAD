@@ -1225,6 +1225,13 @@ class BonnRouteDRImpl
   // wire on the lower layer where that wire is legal and neither via lies
   // on a pin of the net (pin contacts stay as routed). Returns the count.
   int64_t collapseBridges();
+  // Generalized bridge collapse: replace via up, two perpendicular wires
+  // (L-shape), via down by two perpendicular wires on the target layer.
+  int64_t collapseLBridges();
+  // Patch isolated stacked/boundary via pads on layers with min_area > 0
+  // that were not covered by per-connection cleanup (e.g. connection-boundary
+  // stacked vias). Returns {violations_found, patched}.
+  std::pair<int64_t, int64_t> patchIsolatedViaMinArea();
   struct BridgeStats
   {
     int64_t candidates = 0;

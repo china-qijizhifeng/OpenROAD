@@ -298,6 +298,47 @@ void fixMinArea(const CleanupRequest& req,
       need = on_grid(need + (l.rules.min_area - area + width - 1) / width);
     }
   }
+  // Fallback: split the preferred-direction extension across both sides of an
+  // isolated anchor (e.g. a stacked via between two obstacles) when neither
+  // single-sided extension fits on its own.
+  if (r.size() == 1) {
+    const GridPoint anchor = r.front().p;
+    const int64_t deficit = l.rules.min_area - unionArea(boxes);
+    if (deficit > 0) {
+      int64_t total_need = on_grid((deficit + width - 1) / width);
+      for (int attempt = 0; attempt < 4 && total_need > 0; attempt++) {
+        const int64_t a = on_grid(total_need / 2);
+        const int64_t b = on_grid(total_need - a);
+        const GridPoint tip_pos{anchor.x + static_cast<GeoCoord>(pref.x * a),
+                                anchor.y + static_cast<GeoCoord>(pref.y * a)};
+        const GridPoint tip_neg{anchor.x - static_cast<GeoCoord>(pref.x * b),
+                                anchor.y - static_cast<GeoCoord>(pref.y * b)};
+        const Box ext_pos = wireBox(anchor, tip_pos, l.half_width);
+        const Box ext_neg = wireBox(anchor, tip_neg, l.half_width);
+        const bool ok_pos
+            = a > 0 && (!req.allowed || req.allowed(layer, ext_pos))
+              && (!req.node_allowed || req.node_allowed(layer, tip_pos));
+        const bool ok_neg
+            = b > 0 && (!req.allowed || req.allowed(layer, ext_neg))
+              && (!req.node_allowed || req.node_allowed(layer, tip_neg));
+        if (!ok_pos || !ok_neg) {
+          break;
+        }
+        std::vector<Box> with = boxes;
+        with.push_back(ext_pos);
+        with.push_back(ext_neg);
+        const int64_t area = unionArea(with);
+        if (area >= l.rules.min_area) {
+          patches.push_back({layer, anchor, tip_pos});
+          patches.push_back({layer, anchor, tip_neg});
+          stats.area_fixed++;
+          return;
+        }
+        total_need
+            = on_grid(total_need + (l.rules.min_area - area + width - 1) / width);
+      }
+    }
+  }
 }
 
 }  // namespace
