@@ -1179,7 +1179,7 @@ void BinGrid::scatterDensityAreaInPlace(
   // zero scratch clear/reduce bandwidth, no thread-count ceiling).
   const size_t bytes_per_worker = 2 * count * sizeof(int64_t);
   const size_t max_private_workers
-      = (8 * 1024 * 1024) / std::max<size_t>(1, bytes_per_worker);
+      = (32 * 1024 * 1024) / std::max<size_t>(1, bytes_per_worker);
   if (static_cast<size_t>(parallel_threads) > max_private_workers
       && count >= 65536) {
 #pragma omp parallel num_threads(parallel_threads)

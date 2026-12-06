@@ -282,16 +282,18 @@ class BonnRouteGlobal
     // candidate it maps to (written only when the net's result is applied).
     std::vector<TreeKey> tree_keys;
     int last = -1;
-    double last_log_cost = 0.0;  // log of the oracle value (absolute prices)
+    double last_log_cost = 0.0;      // log of the oracle value (absolute prices)
+    double last_linear_limit = 0.0;  // exp(last_log_cost + log_tol - shift_)
     int chosen = -1;
     bool trivial = false;
     // Single-cell net: the pin stack at `trivial_point`.
     PointT trivial_point;
     int trivial_low = 0;
     int trivial_top = 0;
-    // ln of the congestion-free objective of the phase-0 oracle; together
+    // Congestion-free objective of the phase-0 oracle and its ln; together
     // with the objective price it bounds opt_n(y) from below (reuse
     // certificate, see resourceSharing()).
+    double base_objective = 0.0;
     double log_base_objective = -1e300;
     // Critical-path capacitance weight for timing_extra_space (>= 0).
     double timing_weight = 0.0;
@@ -652,6 +654,7 @@ class BonnRouteGlobal
   std::vector<double> weight_;             // exp(ln y_r - shift_) / norm_cap
   double objective_bound_ = 1.0;
   double shift_ = 0.0;
+  double renorm_log_tolerance_ = 0.0;
   // Separate high-contention atomic/concurrent price scalars onto distinct
   // cache lines to avoid 32-64 core false sharing in concurrent_prices mode.
   alignas(64) double log_objective_price_ = 0.0;

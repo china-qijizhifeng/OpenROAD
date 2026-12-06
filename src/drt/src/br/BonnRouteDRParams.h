@@ -482,7 +482,7 @@ struct BonnRouteDRParams
   // track-graph vertex (and via position) instead of runs, within
   // fast_grid_memory_mb MB of dense arrays, layers taken bottom-up; the
   // other layers keep the run encoding. Same words, same results.
-  bool fast_grid_dense = true;
+  bool fast_grid_dense = false;
   int fast_grid_memory_mb = 512;
   // FlexDR clean-up after BonnRoute. FlexDR's iterations 0-2 run in
   // incremental mode, which reroutes only nets without initial routing

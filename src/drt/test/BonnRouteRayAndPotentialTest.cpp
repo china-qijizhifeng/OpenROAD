@@ -343,7 +343,7 @@ void testRayFastForwardBitExact()
       const int i = static_cast<int>(rng() % g.layers[z].numTracks());
       const int np = g.layers[z].numPositions();
       if (np > 4) {
-        overlay.wiring[FastGridOverlay::key(z, i)].push_back({1, np / 2, 0});
+        overlay.addWiringRun(z, i, {1, np / 2, 0});
       }
       q.overlay = &overlay;
     }

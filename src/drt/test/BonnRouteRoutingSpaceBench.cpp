@@ -987,8 +987,8 @@ int main(int argc, char** argv)
     const Shape& s = shapes[k];
     own.assign(1, {s.layer, PlacedShape{s.rect, s.cls, 3}, kNotRemovable});
     builder.buildOverlay(s.owner, own, overlay);
-    for (const auto& [key, runs] : overlay.wiring) {
-      for (const auto& run : runs) {
+    for (const auto& layer : overlay.wiring) {
+      for (const auto& run : layer.runs) {
         overlay_positions += run.hi - run.lo + 1;
       }
     }

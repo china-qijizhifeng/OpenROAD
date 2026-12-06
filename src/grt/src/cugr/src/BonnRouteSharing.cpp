@@ -587,8 +587,9 @@ void BonnRouteGlobal::applyPrices(const Candidate& candidate)
 // the last per-net update (or a renormalize after it) would have stored.
 void BonnRouteGlobal::refreshWeights()
 {
+  const double sh = shift_;
   for (const uint32_t r : touched_) {
-    weight_[r] = std::exp(log_price_[r] - shift_) / norm_capacity_[r];
+    weight_[r] = std::exp(log_price_[r] - sh) / norm_capacity_[r];
   }
   touched_.clear();
   if (++touched_epoch_ == 0) {
@@ -596,17 +597,24 @@ void BonnRouteGlobal::refreshWeights()
     touched_epoch_ = 1;
   }
   objective_weight_
-      = std::exp(log_objective_price_ - shift_) / objective_bound_;
+      = std::exp(log_objective_price_ - sh) / objective_bound_;
 }
 
 void BonnRouteGlobal::renormalize()
 {
   shift_ = std::max(max_log_price_, log_objective_price_) - kRenormalizeTo;
+  const double sh = shift_;
   for (size_t r = 0; r < log_price_.size(); r++) {
-    weight_[r] = std::exp(log_price_[r] - shift_) / norm_capacity_[r];
+    weight_[r] = std::exp(log_price_[r] - sh) / norm_capacity_[r];
   }
   objective_weight_
-      = std::exp(log_objective_price_ - shift_) / objective_bound_;
+      = std::exp(log_objective_price_ - sh) / objective_bound_;
+  const double tol_minus_sh = renorm_log_tolerance_ - sh;
+  for (NetState& st : states_) {
+    if (st.last >= 0) {
+      st.last_linear_limit = std::exp(st.last_log_cost + tol_minus_sh);
+    }
+  }
 }
 
 int BonnRouteGlobal::insertCandidate(NetState& state, Candidate&& candidate)
@@ -662,6 +670,8 @@ void BonnRouteGlobal::pilot(std::vector<double>* stack_counts)
       zeroSpaceResources(r.candidate, base_power_[i], base_yield_[i]);
       base_timing_[i] = states_[order_[i]].timing_weight * base_power_[i];
     }
+    states_[order_[i]].base_objective
+        = r.ok && r.candidate.objective > 0.0 ? r.candidate.objective : 0.0;
     states_[order_[i]].log_base_objective
         = r.ok && r.candidate.objective > 0.0 ? std::log(r.candidate.objective)
                                               : -1e300;
@@ -752,6 +762,10 @@ void BonnRouteGlobal::resourceSharing()
   log_objective_price_ = std::log(
       objective_bound_ / (typical_capacity * std::max(gcell_objective, 1e-9)));
   const double initial_log_objective = log_objective_price_;
+  const double reuse_mult = 1.0 + std::max(0.0, params_.reuse_tolerance);
+  const double log_tolerance
+      = std::log1p(std::max(0.0, params_.reuse_tolerance));
+  renorm_log_tolerance_ = log_tolerance;
   if (!incremental_mode_) {
     shift_ = 0.0;
     max_log_price_ = 0.0;
@@ -799,8 +813,6 @@ void BonnRouteGlobal::resourceSharing()
   const int batch = params_.batch_size;
   std::vector<Kind> kinds(batch);
   std::vector<OracleResult> results(batch);
-  const double log_tolerance
-      = std::log1p(std::max(0.0, params_.reuse_tolerance));
   if (params_.concurrent_prices) {
     resourceSharingConcurrent(log_tolerance, initial_log_objective);
     return;
@@ -887,6 +899,8 @@ void BonnRouteGlobal::resourceSharing()
     SteadyClock::time_point batch_start;
     SteadyClock::time_point weights_start;
     double batch_log_obj_term = log_objective_price_ - log_obj_bound_val;
+    double batch_obj_weight = objective_weight_;
+    double batch_obj_limit = batch_obj_weight * reuse_mult;
 
     // Single OpenMP parallel region per phase: reuse checks and oracle calls
     // run in parallel in per-batch LPT order, then one single block applies
@@ -901,6 +915,9 @@ void BonnRouteGlobal::resourceSharing()
         if (detailed_timing_) {
           thread_start = SteadyClock::now();
         }
+        const double* weights = weight_.data();
+        const double obj_w = batch_obj_weight;
+        const double obj_lim = batch_obj_limit;
 #pragma omp for schedule(dynamic, 1) nowait
         for (int k = b_begin; k < b_end; k++) {
           const int i = batch_lpt[k];
@@ -908,12 +925,27 @@ void BonnRouteGlobal::resourceSharing()
           const int slot = i - b_begin;
           results[slot].ok = false;
           if (state.last >= 0) {
-            const double now = logCost(state.candidates[state.last]);
-            const double log_objective_bound
-                = batch_log_obj_term + state.log_base_objective;
-            const double bound
-                = std::max(state.last_log_cost, log_objective_bound);
-            if (now - bound <= log_tolerance) {
+            const Candidate& prev = state.candidates[state.last];
+            double cost = obj_w * prev.objective;
+            for (const auto& [r, d] : prev.usage) {
+              cost += weights[r] * d;
+            }
+            const double limit = std::max(
+                state.last_linear_limit, obj_lim * state.base_objective);
+            bool reuse = false;
+            if (cost <= limit * (1.0 - 1e-12)) {
+              reuse = true;
+            } else if (cost > limit * (1.0 + 1e-12)) {
+              reuse = false;
+            } else {
+              const double now = std::log(std::max(cost, 1e-300)) + shift_;
+              const double log_objective_bound
+                  = batch_log_obj_term + state.log_base_objective;
+              const double bound
+                  = std::max(state.last_log_cost, log_objective_bound);
+              reuse = (now - bound <= log_tolerance);
+            }
+            if (reuse) {
               kinds[slot] = Kind::kReuse;
               continue;
             }
@@ -943,7 +975,10 @@ void BonnRouteGlobal::resourceSharing()
           }
           if (r.ok) {
             const auto& usage = resultUsage(state, r);
-            const double cost = linearCost(r.candidate.objective, usage);
+            double cost = obj_w * r.candidate.objective;
+            for (const auto& [res, dem] : usage) {
+              cost += weights[res] * dem;
+            }
             r.log_cost = std::log(std::max(cost, 1e-300)) + shift_;
             if (state.terminals.size() == 2
                 && state.terminals[0].cells.size() == 1
@@ -1023,6 +1058,8 @@ void BonnRouteGlobal::resourceSharing()
               const double log_cost = results[slot].log_cost;
               state.last = storeResult(state, std::move(results[slot]));
               state.last_log_cost = log_cost;
+              state.last_linear_limit
+                  = std::exp(log_cost + log_tolerance - shift_);
             } else {
               reuses_++;
               phase_reuses++;
@@ -1037,6 +1074,8 @@ void BonnRouteGlobal::resourceSharing()
           }
           refreshWeights();
           batch_log_obj_term = log_objective_price_ - log_obj_bound_val;
+          batch_obj_weight = objective_weight_;
+          batch_obj_limit = batch_obj_weight * reuse_mult;
           if (detailed_timing_) {
             const SteadyClock::time_point now = SteadyClock::now();
             phase_time.weights += secondsBetween(weights_start, now);
