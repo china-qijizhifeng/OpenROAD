@@ -903,6 +903,9 @@ void printIterationProgress(utl::Logger* logger,
                             const int num_markers,
                             const int max_perc = 90)
 {
+  if (iter_prog.total_num_workers <= 0) {
+    return;
+  }
   int progress
       = (++iter_prog.cnt_done_workers * 100) / iter_prog.total_num_workers;
   progress = (progress / 10) * 10;  // clip it to multiples of 10%

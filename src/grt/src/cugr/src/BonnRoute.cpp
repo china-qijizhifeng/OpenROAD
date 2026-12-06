@@ -579,6 +579,94 @@ void BonnRouteGlobal::roundAndRepair()
     logger_->report("BonnRoute re-choose: {} candidate changes.", changes);
   }
   report("after re-choose");
+
+  if (params_.objective_polish_passes > 0) {
+    int polish_changes = 0;
+    double obj_before = 0.0;
+    for (const int index : order_) {
+      const NetState& state = states_[index];
+      if (state.chosen >= 0) {
+        obj_before += state.candidates[state.chosen].objective;
+      }
+    }
+    for (int pass = 0; pass < params_.objective_polish_passes; pass++) {
+      int pass_changes = 0;
+      for (const int index : order_) {
+        NetState& state = states_[index];
+        if (state.chosen < 0 || state.candidates.size() < 2) {
+          continue;
+        }
+        const auto& current = state.candidates[state.chosen].usage;
+        auto delta = [&](const std::vector<std::pair<uint32_t, double>>& alt) {
+          double change = 0.0;
+          size_t i = 0;
+          size_t j = 0;
+          while (i < current.size() || j < alt.size()) {
+            uint32_t r;
+            double before_d = 0.0;
+            double after_d = 0.0;
+            if (j == alt.size()
+                || (i < current.size() && current[i].first < alt[j].first)) {
+              r = current[i].first;
+              before_d = current[i++].second;
+            } else if (i == current.size() || alt[j].first < current[i].first) {
+              r = alt[j].first;
+              after_d = alt[j++].second;
+            } else {
+              r = current[i].first;
+              before_d = current[i++].second;
+              after_d = alt[j++].second;
+            }
+            const double base = demand[r] - before_d;
+            change += overflow(r, base + after_d) - overflow(r, demand[r]);
+          }
+          return change;
+        };
+        int best = state.chosen;
+        double best_objective = state.candidates[state.chosen].objective;
+        for (size_t i = 0; i < state.candidates.size(); i++) {
+          const Candidate& c = state.candidates[i];
+          if (static_cast<int>(i) == state.chosen || c.count == 0
+              || c.objective >= best_objective - 1e-9) {
+            continue;
+          }
+          if (delta(c.usage) <= 1e-9) {
+            best = static_cast<int>(i);
+            best_objective = c.objective;
+          }
+        }
+        if (best != state.chosen) {
+          for (const auto& [r, d] : current) {
+            demand[r] -= d;
+          }
+          state.chosen = best;
+          for (const auto& [r, d] : state.candidates[best].usage) {
+            demand[r] += d;
+          }
+          pass_changes++;
+        }
+      }
+      polish_changes += pass_changes;
+      if (pass_changes == 0) {
+        break;
+      }
+    }
+    if (params_.verbose && polish_changes > 0) {
+      double obj_after = 0.0;
+      for (const int index : order_) {
+        const NetState& state = states_[index];
+        if (state.chosen >= 0) {
+          obj_after += state.candidates[state.chosen].objective;
+        }
+      }
+      logger_->report(
+          "BonnRoute objective polish: {} candidate changes (objective {:.1f} "
+          "-> {:.1f}).",
+          polish_changes,
+          obj_before,
+          obj_after);
+    }
+  }
 }
 
 void BonnRouteGlobal::commit()

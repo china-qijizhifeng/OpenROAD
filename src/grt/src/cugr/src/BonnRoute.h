@@ -79,6 +79,10 @@ struct BonnRouteParams
   // Randomized rounding seed and re-choose passes.
   unsigned seed = 1;
   int repair_passes = 8;
+  // Zero-overflow objective polish passes after repair_passes: switches nets
+  // to lower-objective candidates already explored in resource sharing when
+  // doing so does not increase overflow on any edge.
+  int objective_polish_passes = 2;
   // Pins as vertex sets V_p (Sec. 2.1): the cells of the pin's access
   // points (shape cells for a pin without any); false = one pre-selected
   // cell per pin.
