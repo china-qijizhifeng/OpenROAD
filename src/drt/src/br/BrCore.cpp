@@ -1067,6 +1067,593 @@ void PathSearch::runFastLoop()
   }
 }
 
+void PathSearch::initSearchState(const SearchRequest& request)
+{
+  {
+    // Item::order field widths from the largest track and position counts.
+    int tracks = 1;
+    int positions = 1;
+    for (const TrackLayer& l : graph_.layers) {
+      tracks = std::max(tracks, l.numTracks());
+      positions = std::max(positions, l.numPositions());
+    }
+    if (!order_.setup(graph_.numLayers(), tracks, positions)) {
+      throw std::length_error("PathSearch: track graph too large for Item");
+    }
+  }
+  boxes_.setup(request,
+               via_prefix_,
+               min_via_cost_,
+               request.ray_fast_forward ? min_wire_rate_ : 0);
+  setupWindow(request);
+  window_ready_ = true;
+}
+
+bool PathSearch::tryFastPatternPath(const SearchRequest& request,
+                                    SearchResult& result)
+{
+  bool any_unidir = false;
+  for (int z = 0; z < graph_.numLayers(); z++) {
+    if (!graph_.layers[z].jogs) {
+      any_unidir = true;
+      break;
+    }
+  }
+  const size_t max_ep = any_unidir ? 32 : 8;
+  if (!request.pattern_fast_path || request.ripup
+      || request.wire_type >= grid_.numWireTypes()
+      || AccessFootprint::currentForRead() != nullptr
+      || !request.discounts.empty() || !request.layer_wire_penalty.empty()
+      || request.spread_min_level > 1 || request.sources.empty()
+      || request.targets.empty() || request.sources.size() > max_ep
+      || request.targets.size() > max_ep
+      || (request.label_limit > 0 && request.label_limit < 4096)) {
+    return false;
+  }
+
+  const int num_layers = graph_.numLayers();
+  const Cost wu = graph_.wire_unit;
+  for (int z = 0; z < num_layers; z++) {
+    const TrackLayer& l = graph_.layers[z];
+    if (l.jogs && (l.jog_factor < wu || l.jog_factor_low < wu)) {
+      return false;
+    }
+  }
+  const Region& region = *request.region;
+  const int tiles_y = region.tiles_y;
+  const int wire_type = request.wire_type;
+  const int s_wire = FastGrid::wiringShift(wire_type, 0);
+  const int s_via_up = FastGrid::wiringShift(wire_type, 2);
+  const int s_via_down = FastGrid::wiringShift(wire_type, 3);
+  const int s_cut0 = FastGrid::viaShift(wire_type, 0);
+  const int s_cut1 = FastGrid::viaShift(wire_type, 1);
+  const bool has_spread
+      = request.spread_cost != 0 && request.spread_tiles != nullptr;
+  const bool has_corridor = request.corridor_cost_percent != 0;
+  const SameNetVias* same_net = request.same_net_vias;
+
+  struct Endpoint
+  {
+    size_t vertex;
+    int z;
+    int i;
+    int j;
+    Coord x;
+    Coord y;
+    Cost cost;
+    int aux;
+  };
+  std::array<Endpoint, 32> srcs{};
+  int n_src = 0;
+  for (size_t k = 0; k < request.sources.size(); k++) {
+    const auto [v, c] = request.sources[k];
+    bool dup = false;
+    for (int s = 0; s < n_src; s++) {
+      if (srcs[s].vertex == v) {
+        if (c < srcs[s].cost) {
+          srcs[s].cost = c;
+          srcs[s].aux = static_cast<int>(k);
+        }
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) {
+      int z, i, j;
+      graph_.decode(v, z, i, j);
+      const auto [x, y] = graph_.layers[z].point(i, j);
+      srcs[n_src++] = {v, z, i, j, x, y, c, static_cast<int>(k)};
+    }
+  }
+  std::array<Endpoint, 32> tgts{};
+  int n_tgt = 0;
+  for (size_t k = 0; k < request.targets.size(); k++) {
+    const SearchRequest::Target& t = request.targets[k];
+    bool dup = false;
+    for (int q = 0; q < n_tgt; q++) {
+      if (tgts[q].vertex == t.vertex) {
+        if (t.cost < tgts[q].cost) {
+          tgts[q].cost = t.cost;
+          tgts[q].aux = static_cast<int>(k);
+        }
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) {
+      int z, i, j;
+      graph_.decode(t.vertex, z, i, j);
+      const auto [x, y] = graph_.layers[z].point(i, j);
+      tgts[n_tgt++] = {t.vertex, z, i, j, x, y, t.cost, static_cast<int>(k)};
+    }
+  }
+
+  // Exact admissible lower bound for every (source, target) pair.
+  auto two_via_lb = [&](const int z) -> Cost {
+    Cost c = kInfCost;
+    if (z + 1 < num_layers) {
+      c = std::min(c, 2 * graph_.via_cost[z]);
+    }
+    if (z > 0) {
+      c = std::min(c, 2 * graph_.via_cost[z - 1]);
+    }
+    return c;
+  };
+  auto pair_lb = [&](const Endpoint& s, const Endpoint& t) -> Cost {
+    const Cost dx = std::abs(s.x - t.x);
+    const Cost dy = std::abs(s.y - t.y);
+    const Cost via = std::abs(via_prefix_[t.z] - via_prefix_[s.z]);
+    Cost lb = s.cost + t.cost + (dx + dy) * wu + via;
+    if (s.z == t.z && s.i != t.i) {
+      const TrackLayer& l = graph_.layers[s.z];
+      const Cost d_perp = l.horizontal ? dy : dx;
+      Cost extra = two_via_lb(s.z);
+      if (l.jogs) {
+        const Cost min_jf
+            = request.jog_low_tiles != nullptr
+                  ? std::min(l.jog_factor, l.jog_factor_low)
+                  : l.jog_factor;
+        if (min_jf > wu) {
+          extra = std::min(extra, d_perp * (min_jf - wu));
+        } else {
+          extra = 0;
+        }
+      }
+      if (extra >= kInfCost) {
+        return kInfCost;
+      }
+      lb += extra;
+    }
+    return lb;
+  };
+
+  Cost global_min_lb = kInfCost;
+  struct PairCand
+  {
+    int si;
+    int ti;
+  };
+  std::array<PairCand, 32> tied{};
+  const int max_tied = any_unidir ? 32 : 8;
+  int n_tied = 0;
+  for (int si = 0; si < n_src; si++) {
+    for (int ti = 0; ti < n_tgt; ti++) {
+      const Cost lb = pair_lb(srcs[si], tgts[ti]);
+      if (lb < global_min_lb) {
+        global_min_lb = lb;
+        n_tied = 0;
+        tied[n_tied++] = {si, ti};
+      } else if (lb == global_min_lb && n_tied < max_tied) {
+        tied[n_tied++] = {si, ti};
+      }
+    }
+  }
+  if (global_min_lb >= kInfCost || n_tied == 0) {
+    return false;
+  }
+  if (n_tied > 1) {
+    std::sort(tied.begin(),
+              tied.begin() + n_tied,
+              [&](const PairCand& a, const PairCand& b) {
+                const Endpoint& ta = tgts[a.ti];
+                const Endpoint& tb = tgts[b.ti];
+                if (ta.vertex != tb.vertex) {
+                  return ta.vertex < tb.vertex;
+                }
+                return srcs[a.si].vertex < srcs[b.si].vertex;
+              });
+  }
+
+  std::vector<size_t> path_fwd;
+  path_fwd.reserve(64);
+
+  auto check_wire_run = [&](const int z,
+                            const int i,
+                            const int j0,
+                            const int j1,
+                            const bool start_is_source,
+                            Cost& cost_acc) -> bool {
+    if (j0 == j1) {
+      return true;
+    }
+    const TrackLayer& layer = graph_.layers[z];
+    const int d = j1 > j0 ? 1 : -1;
+    const bool horiz = layer.horizontal;
+    const int tt = layer.track_tile[i];
+    const uint8_t* const reg_z = region.allowed[z].data();
+    const uint8_t* const spread_z
+        = has_spread ? (*request.spread_tiles)[z].data() : nullptr;
+    const int num_tracks = layer.numTracks();
+
+    uint64_t own_word = reader_.wiringWordUnchecked(z, i, j0);
+    counters_.fast_grid++;
+    RipupLevel own_wire = FastGrid::field(own_word, s_wire);
+    if (!start_is_source && own_wire != kLegal) {
+      return false;
+    }
+    for (int cj = j0; cj != j1;) {
+      const int j2 = cj + d;
+      const int pt2 = layer.pos_tile[j2];
+      const size_t tidx
+          = horiz ? static_cast<size_t>(pt2) * tiles_y + tt
+                  : static_cast<size_t>(tt) * tiles_y + pt2;
+      const uint8_t cell2 = reg_z[tidx];
+      if (cell2 == 0 || (has_corridor && cell2 == 2)) {
+        return false;
+      }
+      const uint64_t next_word = reader_.wiringWordUnchecked(z, i, j2);
+      counters_.fast_grid++;
+      const RipupLevel lw = FastGrid::field(next_word, s_wire);
+      if (lw != kLegal) {
+        return false;
+      }
+      const uint64_t lower_word = d > 0 ? own_word : next_word;
+      if ((lower_word >> FastGrid::kWireEdgeBit) & 1) [[unlikely]] {
+        if (oracleEdgeLevel(z, i, d > 0 ? cj : j2, kWireEdge) != kLegal) {
+          return false;
+        }
+      }
+      if (has_spread && spread_z[tidx] != 0) {
+        if (i > 0
+            && FastGrid::field(reader_.wiringWordUnchecked(z, i - 1, j2), s_wire)
+                   != kLegal) {
+          return false;
+        }
+        if (i + 1 < num_tracks
+            && FastGrid::field(reader_.wiringWordUnchecked(z, i + 1, j2), s_wire)
+                   != kLegal) {
+          return false;
+        }
+      }
+      cost_acc += (d > 0 ? (layer.positions[j2] - layer.positions[cj])
+                         : (layer.positions[cj] - layer.positions[j2]))
+                  * wu;
+      path_fwd.push_back(graph_.vertex(z, i, j2));
+      own_word = next_word;
+      own_wire = lw;
+      cj = j2;
+    }
+    return true;
+  };
+
+  auto check_via = [&](const int z_from,
+                       const int i_from,
+                       const int j_from,
+                       const int z_to,
+                       int& i_to,
+                       int& j_to,
+                       At& last_via,
+                       Cost& cost_acc) -> bool {
+    const TrackLayer& l_from = graph_.layers[z_from];
+    int zv = 0;
+    int vi = 0;
+    int vj = 0;
+    if (z_to == z_from + 1) {
+      i_to = l_from.up_track[j_from];
+      j_to = l_from.up_pos[i_from];
+      if (i_to < 0 || j_to < 0
+          || !region.contains(graph_.layers[z_to], z_to, i_to, j_to)) {
+        return false;
+      }
+      const uint64_t pw = reader_.wiringWordUnchecked(z_from, i_from, j_from);
+      counters_.fast_grid++;
+      if (FastGrid::field(pw, s_via_up) != kLegal) {
+        return false;
+      }
+      const int c_idx = grid_.viaIndex(z_from, j_from);
+      if (c_idx < 0) {
+        return false;
+      }
+      const uint64_t vw = reader_.viaWordUnchecked(z_from, i_from, c_idx);
+      counters_.fast_grid++;
+      if (FastGrid::field(vw, s_cut0) != kLegal
+          || FastGrid::field(vw, s_cut1) != kLegal) {
+        return false;
+      }
+      const uint64_t tw = reader_.wiringWordUnchecked(z_to, i_to, j_to);
+      counters_.fast_grid++;
+      if (FastGrid::field(tw, s_via_down) != kLegal) {
+        return false;
+      }
+      zv = z_from;
+      vi = i_from;
+      vj = j_from;
+    } else if (z_to == z_from - 1) {
+      i_to = l_from.down_track[j_from];
+      j_to = l_from.down_pos[i_from];
+      if (i_to < 0 || j_to < 0
+          || !region.contains(graph_.layers[z_to], z_to, i_to, j_to)) {
+        return false;
+      }
+      const uint64_t tw = reader_.wiringWordUnchecked(z_from, i_from, j_from);
+      counters_.fast_grid++;
+      if (FastGrid::field(tw, s_via_down) != kLegal) {
+        return false;
+      }
+      const int c_idx = grid_.viaIndex(z_to, j_to);
+      if (c_idx < 0) {
+        return false;
+      }
+      const uint64_t pw = reader_.wiringWordUnchecked(z_to, i_to, j_to);
+      counters_.fast_grid++;
+      if (FastGrid::field(pw, s_via_up) != kLegal) {
+        return false;
+      }
+      const uint64_t vw = reader_.viaWordUnchecked(z_to, i_to, c_idx);
+      counters_.fast_grid++;
+      if (FastGrid::field(vw, s_cut0) != kLegal
+          || FastGrid::field(vw, s_cut1) != kLegal) {
+        return false;
+      }
+      zv = z_to;
+      vi = i_to;
+      vj = j_to;
+    } else {
+      return false;
+    }
+    if (same_net != nullptr && same_net->active(zv)) {
+      if (!same_net->allowed(zv, vi, vj)) {
+        return false;
+      }
+      if (last_via.z == zv) {
+        const auto [x0, y0] = graph_.layers[zv].point(last_via.i, last_via.j);
+        const auto [x1, y1] = graph_.layers[zv].point(vi, vj);
+        if (std::abs(x1 - x0) <= same_net->reach
+            && std::abs(y1 - y0) <= same_net->reach
+            && !same_net->pairAllowed(
+                zv, vi, vj, last_via.i, last_via.j, z_from)) {
+          return false;
+        }
+      }
+    }
+    last_via = At{zv, vi, vj};
+    cost_acc += graph_.via_cost[zv];
+    path_fwd.push_back(graph_.vertex(z_to, i_to, j_to));
+    return true;
+  };
+
+  auto accept = [&](const Endpoint& t, const Cost total_cost) -> bool {
+    if (path_fwd.empty() || path_fwd.back() != t.vertex
+        || total_cost > global_min_lb) {
+      return false;
+    }
+    result.found = true;
+    result.cost = total_cost;
+    result.target_id = request.targets[t.aux].id;
+    result.target_vertex = t.vertex;
+    result.path.assign(path_fwd.rbegin(), path_fwd.rend());
+    result.fast_grid_queries = counters_.fast_grid;
+    result.checker_queries = counters_.checker;
+    result.pattern_fast_hits = 1;
+    return true;
+  };
+
+  for (int p = 0; p < n_tied; p++) {
+    const Endpoint& s = srcs[tied[p].si];
+    const Endpoint& t = tgts[tied[p].ti];
+
+    // Pattern 0: 0-hop (source == target).
+    if (s.vertex == t.vertex) {
+      path_fwd.clear();
+      path_fwd.push_back(s.vertex);
+      if (accept(t, s.cost + t.cost)) {
+        return true;
+      }
+      continue;
+    }
+
+    // Pattern 1: 0-bend straight preferred-direction run (same layer & track).
+    if (s.z == t.z && s.i == t.i) {
+      path_fwd.clear();
+      path_fwd.push_back(s.vertex);
+      Cost c = s.cost;
+      if (check_wire_run(s.z, s.i, s.j, t.j, true, c) && accept(t, c + t.cost)) {
+        return true;
+      }
+      continue;
+    }
+
+    // Pattern 2: pure vertical via stack (same (x, y), different layers).
+    if (s.x == t.x && s.y == t.y && s.z != t.z) {
+      path_fwd.clear();
+      path_fwd.push_back(s.vertex);
+      Cost c = s.cost;
+      At last_via{-1, 0, 0};
+      int cz = s.z;
+      int ci = s.i;
+      int cj = s.j;
+      const int dz = t.z > s.z ? 1 : -1;
+      bool ok = true;
+      while (cz != t.z) {
+        int ni = 0;
+        int nj = 0;
+        if (!check_via(cz, ci, cj, cz + dz, ni, nj, last_via, c)) {
+          ok = false;
+          break;
+        }
+        cz += dz;
+        ci = ni;
+        cj = nj;
+      }
+      if (ok && accept(t, c + t.cost)) {
+        return true;
+      }
+      continue;
+    }
+
+    // Pattern 3: 1-bend L-shape across adjacent orthogonal layers.
+    if (std::abs(s.z - t.z) == 1
+        && graph_.layers[s.z].horizontal != graph_.layers[t.z].horizontal) {
+      const int j_corner = t.z > s.z ? graph_.layers[t.z].down_pos[t.i]
+                                     : graph_.layers[t.z].up_pos[t.i];
+      if (j_corner >= 0) {
+        path_fwd.clear();
+        path_fwd.push_back(s.vertex);
+        Cost c = s.cost;
+        At last_via{-1, 0, 0};
+        int ni = 0;
+        int nj = 0;
+        if (check_wire_run(s.z, s.i, s.j, j_corner, true, c)
+            && check_via(s.z, s.i, j_corner, t.z, ni, nj, last_via, c)
+            && ni == t.i
+            && check_wire_run(t.z, t.i, nj, t.j, false, c)
+            && accept(t, c + t.cost)) {
+          return true;
+        }
+      }
+      continue;
+    }
+
+    // Pattern 4: same layer, different tracks (2-bend Z-shape on
+    // unidirectional layers where jogs are forbidden and Z is the unique
+    // minimum-via family; on bidirectional layers let A* preserve its exact
+    // VertexOrder tie-breaking so via placement does not cluster at sources).
+    if (s.z == t.z && s.i != t.i) {
+      const TrackLayer& l = graph_.layers[s.z];
+      if (l.jogs) {
+        continue;
+      }
+      const Cost two_v = two_via_lb(s.z);
+      // 2-bend Z-shape via adjacent orthogonal layer z_mid.
+      int adj[2] = {-1, -1};
+      int n_adj = 0;
+      if (s.z + 1 < num_layers
+          && graph_.layers[s.z + 1].horizontal != l.horizontal
+          && 2 * graph_.via_cost[s.z] == two_v) {
+        adj[n_adj++] = s.z + 1;
+      }
+      if (s.z > 0 && graph_.layers[s.z - 1].horizontal != l.horizontal
+          && 2 * graph_.via_cost[s.z - 1] == two_v) {
+        adj[n_adj++] = s.z - 1;
+      }
+      for (int a = 0; a < n_adj; a++) {
+        const int zm = adj[a];
+        const int j_m1 = zm > s.z ? l.up_pos[t.i] : l.down_pos[t.i];
+        if (j_m1 < 0) {
+          continue;
+        }
+        // Z1: via at source, run on zm, via back to s.z, run to target.
+        {
+          path_fwd.clear();
+          path_fwd.push_back(s.vertex);
+          Cost c = s.cost;
+          At last_via{-1, 0, 0};
+          int im = 0;
+          int jm0 = 0;
+          int il = 0;
+          int jl = 0;
+          if (check_via(s.z, s.i, s.j, zm, im, jm0, last_via, c)
+              && check_wire_run(zm, im, jm0, j_m1, false, c)
+              && check_via(zm, im, j_m1, s.z, il, jl, last_via, c)
+              && il == t.i
+              && check_wire_run(s.z, t.i, jl, t.j, false, c)
+              && accept(t, c + t.cost)) {
+            return true;
+          }
+        }
+        // Z2: run on s.z to t.j, via to zm, run on zm, via at target.
+        if (s.j != t.j) {
+          path_fwd.clear();
+          path_fwd.push_back(s.vertex);
+          Cost c = s.cost;
+          At last_via{-1, 0, 0};
+          int im = 0;
+          int jm0 = 0;
+          int il = 0;
+          int jl = 0;
+          if (check_wire_run(s.z, s.i, s.j, t.j, true, c)
+              && check_via(s.z, s.i, t.j, zm, im, jm0, last_via, c)
+              && check_wire_run(zm, im, jm0, j_m1, false, c)
+              && check_via(zm, im, j_m1, s.z, il, jl, last_via, c)
+              && il == t.i && jl == t.j
+              && accept(t, c + t.cost)) {
+            return true;
+          }
+        }
+      }
+      continue;
+    }
+
+    // Pattern 5: 2-layer separation (|s.z - t.z| == 2, middle layer zm) on
+    // unidirectional stacks.
+    if (std::abs(s.z - t.z) == 2 && !graph_.layers[s.z].jogs) {
+      const int zm = (s.z + t.z) / 2;
+      if (graph_.layers[s.z].horizontal == graph_.layers[t.z].horizontal
+          && graph_.layers[s.z].horizontal != graph_.layers[zm].horizontal) {
+        const int j_m1 = t.z > zm ? graph_.layers[t.z].down_pos[t.i]
+                                  : graph_.layers[t.z].up_pos[t.i];
+        if (j_m1 >= 0) {
+          // 5a: via at source -> run on zm -> via to t.z -> run on t.z.
+          {
+            path_fwd.clear();
+            path_fwd.push_back(s.vertex);
+            Cost c = s.cost;
+            At last_via{-1, 0, 0};
+            int im = 0;
+            int jm0 = 0;
+            int il = 0;
+            int jl = 0;
+            if (check_via(s.z, s.i, s.j, zm, im, jm0, last_via, c)
+                && check_wire_run(zm, im, jm0, j_m1, false, c)
+                && check_via(zm, im, j_m1, t.z, il, jl, last_via, c)
+                && il == t.i
+                && check_wire_run(t.z, t.i, jl, t.j, false, c)
+                && accept(t, c + t.cost)) {
+              return true;
+            }
+          }
+          // 5b: run on s.z -> via to zm -> run on zm -> via at target.
+          const int im_t = t.z > zm ? graph_.layers[t.z].down_track[t.j]
+                                    : graph_.layers[t.z].up_track[t.j];
+          if (im_t >= 0) {
+            const int j_turn = s.z < zm ? graph_.layers[zm].down_pos[im_t]
+                                        : graph_.layers[zm].up_pos[im_t];
+            if (j_turn >= 0 && j_turn != s.j) {
+              path_fwd.clear();
+              path_fwd.push_back(s.vertex);
+              Cost c = s.cost;
+              At last_via{-1, 0, 0};
+              int im = 0;
+              int jm0 = 0;
+              int il = 0;
+              int jl = 0;
+              if (check_wire_run(s.z, s.i, s.j, j_turn, true, c)
+                  && check_via(s.z, s.i, j_turn, zm, im, jm0, last_via, c)
+                  && check_wire_run(zm, im, jm0, j_m1, false, c)
+                  && check_via(zm, im, j_m1, t.z, il, jl, last_via, c)
+                  && il == t.i && jl == t.j
+                  && accept(t, c + t.cost)) {
+                return true;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
 SearchResult PathSearch::run(const SearchRequest& request)
 {
   SearchResult result = runPlain(request);
@@ -1081,6 +1668,7 @@ SearchResult PathSearch::runPlain(const SearchRequest& request)
   SearchResult result;
   req_ = &request;
   res_ = &result;
+  window_ready_ = false;
   simple_oracle_ = request.future_cost != nullptr
                        ? request.future_cost->asSimplePotential()
                        : nullptr;
@@ -1102,25 +1690,12 @@ SearchResult PathSearch::runPlain(const SearchRequest& request)
   if (min_wire_rate_ == kInfCost) {
     min_wire_rate_ = base_wire_rate;
   }
+  if (tryFastPatternPath(request, result)) {
+    return result;
+  }
   queue_.clear();
   const int64_t held_before = queue_.heldPops();
-  {
-    // Item::order field widths from the largest track and position counts.
-    int tracks = 1;
-    int positions = 1;
-    for (const TrackLayer& l : graph_.layers) {
-      tracks = std::max(tracks, l.numTracks());
-      positions = std::max(positions, l.numPositions());
-    }
-    if (!order_.setup(graph_.numLayers(), tracks, positions)) {
-      throw std::length_error("PathSearch: track graph too large for Item");
-    }
-  }
-  boxes_.setup(request,
-               via_prefix_,
-               min_via_cost_,
-               request.ray_fast_forward ? min_wire_rate_ : 0);
-  setupWindow(request);
+  initSearchState(request);
 
   for (size_t t = 0; t < request.targets.size(); t++) {
     int z, i, j;

@@ -261,6 +261,9 @@ struct BonnRouteDRParams
   // direction ray fast-forward with single-unpack fast-grid words and
   // neighbor-track spread/jog reuse. Bit-exact with the plain vertex search.
   bool ray_fast_forward = true;
+  // Vertex search: exact O(1) L/Z pattern probe before setting up the search
+  // window and A* heap (accepts only globally optimal legal paths).
+  bool pattern_fast_path = true;
   // Debug: repeat every search that used a potential with pi_H and count
   // cost differences (a feasible potential has none).
   bool potential_check = false;
@@ -279,6 +282,16 @@ struct BonnRouteDRParams
   // Also the reverse: a wire on the lower layer between two vias up (nothing
   // else of the net on it) becomes a wrong-way wire on the upper layer.
   bool collapse_lower_bridges = true;
+  // Honor GR antenna jumpers (net->hasJumpers()): penalize off-guide tiles
+  // during search and skip collapsing upper bridges on jumpered nets.
+  bool preserve_antenna_jumpers = true;
+  // Post-route DRC-verified antenna layer-jumper insertion before writeNets()
+  // to resolve residual lower-layer antenna violations without diode ECOs.
+  bool post_route_antenna_jumpers = true;
+  // Post-route multi-cut (double-via) DFM upgrade before writeNets():
+  // 0 = off, 1 = explicit LEF multi-cut vias only, 2 = also synthesize
+  // 1x2 / 2x1 double-cut vias from VIARULE GENERATE rules.
+  int multi_cut_vias = 1;
   // Also spread on layers whose wires must stay on tracks in the preferred
   // direction (unidirectional, LEF58 right-way-on-grid-only).
   bool spread_unidirectional = false;

@@ -596,6 +596,9 @@ bool PathSearch::runLabelled(const Cost plain_cost,
                              bool& stopped)
 {
   const SearchRequest& request = *req_;
+  if (!window_ready_) {
+    initSearchState(request);
+  }
   SameNetLabels& rules = *request.same_net_labels;
   label_nodes_.clear();
   label_table_.assign(1024, 0);

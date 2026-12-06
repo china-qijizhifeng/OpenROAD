@@ -1024,6 +1024,7 @@ bool BonnRouteDRImpl::connectInRegion(
   req.corridor_cost_percent = params_.corridor_cost;
   req.use_intervals = params_.use_intervals;
   req.ray_fast_forward = params_.ray_fast_forward;
+  req.pattern_fast_path = params_.pattern_fast_path;
   req.interval_via_property = params_.interval_via_property;
   req.interval_nearest_first = params_.interval_nearest_first;
   req.exact_future_cost = params_.exact_future_cost;
@@ -1495,6 +1496,7 @@ bool BonnRouteDRImpl::connectInRegion(
     worker.heap_pops += res.heap_pops;
     worker.held_pops += res.held_pops;
     worker.ray_inline_steps += res.ray_inline_steps;
+    worker.pattern_fast_hits += res.pattern_fast_hits;
     worker.settled += res.settled;
     worker.fast_grid_queries += res.fast_grid_queries;
     worker.checker_queries += res.checker_queries;

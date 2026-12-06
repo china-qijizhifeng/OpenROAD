@@ -47,6 +47,7 @@ void BonnRouteDRParams::applyProfile(const int which)
     potential = 2;
     target_box_clustering = true;
     ray_fast_forward = true;
+    pattern_fast_path = true;
     spreading = true;
   }
   partitions = true;
@@ -163,6 +164,8 @@ bool BonnRouteDRParams::set(const std::string& name, const double value)
     target_box_clustering = v != 0;
   } else if (name == "ray_fast_forward") {
     ray_fast_forward = v != 0;
+  } else if (name == "pattern_fast_path") {
+    pattern_fast_path = v != 0;
   } else if (name == "exact_future_cost") {
     exact_future_cost = v != 0;
   } else if (name == "potential_check") {
@@ -279,6 +282,12 @@ bool BonnRouteDRParams::set(const std::string& name, const double value)
     collapse_bridges = v != 0;
   } else if (name == "collapse_lower_bridges") {
     collapse_lower_bridges = v != 0;
+  } else if (name == "preserve_antenna_jumpers") {
+    preserve_antenna_jumpers = v != 0;
+  } else if (name == "post_route_antenna_jumpers") {
+    post_route_antenna_jumpers = v != 0;
+  } else if (name == "multi_cut_vias") {
+    multi_cut_vias = std::clamp(v, 0, 2);
   } else if (name == "spread_unidirectional") {
     spread_unidirectional = v != 0;
   } else if (name == "spread_cost") {
