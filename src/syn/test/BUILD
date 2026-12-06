@@ -62,6 +62,19 @@ cc_test(
 )
 
 cc_test(
+    name = "physical_context_test",
+    srcs = ["physical_context_test.cc"],
+    deps = [
+        "//src/fusion",
+        "//src/odb/src/db",
+        "//src/odb/test/cpp/helper",
+        "//src/syn:physical",
+        "//src/syn/src/ir",
+        "@googletest//:gtest",
+    ],
+)
+
+cc_test(
     name = "opt_test",
     srcs = [
         "equivalence_check.h",
