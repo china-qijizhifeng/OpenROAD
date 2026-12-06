@@ -127,6 +127,9 @@ class MoveCommitter
   // applied.
   void acceptPendingMoves();
   void rejectPendingMoves();
+  // Records an externally committed move (e.g. applied via FusionTx inside
+  // SetupFusionPolicy) into the optimizer's progress table and summary totals.
+  void recordExternalCommittedMove(MoveType type, sta::Instance* inst);
   // Remove one native cell move from the current pending level after the
   // caller swapped the cell back inside the open journal. Does not edit the
   // database or settle the profiler; returns false if the result is

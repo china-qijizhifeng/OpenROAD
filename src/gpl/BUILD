@@ -192,6 +192,7 @@ cc_library(
     deps = [
         "//src/dbSta",
         "//src/dbSta:dbNetwork",
+        "//src/fusion",
         "//src/grt",
         "//src/odb/src/db",
         "//src/ppl",

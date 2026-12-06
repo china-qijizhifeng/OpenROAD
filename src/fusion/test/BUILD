@@ -147,3 +147,29 @@ cc_test(
         "@googletest//:gtest",
     ],
 )
+
+cc_test(
+    name = "TestFusionEngineWiring",
+    srcs = ["TestFusionEngineWiring.cpp"],
+    deps = [
+        "//src/ant",
+        "//src/cts:skew_schedule",
+        "//src/dbSta",
+        "//src/dbSta:dbNetwork",
+        "//src/dpl",
+        "//src/drt:bonnroute_core",
+        "//src/est",
+        "//src/fusion",
+        "//src/gpl",
+        "//src/grt",
+        "//src/odb/src/db",
+        "//src/rsz",
+        "//src/sta:opensta_lib",
+        "//src/stt",
+        "//src/tst",
+        "//src/tst:loaded_design",
+        "//src/utl",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)

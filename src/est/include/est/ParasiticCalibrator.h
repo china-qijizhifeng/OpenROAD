@@ -11,6 +11,7 @@
 #include "fusion/FusionStore.h"
 
 namespace odb {
+class dbBlock;
 class dbTech;
 }  // namespace odb
 
@@ -112,6 +113,15 @@ class ParasiticCalibrator
                                 const odb::dbTech* tech,
                                 int corner_idx,
                                 int layer_idx) const;
+
+  // Reads Tier-3 extracted parasitics populated in ODB (e.g. by OpenRCX
+  // rcx::Ext::extract() into dbRSeg/dbCapNode) and fits calibration factors
+  // against each live net's Tier-0/1/2 estimate in `store`. Returns the number
+  // of reference nets sampled.
+  uint32_t recordFromBlockExtraction(odb::dbBlock* block,
+                                     const ord::fusion::FusionStore& store,
+                                     int corner_idx = 0,
+                                     int layer_idx = 0);
 
   // In-loop SI delta-delay model using timing-window overlap and Miller
   // switching factor k in [0, 2].

@@ -155,6 +155,7 @@ struct RouteBaseVars
 
   // targetRC metric coefficients.
   const float rcK1, rcK2, rcK3, rcK4;
+  const float pinAccessRiskWeight;
 };
 
 class RouteBase

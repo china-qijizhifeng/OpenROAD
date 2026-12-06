@@ -8,14 +8,17 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <vector>
 
+#include "br/BrPatchEco.h"
 #include "odb/geom.h"
 
 namespace odb {
 class dbBlock;
-}
+class dbNet;
+}  // namespace odb
 
 namespace utl {
 class Logger;
@@ -58,6 +61,21 @@ class BonnRouteDR
   // that need routing against the existing routing and writes them;
   // `regions` receives the areas FlexDR checks afterwards.
   void routeIncremental(std::vector<odb::Rect>& regions);
+
+  // Opt-in Patch Co-ECO callback invoked when unrouted failing nets remain
+  // after serial rip-up in main(). Returning true indicates a legal local
+  // placement/orientation fix was committed (e.g. via PatchEcoCoordinator) and
+  // triggers a bounded retry on the affected nets.
+  using PatchEcoCallback = std::function<bool(const br::PatchEcoRequest&)>;
+  void setPatchEcoCallback(PatchEcoCallback cb);
+
+  // Builds a canonical deterministic PatchEcoRequest from a set of failing ODB
+  // nets (union bounding box, sorted net IDs, and sorted non-fixed candidate
+  // instance IDs).
+  static br::PatchEcoRequest buildPatchEcoRequest(
+      odb::dbBlock* block,
+      const std::vector<odb::dbNet*>& failing_nets,
+      br::PatchEcoTrigger trigger = br::PatchEcoTrigger::kDrcStuck);
 
  private:
   std::unique_ptr<BonnRouteDRImpl> impl_;

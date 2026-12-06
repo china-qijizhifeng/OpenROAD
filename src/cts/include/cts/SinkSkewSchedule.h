@@ -8,6 +8,7 @@
 #include <vector>
 
 namespace odb {
+class dbBlock;
 class dbInst;
 }  // namespace odb
 
@@ -38,6 +39,13 @@ class SinkSkewSchedule
 
   void setTargetLatency(const odb::dbInst* inst, double target_seconds);
   void setTargetLatencyById(uint32_t inst_id, double target_seconds);
+
+  // Loads per-instance useful-skew targets written by rsz::computeSkewBudget()
+  // (default property name "useful_skew_target") directly from ODB. Returns
+  // the number of annotated instances loaded.
+  uint32_t loadFromBlockProperties(odb::dbBlock* block,
+                                   const char* prop_name = "useful_skew_target",
+                                   bool normalize_one_sided = true);
 
   bool hasTargetLatency(const odb::dbInst* inst) const;
   double targetLatency(const odb::dbInst* inst) const;

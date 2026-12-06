@@ -31,6 +31,7 @@
 #include "br/BrOffTrackSearch.h"
 #include "br/BrOrderedBoxSchedule.h"
 #include "br/BrPartialRipup.h"
+#include "br/BrPatchEco.h"
 #include "br/BrPathCleanup.h"
 #include "br/BrPinAccess.h"
 #include "br/BrPotentialOracle.h"
@@ -176,6 +177,10 @@ class BonnRouteDRImpl
   // that need routing against the existing routing and writes them;
   // `regions` receives the areas FlexDR checks afterwards.
   void routeIncremental(std::vector<odb::Rect>& regions);
+  void setPatchEcoCallback(BonnRouteDR::PatchEcoCallback cb)
+  {
+    patch_eco_cb_ = std::move(cb);
+  }
 
  private:
   struct LayerInfo
@@ -268,12 +273,12 @@ class BonnRouteDRImpl
   enum RipupOutcome : uint8_t
   {
     kRipupNotStarted = 0,
-    kRipupBudget,        // the phase's effort budget was used up
-    kRipupDepth,         // ripup_depth reached
-    kRipupNoPath,        // no path in rip-up mode (LeftStep says why)
-    kRipupVictimLimit,   // a victim was ripped up max_ripups times already
-    kRipupVictimFailed,  // a victim could not be routed again
-    kRipupVictimLevel,   // a victim above the pass's rip-up level
+    kRipupBudget,         // the phase's effort budget was used up
+    kRipupDepth,          // ripup_depth reached
+    kRipupNoPath,         // no path in rip-up mode (LeftStep says why)
+    kRipupVictimLimit,    // a victim was ripped up max_ripups times already
+    kRipupVictimFailed,   // a victim could not be routed again
+    kRipupVictimLevel,    // a victim above the pass's rip-up level
     kRipupVictimOutside,  // a victim not resident in the partition region
     kNumRipupOutcomes
   };
@@ -1539,6 +1544,8 @@ class BonnRouteDRImpl
   double partition_wall_ = 0;
   double partition_busy_ = 0;
   double partition_capacity_ = 0;
+  BonnRouteDR::PatchEcoCallback patch_eco_cb_;
+  int64_t patch_eco_invocations_ = 0;
 };
 
 // The diff-net legality adapter (br::DiffNetLegality) of the off-track

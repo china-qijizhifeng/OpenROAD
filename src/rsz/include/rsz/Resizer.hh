@@ -225,6 +225,7 @@ class Resizer : public sta::dbStaState, public sta::dbNetworkObserver
   sta::Graph* graph() const { return graph_; }
   sta::dbNetwork* dbNetwork() const { return db_network_; }
   odb::dbBlock* block() const { return block_; }
+  dpl::Opendp* opendp() const { return opendp_; }
   grt::GlobalRouter* globalRouter() const { return global_router_; }
   est::EstimateParasitics* estimateParasitics() const
   {
