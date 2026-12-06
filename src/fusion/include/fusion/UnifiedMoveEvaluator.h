@@ -95,9 +95,16 @@ class UnifiedMoveEvaluator
   MoveEvalResult evaluateAndApply(const std::function<bool()>& apply_move,
                                   const UnifiedCostWeights& weights);
 
+  // Enables/disables epoch-keyed baseline metric caching across consecutive
+  // moves (default: true). Avoids redundant baseline timing/congestion probes
+  // when no external mutation occurred since the previous commit or rollback.
+  void setBaselineCaching(bool enabled);
+  void invalidateBaselineCache() { has_cached_baseline_ = false; }
+
   uint64_t evaluatedCount() const { return evaluated_count_; }
   uint64_t acceptedCount() const { return accepted_count_; }
   uint64_t rejectedCount() const { return rejected_count_; }
+  uint64_t baselineCacheHits() const { return baseline_cache_hits_; }
 
  private:
   MoveMetrics captureMetrics(int64_t displacement_dbu) const;
@@ -109,9 +116,15 @@ class UnifiedMoveEvaluator
   TimingPowerProbeFn timing_probe_;
   PinAccessRiskModel* pa_model_ = nullptr;
 
+  bool baseline_caching_enabled_ = true;
+  bool has_cached_baseline_ = false;
+  uint64_t cached_baseline_epoch_ = 0;
+  MoveMetrics cached_baseline_;
+
   uint64_t evaluated_count_ = 0;
   uint64_t accepted_count_ = 0;
   uint64_t rejected_count_ = 0;
+  uint64_t baseline_cache_hits_ = 0;
 };
 
 }  // namespace ord::fusion

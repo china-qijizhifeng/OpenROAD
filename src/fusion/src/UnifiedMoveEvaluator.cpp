@@ -25,17 +25,17 @@ UnifiedMoveEvaluator::UnifiedMoveEvaluator(FusionContext& ctx,
 {
 }
 
+void UnifiedMoveEvaluator::setBaselineCaching(const bool enabled)
+{
+  baseline_caching_enabled_ = enabled;
+  if (!enabled) {
+    has_cached_baseline_ = false;
+  }
+}
+
 double UnifiedMoveEvaluator::computeTotalArea() const
 {
-  const auto& geom = ctx_.store().geom();
-  double area = 0.0;
-  for (uint32_t r = 1u; r < geom.inst_alive.size(); ++r) {
-    if (geom.inst_alive[r] != 0u) {
-      area += static_cast<double>(geom.inst_w[r])
-              * static_cast<double>(geom.inst_h[r]);
-    }
-  }
-  return area;
+  return static_cast<double>(ctx_.store().liveTotalAreaDbu2());
 }
 
 MoveMetrics UnifiedMoveEvaluator::captureMetrics(
@@ -92,15 +92,39 @@ MoveEvalResult UnifiedMoveEvaluator::evaluateAndApply(
   if (ctx_.deltaBus().hasPending()) {
     (void) ctx_.deltaBus().flush();
   }
-  result.before = captureMetrics(/*displacement_dbu=*/0);
+  const uint64_t pre_epoch = ctx_.deltaBus().epoch();
+  if (baseline_caching_enabled_ && has_cached_baseline_
+      && cached_baseline_epoch_ == pre_epoch) {
+    result.before = cached_baseline_;
+    ++baseline_cache_hits_;
+  } else {
+    result.before = captureMetrics(/*displacement_dbu=*/0);
+    if (baseline_caching_enabled_) {
+      cached_baseline_ = result.before;
+      cached_baseline_epoch_ = pre_epoch;
+      has_cached_baseline_ = true;
+    }
+  }
 
   FusionTx tx(ctx_);
-  if (!apply_move || !apply_move()) {
+  auto finish_rollback = [&](const char* reason) {
     tx.rollback();
     ++rejected_count_;
-    result.after = result.before;
-    result.reject_reason = "candidate_apply_failed";
+    result.reject_reason = reason;
+    if (baseline_caching_enabled_) {
+      // State is restored to result.before; advance cached epoch past the
+      // rollback flush so the next move reuses result.before without
+      // re-probing.
+      cached_baseline_ = result.before;
+      cached_baseline_epoch_ = ctx_.deltaBus().epoch();
+      has_cached_baseline_ = true;
+    }
     return result;
+  };
+
+  if (!apply_move || !apply_move()) {
+    result.after = result.before;
+    return finish_rollback("candidate_apply_failed");
   }
 
   // Flush speculative deltas so FusionStore & CongestionGrid reflect the edit
@@ -131,27 +155,24 @@ MoveEvalResult UnifiedMoveEvaluator::evaluateAndApply(
 
   const double wns_loss = result.before.wns - result.after.wns;
   if (displacement > weights.max_displacement_dbu) {
-    tx.rollback();
-    ++rejected_count_;
-    result.reject_reason = "displacement_limit_exceeded";
-    return result;
+    return finish_rollback("displacement_limit_exceeded");
   }
   if (wns_loss > weights.max_wns_degradation) {
-    tx.rollback();
-    ++rejected_count_;
-    result.reject_reason = "wns_degradation_exceeded";
-    return result;
+    return finish_rollback("wns_degradation_exceeded");
   }
   if (result.delta_cost >= -weights.min_improvement) {
-    tx.rollback();
-    ++rejected_count_;
-    result.reject_reason = "no_objective_improvement";
-    return result;
+    return finish_rollback("no_objective_improvement");
   }
 
   tx.commit();
   ++accepted_count_;
   result.accepted = true;
+  if (baseline_caching_enabled_) {
+    cached_baseline_ = result.after;
+    cached_baseline_.displacement_dbu = 0;
+    cached_baseline_epoch_ = ctx_.deltaBus().epoch();
+    has_cached_baseline_ = true;
+  }
   return result;
 }
 
