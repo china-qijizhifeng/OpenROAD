@@ -785,6 +785,10 @@ class BinGrid
   void setRegionPoints(int lx, int ly, int ux, int uy);
   void setBinCnt(int binCntX, int binCntY);
   void setBinTargetDensity(float density);
+  void setCompactDensityCapMode(bool enable) { compactDensityCapMode_ = enable; }
+  bool isCompactDensityCapMode() const { return compactDensityCapMode_; }
+  void setBinCapScales(std::vector<float> scales);
+  void resetBinCapScales() { bin_cap_scale_.clear(); }
   void updateBinsGCellDensityArea(const std::vector<GCellHandle>& cells,
                                   const std::vector<GCellRowList>& row_lists,
                                   int parallel_threads = 1);
@@ -859,6 +863,8 @@ class BinGrid
   int64_t sumOverflowArea_ = 0;
   int64_t sumOverflowAreaUnscaled_ = 0;
   bool isSetBinCnt_ = false;
+  bool compactDensityCapMode_ = false;
+  std::vector<float> bin_cap_scale_;
 };
 
 inline SoaPool<Bin>& BinGrid::getBins()
@@ -875,6 +881,7 @@ struct NesterovBaseVars
   bool placeIosMode = false;
   bool isMaxPhiCoefChanged = false;  // not user config
   const float targetDensity;
+  const float compactDensityCap;
   const int binCntX;
   const int binCntY;
 
@@ -922,6 +929,8 @@ struct NesterovPlaceVars
   int timingDrivenIterCounter = 0;
   const bool routability_driven_mode;
   const bool disableRevertIfDiverge;
+  const float congestionFieldWeight;
+  const float pinAccessRiskWeight;
 
   bool debug = false;
   int debug_pause_iterations = 10;
@@ -1256,6 +1265,13 @@ class NesterovBase
   float getTargetDensity() const;
 
   void setTargetDensity(float targetDensity);
+  bool isCompactDensityCapMode() const { return nbVars_.compactDensityCap > 0.0f; }
+  void setBinCapScales(std::vector<float> scales)
+  {
+    bg_.setBinCapScales(std::move(scales));
+  }
+  const std::shared_ptr<PlacerBase>& getPlacerBase() const { return pb_; }
+  const BinGrid& getBinGrid() const { return bg_; }
   void checkConsistency();
 
   // RD can shrink the number of fillerCells.

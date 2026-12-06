@@ -49,6 +49,9 @@ sta::define_cmd_args "global_placement" {\
     [-perturb_dist perturb_dist]\
     [-enable_routing_congestion]\
     [-power_driven_net_weight power_driven_net_weight]\
+    [-compact_density_cap compact_density_cap]\
+    [-congestion_field_weight congestion_field_weight]\
+    [-pin_access_risk_weight pin_access_risk_weight]\
     [-use_smt_threads]
 }
 
@@ -78,7 +81,10 @@ proc global_placement { args } {
       -random_seed \
       -perturb_dist \
       -pad_left -pad_right \
-      -power_driven_net_weight} \
+      -power_driven_net_weight \
+      -compact_density_cap \
+      -congestion_field_weight \
+      -pin_access_risk_weight} \
     flags {-skip_initial_place \
       -force_center_initial_place \
       -skip_nesterov_place \

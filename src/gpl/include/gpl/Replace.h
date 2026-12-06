@@ -137,6 +137,16 @@ struct PlaceOptions
   // legacy routability behavior.
   float routabilityPinAccessRiskWeight = 0.0;
 
+  // Opt-in single-sided soft density cap (W1-A). When > 0, disables the
+  // low-utilization virtual filler sea and drives Poisson electrostatics only
+  // from bins exceeding this local density cap (smooth C1 Huber hinge).
+  // 0.0 preserves bit-exact legacy behavior.
+  float compactDensityCap = 0.0f;
+
+  // Opt-in continuous CongestionGrid RUDY overflow weight folded into the
+  // per-bin effective density cap during Nesterov iterations. 0.0 disables.
+  float congestionFieldWeight = 0.0f;
+
   // OpenDB should have these values.
   int padLeft = 0;
   int padRight = 0;

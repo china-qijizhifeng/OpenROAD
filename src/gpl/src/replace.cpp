@@ -652,6 +652,11 @@ void PlaceOptions::validate(utl::Logger* logger)
   }
   val.check_positive("timing_driven_net_weight_max", timingNetWeightMax, 423);
   val.check_non_negative("power_driven_net_weight", powerDrivenNetWeight, 429);
+  val.check_range("compact_density_cap", compactDensityCap, 0.0f, 1.0f, 430);
+  val.check_non_negative(
+      "congestion_field_weight", congestionFieldWeight, 431);
+  val.check_non_negative(
+      "pin_access_risk_weight", routabilityPinAccessRiskWeight, 432);
   val.check_range("timing_driven_nets_percentage",
                   timingDrivenNetsPercentage,
                   0.0f,
