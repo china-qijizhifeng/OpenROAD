@@ -26,6 +26,7 @@ cc_library(
         "//src/odb:include/odb/dbChipCallBackObj.h",
         "//src/odb:include/odb/dbCompare.inc",
         "//src/odb:include/odb/dbDatabaseObserver.h",
+        "//src/odb:include/odb/dbDeltaBus.h",
         "//src/odb:include/odb/dbExtControl.h",
         "//src/odb:include/odb/dbId.h",
         "//src/odb:include/odb/dbIterator.h",

@@ -386,7 +386,7 @@ void EstimateParasitics::setVWireSignalRC(odb::dbTech* tech,
 // Defined outside the header; all instantiations live in this file.
 template <typename T>
 const std::vector<T>& EstimateParasitics::resolveWireRC(
-    std::vector<T> WireRC::*category) const
+    std::vector<T> WireRC::* category) const
 {
   static const std::vector<T> empty;
   odb::dbTech* tech = currentTech();
@@ -733,22 +733,24 @@ void EstimateParasitics::updateParasitics()
     }
   };
 
+  std::vector<const sta::Net*> invalid_nets;
   switch (parasitics_src_) {
     case ParasiticsSrc::kPlacement: {
       if (parasitics_invalid_.empty()) {
         break;
       }
-      for (const sta::Net* net : parasitics_invalid_) {
+      invalid_nets = sortedInvalidNets();
+      for (const sta::Net* net : invalid_nets) {
         invalidateDriverCache(net);
       }
       const int threads = logger_->debugCheck(EST, "estimate_parasitics", 1)
                                   || logger_->debugCheck(EST, "steiner", 1)
                               ? 1
                               : sta_->threadCount();
-      if (threads > 1 && parasitics_invalid_.size() >= 64) {
+      if (threads > 1 && invalid_nets.size() >= 64) {
         std::vector<std::pair<const sta::Pin*, const sta::Net*>> work;
-        work.reserve(parasitics_invalid_.size());
-        for (const sta::Net* net : parasitics_invalid_) {
+        work.reserve(invalid_nets.size());
+        for (const sta::Net* net : invalid_nets) {
           if (isSkipNet(net) || !db_network_->isFlat(net)) {
             continue;
           }
@@ -790,7 +792,7 @@ void EstimateParasitics::updateParasitics()
           }
         }
       } else {
-        for (const sta::Net* net : parasitics_invalid_) {
+        for (const sta::Net* net : invalid_nets) {
           if (isSkipNet(net)) {
             continue;
           }
@@ -824,18 +826,19 @@ void EstimateParasitics::updateParasitics()
       for (odb::dbNet* db_net : incr_groute_->updateRoutes()) {
         parasiticsInvalid(db_net);
       }
-      for (const sta::Net* net : parasitics_invalid_) {
+      invalid_nets = sortedInvalidNets();
+      for (const sta::Net* net : invalid_nets) {
         invalidateDriverCache(net);
       }
       const int threads
           = logger_->debugCheck(EST, "est_rc", 1) ? 1 : sta_->threadCount();
-      if (threads > 1 && parasitics_invalid_.size() >= 32) {
+      if (threads > 1 && invalid_nets.size() >= 32) {
         auto& routes = global_router_->getRoutes();
         std::vector<std::pair<odb::dbNet*, grt::GRoute*>> work;
         std::vector<odb::dbNet*> db_nets;
-        work.reserve(parasitics_invalid_.size());
-        db_nets.reserve(parasitics_invalid_.size());
-        for (const sta::Net* net : parasitics_invalid_) {
+        work.reserve(invalid_nets.size());
+        db_nets.reserve(invalid_nets.size());
+        for (const sta::Net* net : invalid_nets) {
           if (isSkipNet(net)) {
             continue;
           }
@@ -858,7 +861,7 @@ void EstimateParasitics::updateParasitics()
           }
         }
       } else {
-        for (const sta::Net* net : parasitics_invalid_) {
+        for (const sta::Net* net : invalid_nets) {
           if (isSkipNet(net)) {
             continue;
           }
@@ -874,7 +877,8 @@ void EstimateParasitics::updateParasitics()
       break;
     }
     case ParasiticsSrc::kNone:
-      for (const sta::Net* net : parasitics_invalid_) {
+      invalid_nets = sortedInvalidNets();
+      for (const sta::Net* net : invalid_nets) {
         invalidateDriverCache(net);
       }
       break;
@@ -886,7 +890,7 @@ void EstimateParasitics::updateParasitics()
   // invalidate those delays. Do it in bulk instead of interleaving with each
   // groute call.
   if (parasitics_src_ != ParasiticsSrc::kNone) {
-    for (const sta::Net* net : parasitics_invalid_) {
+    for (const sta::Net* net : invalid_nets) {
       if (isSkipNet(net)) {
         continue;
       }
@@ -901,6 +905,39 @@ void EstimateParasitics::updateParasitics()
   }
   parasitics_invalid_.clear();
   observer_estimated_nets_.clear();
+}
+
+std::vector<const sta::Net*> EstimateParasitics::sortedInvalidNets() const
+{
+  std::vector<const sta::Net*> nets(parasitics_invalid_.begin(),
+                                    parasitics_invalid_.end());
+  std::sort(
+      nets.begin(), nets.end(), [this](const sta::Net* a, const sta::Net* b) {
+        return db_network_->id(a) < db_network_->id(b);
+      });
+  return nets;
+}
+
+std::vector<const sta::Net*> EstimateParasitics::snapshotObserverEstimatedNets()
+    const
+{
+  std::vector<const sta::Net*> nets(observer_estimated_nets_.begin(),
+                                    observer_estimated_nets_.end());
+  std::sort(
+      nets.begin(), nets.end(), [this](const sta::Net* a, const sta::Net* b) {
+        return db_network_->id(a) < db_network_->id(b);
+      });
+  return nets;
+}
+
+void EstimateParasitics::restoreInvalidNets(
+    const std::vector<const sta::Net*>& invalid_nets,
+    const std::vector<const sta::Net*>& observer_nets)
+{
+  parasitics_invalid_.clear();
+  parasitics_invalid_.insert(invalid_nets.begin(), invalid_nets.end());
+  observer_estimated_nets_.clear();
+  observer_estimated_nets_.insert(observer_nets.begin(), observer_nets.end());
 }
 
 void EstimateParasitics::updateParasiticsForObserver()

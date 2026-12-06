@@ -70,3 +70,22 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+cc_test(
+    name = "TestFusionParasitics",
+    srcs = ["cpp/TestFusionParasitics.cc"],
+    data = ["cpp/TestEstimateParasitics.v"],
+    deps = [
+        "//src/dbSta:dbNetwork",
+        "//src/est",
+        "//src/fusion",
+        "//src/odb/src/db",
+        "//src/sta:opensta_lib",
+        "//src/stt",
+        "//src/tst",
+        "//src/tst:loaded_design",
+        "//src/utl",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)

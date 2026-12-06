@@ -201,6 +201,12 @@ class EstimateParasitics : public sta::dbStaState, public ParasiticsService
 
   bool hasParasiticsInvalid() const { return !parasitics_invalid_.empty(); }
 
+  // Returns dirty nets sorted deterministically by canonical network ID.
+  std::vector<const sta::Net*> sortedInvalidNets() const;
+  std::vector<const sta::Net*> snapshotObserverEstimatedNets() const;
+  void restoreInvalidNets(const std::vector<const sta::Net*>& invalid_nets,
+                          const std::vector<const sta::Net*>& observer_nets);
+
   // Functions to estimate RC from global routing results
   void estimateGlobalRouteRC(sta::SpefWriter* spef_writer = nullptr);
   void estimateGlobalRouteRC(odb::dbNet* db_net);

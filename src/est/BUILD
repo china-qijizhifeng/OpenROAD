@@ -25,12 +25,14 @@ cc_library(
     name = "est_impl",
     srcs = [
         "src/EstimateParasitics.cpp",
+        "src/FusionParasiticsAdapter.cpp",
         "src/MakeWireParasitics.cpp",
         "src/OdbCallBack.cpp",
         "src/SteinerTree.cpp",
     ],
     hdrs = [
         "include/est/EstimateParasitics.h",
+        "include/est/FusionParasiticsAdapter.h",
         "include/est/SteinerTree.h",
         "src/AbstractSteinerRenderer.h",
         "src/MakeWireParasitics.h",
@@ -51,6 +53,7 @@ cc_library(
         "//src/dbSta",
         "//src/dbSta:SpefWriter",
         "//src/dbSta:dbNetwork",
+        "//src/fusion",
         "//src/grt",
         "//src/grt:groute",
         "//src/grt:route_pt",
@@ -66,6 +69,7 @@ cc_library(
     name = "est",
     hdrs = [
         "include/est/EstimateParasitics.h",
+        "include/est/FusionParasiticsAdapter.h",
         "include/est/SteinerTree.h",
     ],
     includes = [
@@ -77,6 +81,7 @@ cc_library(
         "//src/dbSta",
         "//src/dbSta:SpefWriter",
         "//src/dbSta:dbNetwork",
+        "//src/fusion",
         "//src/grt",
         "//src/grt:groute",
         "//src/odb/src/db",
