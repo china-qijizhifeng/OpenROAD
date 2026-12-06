@@ -463,14 +463,26 @@ void FlexGCWorker::Impl::initNet_pins_polygon(gcNet* net)
 {
   int numLayers = getTech()->getLayers().size();
   // init pin from polygons
-  std::vector<gtl::polygon_90_set_data<frCoord>> layerPolys(numLayers);
   std::vector<gtl::polygon_90_with_holes_data<frCoord>> polys;
   for (int i = 0; i < numLayers; i++) {
+    const auto& route_polys = net->getPolygons(i, false);
+    const auto& fixed_polys = net->getPolygons(i, true);
+    const bool has_route = !route_polys.empty();
+    const bool has_fixed = !fixed_polys.empty();
+    if (!has_route && !has_fixed) {
+      continue;
+    }
     polys.clear();
-    using gtl::operators::operator+=;
-    layerPolys[i] += net->getPolygons(i, false);
-    layerPolys[i] += net->getPolygons(i, true);
-    layerPolys[i].get(polys);
+    if (has_route && !has_fixed) {
+      route_polys.get(polys);
+    } else if (!has_route && has_fixed) {
+      fixed_polys.get(polys);
+    } else {
+      gtl::polygon_90_set_data<frCoord> merged(route_polys);
+      using gtl::operators::operator+=;
+      merged += fixed_polys;
+      merged.get(polys);
+    }
     for (auto& poly : polys) {
       net->addPin(poly, i);
     }
@@ -1020,8 +1032,17 @@ void FlexGCWorker::Impl::initNet_pins_maxRectangles(gcNet* net)
   std::vector<gtl::rectangle_data<frCoord>> rects;
   for (int i = 0; i < numLayers; i++) {
     for (auto& pin : net->getPins(i)) {
+      const auto* poly = pin->getPolygon();
+      if (poly->size() == 4 && poly->size_holes() == 0) {
+        gtl::rectangle_data<frCoord> rect;
+        if (gtl::extents(rect, *poly)) {
+          initNet_pins_maxRectangles_helper(
+              net, pin.get(), rect, i, layer_fixed_mode[i], fixedMaxRectangles);
+          continue;
+        }
+      }
       rects.clear();
-      gtl::get_max_rectangles(rects, *(pin->getPolygon()));
+      gtl::get_max_rectangles(rects, *poly);
       for (auto& rect : rects) {
         initNet_pins_maxRectangles_helper(
             net, pin.get(), rect, i, layer_fixed_mode[i], fixedMaxRectangles);

@@ -155,6 +155,12 @@ void FlexGCWorkerRegionQuery::querySpcRectangle(
                                         back_inserter(result));
 }
 
+bool FlexGCWorkerRegionQuery::spcRectanglesEmpty(
+    const frLayerNum layerNum) const
+{
+  return impl_->spc_rectangles[layerNum].empty();
+}
+
 void FlexGCWorkerRegionQuery::queryMaxRectangle(
     const odb::Rect& box,
     const frLayerNum layerNum,

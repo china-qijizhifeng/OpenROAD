@@ -857,7 +857,8 @@ void FlexGCWorker::Impl::checkMetalSpacing_main(gcRect* rect1,
 {
   // NSMetal does not need self-intersection
   // Minimum width rule handled outside this function
-  if (rect1 == rect2) {
+  // No spacing or short violation between two fixed shapes
+  if (rect1 == rect2 || (rect1->isFixed() && rect2->isFixed())) {
     return;
   }
   gtl::rectangle_data<frCoord> markerRect(*rect1);
@@ -907,14 +908,21 @@ void FlexGCWorker::Impl::checkMetalSpacing_main(gcRect* rect1,
 
 void FlexGCWorker::Impl::checkMetalSpacing_main(gcRect* rect,
                                                 bool checkNDRs,
-                                                bool isSpcRect)
+                                                bool isSpcRect,
+                                                frCoord baseMaxSpcVal)
 {
   auto layerNum = rect->getLayerNum();
-  auto maxSpcVal = checkMetalSpacing_getMaxSpcVal(layerNum, checkNDRs);
-  for (const auto& con :
-       getTech()->getLayer(layerNum)->getSpacingRangeConstraints()) {
-    if (con->inRange(rect->width())) {
-      maxSpcVal = std::max(maxSpcVal, con->getMinSpacing());
+  auto maxSpcVal = baseMaxSpcVal >= 0
+                       ? baseMaxSpcVal
+                       : checkMetalSpacing_getMaxSpcVal(layerNum, checkNDRs);
+  const auto& spcRangeCons
+      = getTech()->getLayer(layerNum)->getSpacingRangeConstraints();
+  if (!spcRangeCons.empty()) {
+    const frCoord rect_width = rect->width();
+    for (const auto& con : spcRangeCons) {
+      if (con->inRange(rect_width)) {
+        maxSpcVal = std::max(maxSpcVal, con->getMinSpacing());
+      }
     }
   }
 
@@ -934,7 +942,7 @@ void FlexGCWorker::Impl::checkMetalSpacing_main(gcRect* rect,
   auto& result = metal_spacing_result_;
   result.clear();
   workerRegionQuery.queryMaxRectangle(queryBox, layerNum, result);
-  if (checkNDRs) {
+  if (checkNDRs && !workerRegionQuery.spcRectanglesEmpty(layerNum)) {
     auto& resultS = metal_spacing_result_shapes_;
     resultS.clear();
     workerRegionQuery.querySpcRectangle(queryBox, layerNum, resultS);
@@ -950,6 +958,7 @@ void FlexGCWorker::Impl::checkMetalSpacing_main(gcRect* rect,
 
 void FlexGCWorker::Impl::checkMetalSpacing()
 {
+  const bool checkNDRs = getDRWorker() || !router_cfg_->AUTO_TAPER_NDR_NETS;
   if (targetNet_) {
     // layer --> net --> polygon --> maxrect
     for (int i = std::max(getTech()->getBottomLayerNum(), minLayerNum_);
@@ -959,21 +968,26 @@ void FlexGCWorker::Impl::checkMetalSpacing()
       if (currLayer->getType() != dbTechLayerType::ROUTING) {
         continue;
       }
+      const frCoord baseMaxSpcVal
+          = checkMetalSpacing_getMaxSpcVal(i, checkNDRs);
+      const bool hasWrongDir = currLayer->hasLef58SpacingWrongDirConstraints();
+      const bool hasTwoWires
+          = currLayer->hasTwoWiresForbiddenSpacingConstraints();
+      const bool hasForbidden = currLayer->hasForbiddenSpacingConstraints();
       for (auto& pin : targetNet_->getPins(i)) {
-        if (currLayer->hasLef58SpacingWrongDirConstraints()) {
+        if (hasWrongDir) {
           checkMetalSpacing_wrongDir(pin.get(), currLayer);
         }
         for (auto& maxrect : pin->getMaxRectangles()) {
           checkMetalSpacing_main(
-              maxrect.get(),
-              getDRWorker() || !router_cfg_->AUTO_TAPER_NDR_NETS);
-          if (currLayer->hasTwoWiresForbiddenSpacingConstraints()) {
+              maxrect.get(), checkNDRs, false, baseMaxSpcVal);
+          if (hasTwoWires) {
             for (auto con :
                  currLayer->getTwoWiresForbiddenSpacingConstraints()) {
               checkTwoWiresForbiddenSpc_main(maxrect.get(), con);
             }
           }
-          if (currLayer->hasForbiddenSpacingConstraints()) {
+          if (hasForbidden) {
             for (auto con : currLayer->getForbiddenSpacingConstraints()) {
               checkForbiddenSpc_main(maxrect.get(), con);
             }
@@ -981,8 +995,7 @@ void FlexGCWorker::Impl::checkMetalSpacing()
         }
       }
       for (auto& sr : targetNet_->getSpecialSpcRects()) {
-        checkMetalSpacing_main(
-            sr.get(), getDRWorker() || !router_cfg_->AUTO_TAPER_NDR_NETS, true);
+        checkMetalSpacing_main(sr.get(), checkNDRs, true);
       }
     }
   } else {
@@ -994,23 +1007,34 @@ void FlexGCWorker::Impl::checkMetalSpacing()
       if (currLayer->getType() != dbTechLayerType::ROUTING) {
         continue;
       }
+      const frCoord baseMaxSpcVal
+          = checkMetalSpacing_getMaxSpcVal(i, checkNDRs);
+      const bool hasWrongDir = currLayer->hasLef58SpacingWrongDirConstraints();
+      const bool hasTwoWires
+          = currLayer->hasTwoWiresForbiddenSpacingConstraints();
+      const bool hasForbidden = currLayer->hasForbiddenSpacingConstraints();
+      const bool canSkipFixedMaxRect
+          = currLayer->getSpacingRangeConstraints().empty();
       for (auto& net : getNets()) {
         for (auto& pin : net->getPins(i)) {
-          if (currLayer->hasLef58SpacingWrongDirConstraints()) {
+          if (hasWrongDir) {
             checkMetalSpacing_wrongDir(pin.get(), currLayer);
           }
           for (auto& maxrect : pin->getMaxRectangles()) {
-            // Short, NSMetal, metSpc
-            checkMetalSpacing_main(
-                maxrect.get(),
-                getDRWorker() || !router_cfg_->AUTO_TAPER_NDR_NETS);
-            if (currLayer->hasTwoWiresForbiddenSpacingConstraints()) {
+            // Fixed-vs-fixed never violates, and without width-dependent
+            // spacing-range query bloats every fixed-vs-route pair is
+            // symmetrically checked when visiting the non-fixed maxrect.
+            if (!canSkipFixedMaxRect || !maxrect->isFixed()) {
+              checkMetalSpacing_main(
+                  maxrect.get(), checkNDRs, false, baseMaxSpcVal);
+            }
+            if (hasTwoWires) {
               for (auto con :
                    currLayer->getTwoWiresForbiddenSpacingConstraints()) {
                 checkTwoWiresForbiddenSpc_main(maxrect.get(), con);
               }
             }
-            if (currLayer->hasForbiddenSpacingConstraints()) {
+            if (hasForbidden) {
               for (auto con : currLayer->getForbiddenSpacingConstraints()) {
                 checkForbiddenSpc_main(maxrect.get(), con);
               }
@@ -1018,10 +1042,7 @@ void FlexGCWorker::Impl::checkMetalSpacing()
           }
         }
         for (auto& sr : net->getSpecialSpcRects()) {
-          checkMetalSpacing_main(
-              sr.get(),
-              getDRWorker() || !router_cfg_->AUTO_TAPER_NDR_NETS,
-              true);
+          checkMetalSpacing_main(sr.get(), checkNDRs, true);
         }
       }
     }
@@ -1423,16 +1444,20 @@ void FlexGCWorker::Impl::checkMetalCornerSpacing_main(
   }
 }
 
-void FlexGCWorker::Impl::checkMetalCornerSpacing_main(gcCorner* corner)
+void FlexGCWorker::Impl::checkMetalCornerSpacing_main(gcCorner* corner,
+                                                      frCoord maxSpcValX,
+                                                      frCoord maxSpcValY)
 {
   auto layerNum = corner->getPrevEdge()->getLayerNum();
-  frCoord maxSpcValX, maxSpcValY;
-  checkMetalCornerSpacing_getMaxSpcVal(layerNum, maxSpcValX, maxSpcValY);
+  if (maxSpcValX < 0 || maxSpcValY < 0) {
+    checkMetalCornerSpacing_getMaxSpcVal(layerNum, maxSpcValX, maxSpcValY);
+  }
   box_t queryBox
       = checkMetalCornerSpacing_getQueryBox(corner, maxSpcValX, maxSpcValY);
 
   auto& workerRegionQuery = getWorkerRegionQuery();
-  std::vector<rq_box_value_t<gcRect*>> result;
+  auto& result = corner_spacing_outer_result_;
+  result.clear();
   workerRegionQuery.queryMaxRectangle(queryBox, layerNum, result);
   // LEF58CornerSpacing
   auto& cons
@@ -1460,14 +1485,21 @@ void FlexGCWorker::Impl::checkMetalCornerSpacing()
               && currLayer->getWidthTblOrthCon() == nullptr)) {
         continue;
       }
+      const bool hasCornerSpc = currLayer->hasLef58CornerSpacingConstraint();
+      const bool hasWidthTblOrth = currLayer->getWidthTblOrthCon() != nullptr;
+      frCoord maxSpcValX = -1, maxSpcValY = -1;
+      if (hasCornerSpc) {
+        checkMetalCornerSpacing_getMaxSpcVal(i, maxSpcValX, maxSpcValY);
+      }
       for (auto& pin : targetNet_->getPins(i)) {
         for (auto& corners : pin->getPolygonCorners()) {
           for (auto& corner : corners) {
             // LEF58 corner spacing
-            if (currLayer->hasLef58CornerSpacingConstraint()) {
-              checkMetalCornerSpacing_main(corner.get());
+            if (hasCornerSpc) {
+              checkMetalCornerSpacing_main(
+                  corner.get(), maxSpcValX, maxSpcValY);
             }
-            if (currLayer->getWidthTblOrthCon()) {
+            if (hasWidthTblOrth) {
               checkWidthTableOrth(corner.get());
             }
           }
@@ -1485,15 +1517,22 @@ void FlexGCWorker::Impl::checkMetalCornerSpacing()
               && currLayer->getWidthTblOrthCon() == nullptr)) {
         continue;
       }
+      const bool hasCornerSpc = currLayer->hasLef58CornerSpacingConstraint();
+      const bool hasWidthTblOrth = currLayer->getWidthTblOrthCon() != nullptr;
+      frCoord maxSpcValX = -1, maxSpcValY = -1;
+      if (hasCornerSpc) {
+        checkMetalCornerSpacing_getMaxSpcVal(i, maxSpcValX, maxSpcValY);
+      }
       for (auto& net : getNets()) {
         for (auto& pin : net->getPins(i)) {
           for (auto& corners : pin->getPolygonCorners()) {
             for (auto& corner : corners) {
               // LEF58 corner spacing
-              if (currLayer->hasLef58CornerSpacingConstraint()) {
-                checkMetalCornerSpacing_main(corner.get());
+              if (hasCornerSpc) {
+                checkMetalCornerSpacing_main(
+                    corner.get(), maxSpcValX, maxSpcValY);
               }
-              if (currLayer->getWidthTblOrthCon()) {
+              if (hasWidthTblOrth) {
                 checkWidthTableOrth(corner.get());
               }
             }

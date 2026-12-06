@@ -58,6 +58,7 @@ class FlexGCWorkerRegionQuery
   void querySpcRectangle(const box_t& box,
                          frLayerNum layerNum,
                          std::vector<rq_box_value_t<gcRect>>& result) const;
+  bool spcRectanglesEmpty(frLayerNum layerNum) const;
   void queryMaxRectangle(const odb::Rect& box,
                          frLayerNum layerNum,
                          std::vector<rq_box_value_t<gcRect*>>& result) const;
@@ -170,6 +171,7 @@ class FlexGCWorker::Impl
   std::vector<rq_box_value_t<gcRect*>> skip_same_net_result_;
   std::vector<rq_box_value_t<gcRect*>> metal_spacing_result_;
   std::vector<rq_box_value_t<gcRect>> metal_spacing_result_shapes_;
+  std::vector<rq_box_value_t<gcRect*>> corner_spacing_outer_result_;
   std::vector<rq_box_value_t<gcRect*>> corner_spacing_result_;
 
   FlexGCWorkerRegionQuery& getWorkerRegionQuery() { return rq_; }
@@ -256,7 +258,8 @@ class FlexGCWorker::Impl
   bool hasRoute(gcRect* rect, gtl::rectangle_data<frCoord> markerRect);
   void checkMetalSpacing_main(gcRect* rect,
                               bool checkNDRs = true,
-                              bool isSpcRect = false);
+                              bool isSpcRect = false,
+                              frCoord baseMaxSpcVal = -1);
   void checkMetalSpacing_main(gcRect* rect1,
                               gcRect* rect2,
                               bool checkNDRs = true,
@@ -322,7 +325,9 @@ class FlexGCWorker::Impl
                                             frCoord& maxSpcValX,
                                             frCoord& maxSpcValY);
 
-  void checkMetalCornerSpacing_main(gcCorner* corner);
+  void checkMetalCornerSpacing_main(gcCorner* corner,
+                                    frCoord maxSpcValX = -1,
+                                    frCoord maxSpcValY = -1);
   void checkMetalCornerSpacing_main(gcCorner* corner,
                                     gcRect* rect,
                                     frLef58CornerSpacingConstraint* con);
