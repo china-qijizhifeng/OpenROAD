@@ -44,7 +44,8 @@ SinkClustering::SinkClustering(const CtsOptions* options,
                         : options->isSinkClusteringSizeSet()),
       useMaxCapLimit_(!(use_max_size_ && use_max_diameter_)),
       scaleFactor_(1),
-      HTree_(HTree)
+      HTree_(HTree),
+      skew_cluster_weight_(options->skewSchedule().clusterWeight())
 {
 }
 

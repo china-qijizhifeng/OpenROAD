@@ -13,6 +13,24 @@ package(
 )
 
 cc_library(
+    name = "physical",
+    srcs = [
+        "src/flow/physical_context.cc",
+    ],
+    hdrs = [
+        "include/syn/PhysicalContext.h",
+    ],
+    includes = [
+        "include",
+    ],
+    deps = [
+        "//src/fusion",
+        "//src/odb/src/db",
+        "//src/syn/src/ir",
+    ],
+)
+
+cc_library(
     name = "syn",
     srcs = [
         "src/flow/abc.cc",

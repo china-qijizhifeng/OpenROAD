@@ -91,6 +91,13 @@ void HTreeBuilder::preSinkClustering(
     } else {
       matching.addCap(sinkInsts[pointIdx]->getInputCap());
     }
+    odb::dbInst* sink_db_inst = sinkInsts[pointIdx]->getDbInst();
+    if (sink_db_inst == nullptr
+        && sinkInsts[pointIdx]->getDbInputPin() != nullptr) {
+      sink_db_inst = sinkInsts[pointIdx]->getDbInputPin()->getInst();
+    }
+    matching.addTargetLatency(
+        options_->skewSchedule().targetLatency(sink_db_inst));
   }
 
   unsigned bestClusterSize = 0;

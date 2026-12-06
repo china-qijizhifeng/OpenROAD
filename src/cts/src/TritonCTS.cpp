@@ -2877,4 +2877,20 @@ void TritonCTS::balanceMacroRegisterLatencies()
   }
 }
 
+void TritonCTS::setSinkTargetLatency(const odb::dbInst* inst,
+                                     const double target_seconds)
+{
+  options_->mutableSkewSchedule().setTargetLatency(inst, target_seconds);
+}
+
+void TritonCTS::setSkewClusterWeight(const double alpha)
+{
+  options_->mutableSkewSchedule().setClusterWeight(alpha);
+}
+
+void TritonCTS::clearSinkTargetLatencies()
+{
+  options_->mutableSkewSchedule().clear();
+}
+
 }  // namespace cts

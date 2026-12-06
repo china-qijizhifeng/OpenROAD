@@ -43,6 +43,7 @@ class Net
 
   bool isConst() const { return id_ <= 2; }
   bool isSentinel() const { return id_ == UINT32_MAX; }
+  uint32_t rawId() const { return id_; }
 
   Trit constTrit() const
   {
