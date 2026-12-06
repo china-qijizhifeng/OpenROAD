@@ -487,6 +487,99 @@ proc repair_timing { args } {
 
 ################################################################
 
+sta::define_cmd_args "repair_area" { \
+  [-slack_margin fraction] \
+  [-max_passes passes] \
+  [-match_cell_footprint] \
+  [-verbose] }
+
+proc repair_area { args } {
+  sta::parse_key_args "repair_area" args \
+    keys {-slack_margin -max_passes} \
+    flags {-match_cell_footprint -verbose}
+  set slack_margin 0.12
+  if { [info exists keys(-slack_margin)] } {
+    set slack_margin $keys(-slack_margin)
+    sta::check_positive_float "-slack_margin" $slack_margin
+  }
+  set max_passes 2
+  if { [info exists keys(-max_passes)] } {
+    set max_passes $keys(-max_passes)
+    sta::check_positive_integer "-max_passes" $max_passes
+  }
+  set match_fp [info exists flags(-match_cell_footprint)]
+  set verbose [info exists flags(-verbose)]
+  sta::check_argc_eq0 "repair_area" $args
+  est::check_parasitics
+  return [rsz::repair_area_cmd $slack_margin $max_passes $match_fp $verbose]
+}
+
+sta::define_cmd_args "post_route_co_eco" { \
+  [-max_rounds rounds] \
+  [-setup_margin sec] \
+  [-hold_margin sec] \
+  [-verbose] }
+
+proc post_route_co_eco { args } {
+  sta::parse_key_args "post_route_co_eco" args \
+    keys {-max_rounds -setup_margin -hold_margin} \
+    flags {-verbose}
+  set max_rounds 2
+  if { [info exists keys(-max_rounds)] } { set max_rounds $keys(-max_rounds) }
+  set setup_margin 0.0
+  if { [info exists keys(-setup_margin)] } { set setup_margin $keys(-setup_margin) }
+  set hold_margin 50e-12
+  if { [info exists keys(-hold_margin)] } { set hold_margin $keys(-hold_margin) }
+  set verbose [info exists flags(-verbose)]
+  sta::check_argc_eq0 "post_route_co_eco" $args
+  return [rsz::post_route_co_eco_cmd $max_rounds $setup_margin $hold_margin $verbose]
+}
+
+sta::define_cmd_args "fusion_pareto_explore" { [-branches n] [-verbose] }
+
+proc fusion_pareto_explore { args } {
+  sta::parse_key_args "fusion_pareto_explore" args keys {-branches} flags {-verbose}
+  set branches 3
+  if { [info exists keys(-branches)] } { set branches $keys(-branches) }
+  set verbose [info exists flags(-verbose)]
+  sta::check_argc_eq0 "fusion_pareto_explore" $args
+  est::check_parasitics
+  return [rsz::fusion_pareto_explore_cmd $branches $verbose]
+}
+
+sta::define_cmd_args "compute_skew_budget" { \
+  [-max_skew sec] \
+  [-hold_margin sec] \
+  [-one_sided] \
+  [-edge_threshold sec] \
+  [-paths_per_endpoint count] }
+
+proc compute_skew_budget { args } {
+  sta::parse_key_args "compute_skew_budget" args \
+    keys {-max_skew -hold_margin -edge_threshold -paths_per_endpoint} \
+    flags {-one_sided}
+  set max_skew 0.0
+  if { [info exists keys(-max_skew)] } {
+    set max_skew $keys(-max_skew)
+  }
+  set hold_margin 50e-12
+  if { [info exists keys(-hold_margin)] } {
+    set hold_margin $keys(-hold_margin)
+  }
+  set edge_threshold 200e-12
+  if { [info exists keys(-edge_threshold)] } {
+    set edge_threshold $keys(-edge_threshold)
+  }
+  set paths_per_ep 50
+  if { [info exists keys(-paths_per_endpoint)] } {
+    set paths_per_ep $keys(-paths_per_endpoint)
+  }
+  set one_sided [info exists flags(-one_sided)]
+  sta::check_argc_eq0 "compute_skew_budget" $args
+  est::check_parasitics
+  rsz::compute_skew_budget_cmd $max_skew $hold_margin $one_sided $edge_threshold $paths_per_ep
+}
+
 sta::define_cmd_args "report_design_area" {}
 
 proc report_design_area { args } {

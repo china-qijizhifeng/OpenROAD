@@ -832,3 +832,10 @@ proc export_bonnroute_timing { args } {
   return [grt::export_bonnroute_timing $critical_share $slack_margin_ps \
             $weight_exponent $clock_weight $min_layer]
 }
+
+sta::define_cmd_args "run_track_assignment" {}
+
+proc run_track_assignment { args } {
+  sta::check_argc_eq0 "run_track_assignment" $args
+  return [grt::run_track_assignment_cmd]
+}

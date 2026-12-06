@@ -453,6 +453,11 @@ odb::dbObject* bterm_to_object(odb::dbBTerm* bterm)
   return (odb::dbObject*) bterm;
 }
 
+int run_track_assignment_cmd()
+{
+  return getGlobalRouter()->runTrackAssignment();
+}
+
 float estimate_path_resistance(odb::dbObject* pin1,
                                  odb::dbObject* pin2,
                                  bool verbose = false)

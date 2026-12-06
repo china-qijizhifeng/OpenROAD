@@ -270,6 +270,13 @@ TEST_F(FusionEngineWiringFixture,
   // -------------------------------------------------------------------------
   gpl::PlaceOptions gpl_opts;
   EXPECT_FLOAT_EQ(gpl_opts.routabilityPinAccessRiskWeight, 0.0f);
+  EXPECT_FLOAT_EQ(gpl_opts.compactDensityCap, 0.0f);
+  EXPECT_FLOAT_EQ(gpl_opts.congestionFieldWeight, 0.0f);
+  opendp.optimizeMirroring(0.5);
+  (void) resizer.repairArea(0.10, 1, false, false);
+  (void) resizer.postRouteCoEco(1, 0.0, 0.0, false);
+  (void) resizer.runFusionParetoExplore(2, false);
+  EXPECT_GE(grt_router.runTrackAssignment(), 0);
 
   // -------------------------------------------------------------------------
   // 5. OpenRCX-style Tier-3 ODB dbCapNode/dbRSeg -> est::ParasiticCalibrator
@@ -304,6 +311,7 @@ TEST_F(FusionEngineWiringFixture,
   EXPECT_NEAR(ctx.store().analysis().net_total_cap[nh.index],
               static_cast<float>(ref_cap),
               1e-3f);
+  EXPECT_GT(ep.calibrateParasitics(0), 0.0);
 }
 
 }  // namespace

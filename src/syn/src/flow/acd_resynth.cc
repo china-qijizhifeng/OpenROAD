@@ -509,6 +509,35 @@ bool Resynthesis::applySubstitution(const Substitution& s, ConePins& obsoleted)
         = db_network_->flatNet(s.original.nodes[orig_node].driver_pin);
   }
 
+  // W2-B: Compute placed centroid of replaced cone so remapped cells stay
+  // physically localized and ready for local legalization.
+  int64_t sum_x = 0;
+  int64_t sum_y = 0;
+  int placed_cnt = 0;
+  for (const GateNode& onode : s.original.nodes) {
+    sta::Instance* oinst = db_network_->instance(onode.driver_pin);
+    if (oinst == nullptr) { continue; }
+    odb::dbInst* odb_inst = nullptr;
+    odb::dbModInst* mod_inst = nullptr;
+    db_network_->staToDb(oinst, odb_inst, mod_inst);
+    if (odb_inst != nullptr && odb_inst->isPlaced()) {
+      int ox = 0, oy = 0;
+      odb_inst->getLocation(ox, oy);
+      sum_x += ox;
+      sum_y += oy;
+      ++placed_cnt;
+    }
+  }
+  const odb::Rect core = block->getCoreArea();
+  const int cx = placed_cnt > 0
+                     ? std::clamp<int>(static_cast<int>(sum_x / placed_cnt),
+                                       core.xMin(), core.xMax())
+                     : (core.xMin() + core.xMax()) / 2;
+  const int cy = placed_cnt > 0
+                     ? std::clamp<int>(static_cast<int>(sum_y / placed_cnt),
+                                       core.yMin(), core.yMax())
+                     : (core.yMin() + core.yMax()) / 2;
+
   std::vector<odb::dbNet*> node_net(s.replacement.nodes.size(), nullptr);
   for (size_t ni = 0; ni < s.replacement.nodes.size(); ni++) {
     const GateNode& node = s.replacement.nodes[ni];
@@ -517,6 +546,10 @@ bool Resynthesis::applySubstitution(const Substitution& s, ConePins& obsoleted)
         = odb::dbInst::create(block,
                               db_network_->staToDb(cell),
                               ("remap" + std::to_string(made_++)).c_str());
+    if (placed_cnt > 0 && inst != nullptr) {
+      inst->setLocation(cx, cy);
+      inst->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+    }
 
     auto it = taken_over.find((int) ni);
     node_net[ni]

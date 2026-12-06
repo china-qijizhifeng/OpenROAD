@@ -114,6 +114,7 @@ enum class MoveType : uint8_t
   kSplitLoad,
   kReroute,
   kBufferToInverters,
+  kRelocateCell,
   kCount
 };
 
@@ -420,6 +421,16 @@ class Resizer : public sta::dbStaState, public sta::dbNetworkObserver
   bool recoverPower(float recover_power_percent,
                     bool match_cell_footprint,
                     bool verbose);
+  bool repairArea(double slack_margin_fraction,
+                  int max_passes,
+                  bool match_cell_footprint,
+                  bool verbose,
+                  bool allow_unbuffer = true);
+  bool postRouteCoEco(int max_rounds,
+                      double setup_margin,
+                      double hold_margin,
+                      bool verbose);
+  bool runFusionParetoExplore(int max_branches, bool verbose);
 
   ////////////////////////////////////////////////////////////////
   void swapArithModules(int path_count,

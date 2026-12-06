@@ -1,6 +1,16 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Copyright (c) 2019-2025, The OpenROAD Authors
 
+sta::define_cmd_args "calibrate_parasitics" { [-corner_idx idx] }
+
+proc calibrate_parasitics { args } {
+  sta::parse_key_args "calibrate_parasitics" args keys {-corner_idx} flags {}
+  set corner_idx 0
+  if { [info exists keys(-corner_idx)] } { set corner_idx $keys(-corner_idx) }
+  sta::check_argc_eq0 "calibrate_parasitics" $args
+  return [est::calibrate_parasitics_cmd $corner_idx]
+}
+
 sta::define_cmd_args "estimate_parasitics" { [-placement|-global_routing|-detailed_routing|-spef] \
                                             [-spef_file filename]}
 

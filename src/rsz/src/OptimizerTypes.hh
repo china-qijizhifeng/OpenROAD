@@ -664,6 +664,8 @@ inline const char* moveName(const MoveType move_type)
       return "RerouteMove";
     case MoveType::kBufferToInverters:
       return "BufferToInvertersMove";
+    case MoveType::kRelocateCell:
+      return "RelocateCellMove";
     case MoveType::kCount:
       break;
   }

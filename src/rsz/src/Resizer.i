@@ -468,6 +468,42 @@ recover_power(float recover_power_percent, bool match_cell_footprint, bool verbo
   return resizer->recoverPower(recover_power_percent, match_cell_footprint, verbose);
 }
 
+bool
+repair_area_cmd(double slack_margin_fraction, int max_passes, bool match_cell_footprint, bool verbose)
+{
+  ensureLinked();
+  Resizer *resizer = getResizer();
+  return resizer->repairArea(slack_margin_fraction, max_passes, match_cell_footprint, verbose);
+}
+
+bool
+post_route_co_eco_cmd(int max_rounds, double setup_margin, double hold_margin, bool verbose)
+{
+  ensureLinked();
+  return getResizer()->postRouteCoEco(max_rounds, setup_margin, hold_margin, verbose);
+}
+
+bool
+fusion_pareto_explore_cmd(int max_branches, bool verbose)
+{
+  ensureLinked();
+  return getResizer()->runFusionParetoExplore(max_branches, verbose);
+}
+
+void
+compute_skew_budget_cmd(float max_skew, float hold_margin, bool one_sided, float edge_threshold, int paths_per_endpoint)
+{
+  ensureLinked();
+  Resizer *resizer = getResizer();
+  rsz::Resizer::SkewBudgetOptions opts;
+  opts.max_skew = max_skew;
+  opts.hold_margin = hold_margin;
+  opts.one_sided = one_sided;
+  opts.edge_threshold = edge_threshold;
+  opts.paths_per_endpoint = paths_per_endpoint;
+  resizer->computeSkewBudget(opts);
+}
+
 ////////////////////////////////////////////////////////////////
 
 // Rebuffer one net (for testing).

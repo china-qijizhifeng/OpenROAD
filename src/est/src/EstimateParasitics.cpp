@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2019-2025, The OpenROAD Authors
 
+#include <chrono>
 #include "est/EstimateParasitics.h"
+#include "est/ParasiticCalibrator.h"
+#include "fusion/FusionStore.h"
 
 #include <omp.h>
 
@@ -2426,6 +2429,100 @@ IncrementalParasiticsGuard::~IncrementalParasiticsGuard()
 
     estimate_parasitics_->setIncrementalParasiticsEnabled(false);
   }
+}
+
+
+double EstimateParasitics::calibrateParasitics(int corner_idx)
+{
+  if (block_ == nullptr) {
+    return 1.0;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  ord::fusion::FusionStore store(block_);
+  auto& analysis = store.mutableAnalysis();
+  const double dbu_to_m
+      = 1.0 / (static_cast<double>(block_->getDbUnitsPerMicron()) * 1e6);
+
+  double unit_cap = wireSignalCapacitance(sta_->cmdScene());
+  if (unit_cap <= 0.0) {
+    unit_cap = 1.5e-10;
+  }
+
+  for (odb::dbNet* net : block_->getNets()) {
+    if (net->isSpecial() || net->getSigType().isSupply()) {
+      continue;
+    }
+    const auto handle = store.findNet(net->getId());
+    if (handle.index == 0) {
+      continue;
+    }
+    const uint32_t r = handle.index;
+    int xmin = std::numeric_limits<int>::max();
+    int xmax = std::numeric_limits<int>::min();
+    int ymin = std::numeric_limits<int>::max();
+    int ymax = std::numeric_limits<int>::min();
+    int pcnt = 0;
+    for (odb::dbITerm* it : net->getITerms()) {
+      int x = 0, y = 0;
+      if (it->getAvgXY(&x, &y)) {
+        xmin = std::min(xmin, x); xmax = std::max(xmax, x);
+        ymin = std::min(ymin, y); ymax = std::max(ymax, y);
+        ++pcnt;
+      }
+    }
+    for (odb::dbBTerm* bt : net->getBTerms()) {
+      int x = 0, y = 0;
+      if (bt->getFirstPinLocation(x, y)) {
+        xmin = std::min(xmin, x); xmax = std::max(xmax, x);
+        ymin = std::min(ymin, y); ymax = std::max(ymax, y);
+        ++pcnt;
+      }
+    }
+    const double hpwl_dbu
+        = (pcnt >= 2) ? (static_cast<double>(xmax - xmin) + static_cast<double>(ymax - ymin)) : 0.0;
+    const double hpwl_m = std::max(0.0, hpwl_dbu) * dbu_to_m;
+    if (hpwl_m > 0.0) {
+      // OpenDB dbNet::getTotalCapacitance returns femtofarads (fF); convert F -> fF.
+      analysis.net_total_cap[r] = hpwl_m * unit_cap * 1e15;
+      analysis.net_rc_tier[r]
+          = static_cast<uint8_t>(ord::fusion::ParasiticTier::kSteiner);
+    }
+  }
+
+  ParasiticCalibrator cal;
+  const uint32_t recorded
+      = cal.recordFromBlockExtraction(block_, store, corner_idx, 0);
+  double weighted_c_scale = 0.0;
+  uint64_t total_samples = 0;
+  double max_rel_err = 0.0;
+  odb::dbTech* tech = block_->getTech();
+  for (uint8_t fb = 0; fb < 5; ++fb) {
+    CalibrationKey key{
+        tech, corner_idx, 0, fb, ord::fusion::ParasiticTier::kSteiner};
+    const CalibrationFactors f = cal.factors(key);
+    if (f.sample_count > 0) {
+      weighted_c_scale += f.c_scale * static_cast<double>(f.sample_count);
+      total_samples += f.sample_count;
+      max_rel_err = std::max(max_rel_err, f.last_rel_c_error);
+    }
+  }
+  const double mean_c_scale
+      = (total_samples > 0)
+            ? (weighted_c_scale / static_cast<double>(total_samples))
+            : 1.0;
+  const double elapsed_s
+      = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+            .count();
+  logger_->info(
+      utl::EST,
+      9206,
+      "ParasiticCalibrator: samples={} mean_c_scale={:.4f} max_rel_err={:.3f} "
+      "runtime={:.2f}s",
+      recorded,
+      mean_c_scale,
+      max_rel_err,
+      elapsed_s);
+  return mean_c_scale;
 }
 
 }  // namespace est

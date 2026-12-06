@@ -183,6 +183,7 @@ class GlobalRouter
   bool isBonnRoute() const;
   // Returns false for an unknown parameter name.
   bool setBonnRouteParam(const char* name, double value);
+  int runTrackAssignment();
   // Exports OpenSTA per-net timing attributes (slack, criticality, capacitance
   // weight, recommended min layer) as ODB properties for BonnRoute DR.
   int exportBonnRouteTiming(double critical_share = 0.10,
