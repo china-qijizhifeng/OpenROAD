@@ -55,7 +55,7 @@ class BonnRouteTestPeer
   }
   static int64_t goalChecks(const BonnRouteGlobal& router)
   {
-    return router.goal_checks_.load();
+    return router.goal_checked_.load();
   }
 };
 
@@ -376,11 +376,11 @@ TEST_F(BonnRouteIssue38Test, HighFanoutPerTerminalGoalBoxExactness)
   // Create a 22-pin net (> kExactTargets = 16) spanning the grid so
   // setGoalTargets() uses per-terminal GoalBoxes, and verify goal_check = true
   // finds zero cost mismatches against plain Dijkstra.
-  std::vector<std::tuple<int, int, int, int, int>> pins;
+  std::vector<std::array<int, 5>> pins;
   for (int i = 0; i < 22; i++) {
     const int x = 200 + (i % 6) * 1800;
     const int y = 200 + (i / 6) * 1600;
-    pins.emplace_back(1, x, y, x + 40, y + 40);
+    pins.push_back({1, x, y, x + 40, y + 40});
   }
   addNet("high_fanout", pins);
   for (int i = 0; i < 6; i++) {

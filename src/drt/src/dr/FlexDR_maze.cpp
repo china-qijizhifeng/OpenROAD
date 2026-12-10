@@ -1968,8 +1968,11 @@ void FlexDRWorker::route_queue()
 
   setMarkers(gcWorker_->getMarkers());
 
-  for (auto& net : nets_) {
-    if (!check_only_ || net->isModified()) {
+  // Writeback operates on the whole frNet, including all sibling subnets.
+  // Skip snapshots only when a check-only worker left every subnet untouched.
+  if (!check_only_
+      || std::ranges::any_of(nets_, [](const auto& n) { return n->isModified(); })) {
+    for (auto& net : nets_) {
       net->setBestRouteConnFigs();
     }
   }
