@@ -583,11 +583,15 @@ bool BonnRouteDRImpl::ripupSequence(const int id,
       const bool was_partial = nets_[victim].partial;
       bool ok = ripupSequence(
           victim, depth + 1, dilation, journal, true, worker, state, resident);
+      const bool partial_retryable
+          = state.outcome == kRipupNoPath || state.outcome == kRipupDepth
+            || state.outcome == kRipupVictimLimit
+            || state.outcome == kRipupVictimFailed;
       if (!ok && was_partial && params_.partial_ripup >= 2
-          && !worker.area_deferred && state.outcome == kRipupNoPath
-          && state.outcome_depth == depth + 1) {
-        // Partial reconnection itself found no path: roll back the partial
-        // attempt and fall back to full tear-down of this victim.
+          && !worker.area_deferred && partial_retryable) {
+        // Partial reconnection failed (no path, depth, or victim limit):
+        // roll back the partial attempt and fall back to full tear-down of
+        // this victim.
         while (journal.size() > mark) {
           restoreRouting(journal.back(), local);
           journal.pop_back();

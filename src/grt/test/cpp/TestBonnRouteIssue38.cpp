@@ -49,6 +49,14 @@ class BonnRouteTestPeer
   {
     return router.edgeIndex(layer, x, y);
   }
+  static int64_t goalMismatches(const BonnRouteGlobal& router)
+  {
+    return router.goal_mismatches_.load();
+  }
+  static int64_t goalChecks(const BonnRouteGlobal& router)
+  {
+    return router.goal_checks_.load();
+  }
 };
 
 namespace {
@@ -361,6 +369,46 @@ TEST_F(BonnRouteIssue38Test, IncrementalBonnRouteRelocatesOverflowNeighbors)
   cugr.route(/*incremental=*/true);
   EXPECT_FALSE(cugr.getNetRoute(n1).empty());
   EXPECT_EQ(cugr.totalOverflow(), 0);
+}
+
+TEST_F(BonnRouteIssue38Test, HighFanoutPerTerminalGoalBoxExactness)
+{
+  // Create a 22-pin net (> kExactTargets = 16) spanning the grid so
+  // setGoalTargets() uses per-terminal GoalBoxes, and verify goal_check = true
+  // finds zero cost mismatches against plain Dijkstra.
+  std::vector<std::tuple<int, int, int, int, int>> pins;
+  for (int i = 0; i < 22; i++) {
+    const int x = 200 + (i % 6) * 1800;
+    const int y = 200 + (i / 6) * 1600;
+    pins.emplace_back(1, x, y, x + 40, y + 40);
+  }
+  addNet("high_fanout", pins);
+  for (int i = 0; i < 6; i++) {
+    const int y = 600 + i * 1000;
+    addNet("bg_" + std::to_string(i),
+           {{1, 200, y, 240, y + 40}, {1, 10800, y, 10840, y + 40}});
+  }
+  build();
+
+  BonnRouteParams params;
+  params.phases = 12;
+  params.early_stop = false;
+  params.goal_orientation = 1;
+  params.goal_check = true;
+  params.verbose = false;
+  params.full_graph = true;
+
+  std::vector<GRNet*> nets;
+  for (auto& net : nets_) {
+    nets.push_back(net.get());
+  }
+  BonnRouteGlobal router(grid_.get(), nets, params, &logger_);
+  router.run();
+  EXPECT_GT(BonnRouteTestPeer::goalChecks(router), 0);
+  EXPECT_EQ(BonnRouteTestPeer::goalMismatches(router), 0);
+  for (const auto& net : nets_) {
+    EXPECT_NE(net->getRoutingTree(), nullptr);
+  }
 }
 
 }  // namespace

@@ -28,13 +28,15 @@ void BonnRouteParams::applyProfile(const int which)
     landmarks = 8;
     concurrent_prices = true;
     extra_space = true;
+    early_stop = false;
   } else {
-    // 2013-improved: the l1 bound (faster than landmarks here) and
-    // deterministic frozen-price batches; extra space stays off until it
-    // has been measured.
+    // 2013-improved: the l1 bound (faster than landmarks here),
+    // deterministic frozen-price batches, and primal-dual early stopping;
+    // extra space stays off until it has been measured.
     landmarks = 0;
     concurrent_prices = false;
     extra_space = false;
+    early_stop = true;
   }
 }
 

@@ -1969,7 +1969,9 @@ void FlexDRWorker::route_queue()
   setMarkers(gcWorker_->getMarkers());
 
   for (auto& net : nets_) {
-    net->setBestRouteConnFigs();
+    if (!check_only_ || net->isModified()) {
+      net->setBestRouteConnFigs();
+    }
   }
   setBestMarkers();
   if (graphics_) {

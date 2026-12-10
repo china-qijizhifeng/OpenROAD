@@ -102,8 +102,8 @@ struct BonnRouteDRParams
   // disjointLayerOrder, layers formed in queue order), so a chain of waiting
   // sequences holds at most one sequence per layer; 0: queue order. Both
   // change the serial order the results equal, not their determinism.
-  bool ripup_box_chunk_retry = false;
-  bool ripup_box_order = false;
+  bool ripup_box_chunk_retry = true;
+  bool ripup_box_order = true;
   // Off-track pin access: largest jog to a track, in pitches.
   int max_access_jog = 2;
   int max_access_options = 8;
@@ -507,7 +507,7 @@ struct BonnRouteDRParams
   // left nets get one more reroute pass before iteration 3 and the result
   // stays within the spread of BonnRoute routings; 0 hands more markers to
   // iteration 3, which then rips up BonnRoute nets (more vias).
-  int cleanup_incremental_iterations = 1;
+  int cleanup_incremental_iterations = 0;
   // In the incremental iterations, a FlexDR worker whose nets all carry
   // initial routing has nothing to reroute; it runs the design-rule check
   // (with FlexGC's patches) and writes back the same result without

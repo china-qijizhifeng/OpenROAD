@@ -27,6 +27,9 @@ void BonnRouteDRParams::applyProfile(const int which)
     tail_batch = 0;
     potential = 4;
     spreading = true;
+    ripup_box_chunk_retry = false;
+    ripup_box_order = false;
+    cleanup_incremental_iterations = 1;
   } else {
     // 2013-improved: measured optimizations (vertex search, speculative
     // tail batches, unresolved nets to FlexDR), and wire spreading (Sec.
@@ -49,6 +52,9 @@ void BonnRouteDRParams::applyProfile(const int which)
     ray_fast_forward = true;
     pattern_fast_path = true;
     spreading = true;
+    ripup_box_chunk_retry = true;
+    ripup_box_order = true;
+    cleanup_incremental_iterations = 0;
   }
   partitions = true;
   critical_nets = true;

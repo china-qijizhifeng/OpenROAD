@@ -675,6 +675,7 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
 
 namespace {
 constexpr int kExactTargets = 16;
+constexpr int kMaxTargetBoxes = 48;
 constexpr uint8_t kUnreachable = 255;
 }  // namespace
 
@@ -795,27 +796,50 @@ void BonnRouteGlobal::setGoalTargets(GoalContext& goal,
                                      const int num_layers) const
 {
   goal.targets.clear();
+  goal.target_boxes.clear();
   for (size_t t = 0; t < state.terminals.size(); t++) {
     if (connected[t]) {
       continue;
     }
+    int tlx = std::numeric_limits<int>::max();
+    int thx = std::numeric_limits<int>::min();
+    int tly = std::numeric_limits<int>::max();
+    int thy = std::numeric_limits<int>::min();
+    int tll = std::numeric_limits<int>::max();
+    int thl = std::numeric_limits<int>::min();
     for (const auto& c : state.terminals[t].cells) {
       if (c[0] < num_layers) {
         goal.targets.push_back(
             {static_cast<int16_t>(c[0]), 0, c[1], c[2]});
+        tlx = std::min(tlx, c[1]);
+        thx = std::max(thx, c[1]);
+        tly = std::min(tly, c[2]);
+        thy = std::max(thy, c[2]);
+        tll = std::min(tll, c[0]);
+        thl = std::max(thl, c[0]);
       }
+    }
+    if (tlx <= thx) {
+      goal.target_boxes.push_back({static_cast<int16_t>(tll),
+                                   static_cast<int16_t>(thl),
+                                   tlx,
+                                   thx,
+                                   tly,
+                                   thy});
     }
   }
   goal.exact = goal.targets.size() <= kExactTargets;
+  goal.use_boxes = !goal.exact && !goal.target_boxes.empty()
+                   && goal.target_boxes.size() <= kMaxTargetBoxes;
   goal.lx = goal.ly = goal.ll = std::numeric_limits<int>::max();
   goal.hx = goal.hy = goal.hl = std::numeric_limits<int>::min();
-  for (const GoalTarget& t : goal.targets) {
-    goal.lx = std::min(goal.lx, t.x);
-    goal.hx = std::max(goal.hx, t.x);
-    goal.ly = std::min(goal.ly, t.y);
-    goal.hy = std::max(goal.hy, t.y);
-    goal.ll = std::min(goal.ll, static_cast<int>(t.l));
-    goal.hl = std::max(goal.hl, static_cast<int>(t.l));
+  for (const GoalBox& b : goal.target_boxes) {
+    goal.lx = std::min(goal.lx, b.lx);
+    goal.hx = std::max(goal.hx, b.hx);
+    goal.ly = std::min(goal.ly, b.ly);
+    goal.hy = std::max(goal.hy, b.hy);
+    goal.ll = std::min(goal.ll, static_cast<int>(b.ll));
+    goal.hl = std::max(goal.hl, static_cast<int>(b.hl));
   }
   if (goal.alt != nullptr) {
     const int K = params_.landmarks;
@@ -876,6 +900,25 @@ double BonnRouteGlobal::goalBound(const GoalContext& goal,
     auto gap = [](int v, int lo, int hi) {
       return v < lo ? lo - v : (v > hi ? v - hi : 0);
     };
+    if (goal.use_boxes) {
+      const double cx = goal.cx;
+      const double cy = goal.cy;
+      const double cv = goal.cv;
+      double full = std::numeric_limits<double>::infinity();
+      for (const GoalBox& b : goal.target_boxes) {
+        const int dx = gap(x, b.lx, b.hx);
+        const int dy = gap(y, b.ly, b.hy);
+        int vias;
+        if (b.ll == b.hl) {
+          const int mask = (dx != 0 ? 1 : 0) | (dy != 0 ? 2 : 0);
+          vias = vs0[mask * stride + b.ll];
+        } else {
+          vias = gap(l, b.ll, b.hl);
+        }
+        full = std::min(full, cx * dx + cy * dy + cv * vias);
+      }
+      return full;
+    }
     const int dx = gap(x, goal.lx, goal.hx);
     const int dy = gap(y, goal.ly, goal.hy);
     const int dl = gap(l, goal.ll, goal.hl);
@@ -891,6 +934,26 @@ double BonnRouteGlobal::goalBound(const GoalContext& goal,
       const int dy = std::abs(y - t.y);
       const int mask = (dx != 0 ? 1 : 0) | (dy != 0 ? 2 : 0);
       const int vias = vs0[mask * stride + t.l];
+      full = std::min(full, goal.cx * dx + goal.cy * dy + goal.cv * vias);
+      objective
+          = std::min(objective, goal.ox * dx + goal.oy * dy + goal.ov * vias);
+    }
+  } else if (goal.use_boxes) {
+    auto gap = [](int v, int lo, int hi) {
+      return v < lo ? lo - v : (v > hi ? v - hi : 0);
+    };
+    full = std::numeric_limits<double>::infinity();
+    objective = full;
+    for (const GoalBox& b : goal.target_boxes) {
+      const int dx = gap(x, b.lx, b.hx);
+      const int dy = gap(y, b.ly, b.hy);
+      int vias;
+      if (b.ll == b.hl) {
+        const int mask = (dx != 0 ? 1 : 0) | (dy != 0 ? 2 : 0);
+        vias = vs0[mask * stride + b.ll];
+      } else {
+        vias = gap(l, b.ll, b.hl);
+      }
       full = std::min(full, goal.cx * dx + goal.cy * dy + goal.cv * vias);
       objective
           = std::min(objective, goal.ox * dx + goal.oy * dy + goal.ov * vias);

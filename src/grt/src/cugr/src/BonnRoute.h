@@ -101,7 +101,7 @@ struct BonnRouteParams
   // Keep CUGR obstacle deduction for verbose capacity comparison.
   bool compare_cugr_capacity = false;
   // Resource sharing early stopping (primal-dual convergence).
-  bool early_stop = false;
+  bool early_stop = true;
   int min_phases = 25;
   double stop_max_load = 1.0;
   double stop_call_ratio = 1.0;
@@ -336,6 +336,15 @@ class BonnRouteGlobal
     int32_t x;
     int32_t y;
   };
+  struct GoalBox
+  {
+    int16_t ll;
+    int16_t hl;
+    int32_t lx;
+    int32_t hx;
+    int32_t ly;
+    int32_t hy;
+  };
   // Lower bound h of one oracle call (see goalBound()).
   struct GoalContext
   {
@@ -348,7 +357,9 @@ class BonnRouteGlobal
     double ov = 0.0;
     const uint8_t* via_steps = nullptr;  // [mask][from][to]
     std::vector<GoalTarget> targets;
+    std::vector<GoalBox> target_boxes;
     bool exact = true;
+    bool use_boxes = false;
     int lx = 0;
     int hx = 0;
     int ly = 0;
