@@ -4,6 +4,8 @@
 #pragma once
 
 #include <memory>
+#include <unordered_map>
+#include <vector>
 
 #include "MoveCommitter.hh"
 #include "OptimizerTypes.hh"
@@ -14,6 +16,14 @@
 #include "fusion/PinAccessRiskModel.h"
 #include "fusion/UnifiedMoveEvaluator.h"
 #include "policy/OptimizationPolicy.hh"
+
+namespace odb {
+class dbMaster;
+}  // namespace odb
+
+namespace sta {
+class LibertyCell;
+}  // namespace sta
 
 namespace rsz {
 
@@ -41,6 +51,10 @@ class SetupFusionPolicy : public OptimizationPolicy
 
  private:
   void detachFusionSpine();
+  const std::vector<odb::dbMaster*>& candidateMasters(sta::LibertyCell* cell,
+                                                      odb::dbMaster* master);
+  // Key by physical master: placement limits depend on its size and footprint.
+  std::unordered_map<odb::dbMaster*, std::vector<odb::dbMaster*>> master_cache_;
 
   std::unique_ptr<ord::fusion::FusionContext> fusion_ctx_;
   std::unique_ptr<est::FusionParasiticsAdapter> para_adapter_;

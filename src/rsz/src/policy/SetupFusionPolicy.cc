@@ -136,6 +136,49 @@ bool SetupFusionPolicy::start()
   return true;
 }
 
+const std::vector<odb::dbMaster*>& SetupFusionPolicy::candidateMasters(
+    sta::LibertyCell* cur_cell,
+    odb::dbMaster* cur_master)
+{
+  const auto [entry, inserted] = master_cache_.try_emplace(cur_master);
+  if (!inserted) {
+    return entry->second;
+  }
+  sta::LibertyCellSeq swappable = resizer_.getSwappableCells(cur_cell);
+  const int64_t cur_area = cur_master != nullptr ? cur_master->getArea() : 0;
+  auto& candidates = entry->second;
+  candidates.reserve(swappable.size());
+  for (sta::LibertyCell* sw : swappable) {
+    if (sw == nullptr || sw == cur_cell || resizer_.dontUse(sw)) {
+      continue;
+    }
+    odb::dbMaster* cand_master = resizer_.dbNetwork()->staToDb(sw);
+    if (cand_master == nullptr || cand_master == cur_master) {
+      continue;
+    }
+    if (config_.match_cell_footprint) {
+      if (cur_master != nullptr
+          && cand_master->getWidth() == cur_master->getWidth()
+          && cand_master->getHeight() == cur_master->getHeight()) {
+        candidates.push_back(cand_master);
+      }
+    } else if (cand_master->getArea() > cur_area) {
+      candidates.push_back(cand_master);
+    }
+  }
+  std::sort(candidates.begin(),
+            candidates.end(),
+            [](const odb::dbMaster* a, const odb::dbMaster* b) {
+              if (a->getArea() != b->getArea()) {
+                return a->getArea() < b->getArea();
+              }
+              return a->getId() < b->getId();
+            });
+  candidates.erase(std::unique(candidates.begin(), candidates.end()),
+                   candidates.end());
+  return candidates;
+}
+
 void SetupFusionPolicy::iterate()
 {
   if (!attached_ || !move_eval_) {
@@ -158,6 +201,7 @@ void SetupFusionPolicy::iterate()
   weights.max_wns_degradation = 0.5;  // guard against >0.5 ps WNS loss
   weights.min_improvement = 0.05;     // >= 0.05 ps equivalent gain
 
+  master_cache_.clear();
   int total_accepted = 0;
   int total_evaluated = 0;
 
@@ -267,41 +311,8 @@ void SetupFusionPolicy::iterate()
         sta::Instance* sta_inst = node.sta_inst;
         sta::LibertyCell* cur_cell = node.cur_cell;
 
-        // Collect stronger equivalent swappable masters sorted ascending by
-        // physical area so we take minimal adequate upsize steps.
-        sta::LibertyCellSeq swappable = resizer_.getSwappableCells(cur_cell);
         odb::dbMaster* cur_master = db_inst->getMaster();
-        const int64_t cur_area
-            = cur_master != nullptr ? cur_master->getArea() : 0;
-        std::vector<odb::dbMaster*> candidates;
-        for (sta::LibertyCell* sw : swappable) {
-          if (sw == nullptr || sw == cur_cell || resizer_.dontUse(sw)) {
-            continue;
-          }
-          odb::dbMaster* cand_master = db_network->staToDb(sw);
-          if (cand_master == nullptr || cand_master == cur_master) {
-            continue;
-          }
-          if (config_.match_cell_footprint) {
-            if (cur_master != nullptr
-                && cand_master->getWidth() == cur_master->getWidth()
-                && cand_master->getHeight() == cur_master->getHeight()) {
-              candidates.push_back(cand_master);
-            }
-          } else if (cand_master->getArea() > cur_area) {
-            candidates.push_back(cand_master);
-          }
-        }
-        std::sort(candidates.begin(),
-                  candidates.end(),
-                  [](const odb::dbMaster* a, const odb::dbMaster* b) {
-                    if (a->getArea() != b->getArea()) {
-                      return a->getArea() < b->getArea();
-                    }
-                    return a->getId() < b->getId();
-                  });
-        candidates.erase(std::unique(candidates.begin(), candidates.end()),
-                         candidates.end());
+        const auto& candidates = candidateMasters(cur_cell, cur_master);
 
         // W1-B (1): Evaluate physical barycenter RelocateCell through
         // UnifiedMoveEvaluator (atomic FusionTx + local legalization).
