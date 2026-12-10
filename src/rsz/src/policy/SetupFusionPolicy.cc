@@ -136,6 +136,49 @@ bool SetupFusionPolicy::start()
   return true;
 }
 
+const std::vector<odb::dbMaster*>& SetupFusionPolicy::candidateMasters(
+    sta::LibertyCell* cur_cell,
+    odb::dbMaster* cur_master)
+{
+  const auto [entry, inserted] = master_cache_.try_emplace(cur_master);
+  if (!inserted) {
+    return entry->second;
+  }
+  sta::LibertyCellSeq swappable = resizer_.getSwappableCells(cur_cell);
+  const int64_t cur_area = cur_master != nullptr ? cur_master->getArea() : 0;
+  auto& candidates = entry->second;
+  candidates.reserve(swappable.size());
+  for (sta::LibertyCell* sw : swappable) {
+    if (sw == nullptr || sw == cur_cell || resizer_.dontUse(sw)) {
+      continue;
+    }
+    odb::dbMaster* cand_master = resizer_.dbNetwork()->staToDb(sw);
+    if (cand_master == nullptr || cand_master == cur_master) {
+      continue;
+    }
+    if (config_.match_cell_footprint) {
+      if (cur_master != nullptr
+          && cand_master->getWidth() == cur_master->getWidth()
+          && cand_master->getHeight() == cur_master->getHeight()) {
+        candidates.push_back(cand_master);
+      }
+    } else if (cand_master->getArea() > cur_area) {
+      candidates.push_back(cand_master);
+    }
+  }
+  std::sort(candidates.begin(),
+            candidates.end(),
+            [](const odb::dbMaster* a, const odb::dbMaster* b) {
+              if (a->getArea() != b->getArea()) {
+                return a->getArea() < b->getArea();
+              }
+              return a->getId() < b->getId();
+            });
+  candidates.erase(std::unique(candidates.begin(), candidates.end()),
+                   candidates.end());
+  return candidates;
+}
+
 void SetupFusionPolicy::iterate()
 {
   if (!attached_ || !move_eval_) {
@@ -158,6 +201,7 @@ void SetupFusionPolicy::iterate()
   weights.max_wns_degradation = 0.5;  // guard against >0.5 ps WNS loss
   weights.min_improvement = 0.05;     // >= 0.05 ps equivalent gain
 
+  master_cache_.clear();
   int total_accepted = 0;
   int total_evaluated = 0;
 
@@ -192,6 +236,19 @@ void SetupFusionPolicy::iterate()
       if (end_vertex == nullptr) {
         continue;
       }
+      // Earlier repairs can close a different endpoint through shared fanin.
+      // This local slack only steers the search. Candidate acceptance still
+      // uses whole-design WNS/TNS, including paths outside this endpoint.
+      auto endpoint_slack = [&] {
+        if (estimate_parasitics_ != nullptr) {
+          estimate_parasitics_->updateParasitics();
+        }
+        return sta::delayAsFloat(sta_->slack(end_vertex, max_));
+      };
+      double end_slack = endpoint_slack();
+      if (end_slack >= slack_target_s) {
+        continue;
+      }
       sta::Path* path = sta_->vertexWorstSlackPath(end_vertex, max_);
       if (path == nullptr || path->isNull()) {
         continue;
@@ -204,6 +261,7 @@ void SetupFusionPolicy::iterate()
         sta::LibertyCell* cur_cell = nullptr;
         sta::LibertyPort* crit_in_port = nullptr;
         sta::LibertyPort* out_port = nullptr;
+        double stage_delay;
       };
       std::vector<PathNode> path_nodes;
       path_nodes.reserve(expanded.size());
@@ -239,9 +297,6 @@ void SetupFusionPolicy::iterate()
         if (is_clock_inst) {
           continue;
         }
-        if (!visited_inst_ids.insert(db_inst->getId()).second) {
-          continue;
-        }
         sta::LibertyPort* crit_in_port = nullptr;
         if (pi >= 2) {
           const sta::Pin* prev_pin = expanded.path(pi - 1)->pin(sta_);
@@ -256,52 +311,28 @@ void SetupFusionPolicy::iterate()
             cur_cell,
             crit_in_port,
             network_->libertyPort(pin),
+            sta::delayAsFloat(pnode->arrival())
+                - sta::delayAsFloat(expanded.path(pi - 1)->arrival()),
         });
       }
 
+      std::stable_sort(path_nodes.begin(),
+                       path_nodes.end(),
+                       [](const PathNode& a, const PathNode& b) {
+                         return a.stage_delay > b.stage_delay;
+                       });
       for (const PathNode& node : path_nodes) {
-        if (total_evaluated >= max_iters) {
+        if (total_evaluated >= max_iters || end_slack >= slack_target_s) {
           break;
         }
         odb::dbInst* db_inst = node.db_inst;
+        if (!visited_inst_ids.insert(db_inst->getId()).second) {
+          continue;
+        }
         sta::Instance* sta_inst = node.sta_inst;
         sta::LibertyCell* cur_cell = node.cur_cell;
 
-        // Collect stronger equivalent swappable masters sorted ascending by
-        // physical area so we take minimal adequate upsize steps.
-        sta::LibertyCellSeq swappable = resizer_.getSwappableCells(cur_cell);
         odb::dbMaster* cur_master = db_inst->getMaster();
-        const int64_t cur_area
-            = cur_master != nullptr ? cur_master->getArea() : 0;
-        std::vector<odb::dbMaster*> candidates;
-        for (sta::LibertyCell* sw : swappable) {
-          if (sw == nullptr || sw == cur_cell || resizer_.dontUse(sw)) {
-            continue;
-          }
-          odb::dbMaster* cand_master = db_network->staToDb(sw);
-          if (cand_master == nullptr || cand_master == cur_master) {
-            continue;
-          }
-          if (config_.match_cell_footprint) {
-            if (cur_master != nullptr
-                && cand_master->getWidth() == cur_master->getWidth()
-                && cand_master->getHeight() == cur_master->getHeight()) {
-              candidates.push_back(cand_master);
-            }
-          } else if (cand_master->getArea() > cur_area) {
-            candidates.push_back(cand_master);
-          }
-        }
-        std::sort(candidates.begin(),
-                  candidates.end(),
-                  [](const odb::dbMaster* a, const odb::dbMaster* b) {
-                    if (a->getArea() != b->getArea()) {
-                      return a->getArea() < b->getArea();
-                    }
-                    return a->getId() < b->getId();
-                  });
-        candidates.erase(std::unique(candidates.begin(), candidates.end()),
-                         candidates.end());
 
         // W1-B (1): Evaluate physical barycenter RelocateCell through
         // UnifiedMoveEvaluator (atomic FusionTx + local legalization).
@@ -366,6 +397,10 @@ void SetupFusionPolicy::iterate()
                 committer_.recordExternalCommittedMove(MoveType::kRelocateCell, sta_inst);
                 ++pass_accepted;
                 ++total_accepted;
+                end_slack = endpoint_slack();
+                if (end_slack >= slack_target_s) {
+                  break;
+                }
               }
             }
           }
@@ -433,6 +468,10 @@ void SetupFusionPolicy::iterate()
                   committer_.recordExternalCommittedMove(MoveType::kSwapPins, sta_inst);
                   ++pass_accepted;
                   ++total_accepted;
+                  end_slack = endpoint_slack();
+                  if (end_slack >= slack_target_s) {
+                    break;
+                  }
                 } else {
                   resizer_.swapPins(sta_inst, node.crit_in_port, swap_port, false);
                 }
@@ -443,10 +482,16 @@ void SetupFusionPolicy::iterate()
 
         // W1-B (3): Evaluate up to 2 next-size-up masters per instance through
         // UnifiedMoveEvaluator (atomic rollback on non-improving moves).
+        const auto& candidates = candidateMasters(cur_cell, cur_master);
         const size_t try_limit = std::min<size_t>(candidates.size(), 2u);
+        // With at least a 15 ps deficit, try two sizes up before one. In
+        // footprint-matching mode equal-area masters have no drive ordering.
+        constexpr double large_deficit_s = 15e-12;
+        const bool jump_two = !config_.match_cell_footprint && try_limit == 2
+                              && slack_target_s - end_slack >= large_deficit_s;
         for (size_t ci = 0; ci < try_limit && total_evaluated < max_iters;
              ++ci) {
-          odb::dbMaster* next_master = candidates[ci];
+          odb::dbMaster* next_master = candidates[jump_two ? 1 - ci : ci];
           const ord::fusion::MoveEvalResult res = move_eval_->evaluateAndApply(
               [db_inst, next_master]() {
                 db_inst->swapMaster(next_master);
@@ -458,6 +503,7 @@ void SetupFusionPolicy::iterate()
             committer_.recordExternalCommittedMove(MoveType::kSizeUp, sta_inst);
             ++pass_accepted;
             ++total_accepted;
+            end_slack = endpoint_slack();
             break;
           }
         }
