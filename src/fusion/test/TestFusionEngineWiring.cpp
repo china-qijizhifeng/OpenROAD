@@ -60,8 +60,13 @@ std::string writeDatapathVerilog(const int lanes, const int depth)
     for (int s = 1; s <= depth; ++s) {
       const std::string next
           = "l" + std::to_string(l) + "_w" + std::to_string(s);
-      out << "  BUF_X1 u_" << l << "_" << s << " (.A(" << prev << "), .Z("
-          << next << "));\n";
+      if (s % 4 == 2) {
+        out << "  AND2_X1 u_" << l << "_" << s << " (.A1(" << prev << "), .A2("
+            << prev << "), .ZN(" << next << "));\n";
+      } else {
+        out << "  BUF_X1 u_" << l << "_" << s << " (.A(" << prev << "), .Z("
+            << next << "));\n";
+      }
       prev = next;
     }
     out << "  DFF_X1 ff_out_" << l << " (.CK(clk), .D(" << prev << "), .Q(dout["
@@ -82,8 +87,11 @@ TEST_F(FusionEngineWiringFixture,
       tst::Technology::kNangate45, db_.get(), sta_.get(), &logger_);
   ASSERT_NE(lib, nullptr);
 
-  constexpr int kLanes = 8;
-  constexpr int kDepth = 12;
+  // Under a bounded move budget, over-sizing the first few stages can
+  // improve the worst path while leaving other previously repairable paths
+  // open.
+  constexpr int kLanes = 32;
+  constexpr int kDepth = 14;
   const std::string vlog = writeDatapathVerilog(kLanes, kDepth);
   odb::dbBlock* block = tst::readVerilogAndLink(vlog,
                                                 "fusion_top",
@@ -100,11 +108,12 @@ TEST_F(FusionEngineWiringFixture,
   const int site_w = site->getWidth();
   const int site_h = site->getHeight();
 
-  const int sites_per_row = 800;
-  const odb::Rect die(0, 0, sites_per_row * site_w, 16 * site_h);
+  const int sites_per_row = 100 + (kDepth + 2) * 55;
+  const int num_rows = kLanes + 4;
+  const odb::Rect die(0, 0, sites_per_row * site_w, num_rows * site_h);
   block->setDieArea(die);
   block->setCoreArea(die);
-  for (int r = 0; r < 16; ++r) {
+  for (int r = 0; r < num_rows; ++r) {
     odb::dbRow::create(
         block,
         ("ROW_" + std::to_string(r)).c_str(),
@@ -131,7 +140,7 @@ TEST_F(FusionEngineWiringFixture,
     for (int s = 1; s <= kDepth; ++s) {
       place("u_" + std::to_string(l) + "_" + std::to_string(s), 40 + s * 55);
     }
-    place("ff_out_" + std::to_string(l), 760);
+    place("ff_out_" + std::to_string(l), 40 + (kDepth + 1) * 55);
   }
 
   odb::dbTechLayer* m1 = tech->findRoutingLayer(1);
@@ -140,7 +149,7 @@ TEST_F(FusionEngineWiringFixture,
     odb::dbBPin* bpin = odb::dbBPin::create(bterm);
     odb::dbBox::create(bpin, m1, 0, by, 200, by + 200);
     bpin->setPlacementStatus(odb::dbPlacementStatus::PLACED);
-    by += 400;
+    by += 200;
   }
 
   sta::dbNetwork* db_net = sta_->getDbNetwork();
@@ -150,7 +159,7 @@ TEST_F(FusionEngineWiringFixture,
       = db_net->findPin(top_inst, db_net->findPort(top_cell, "clk"));
   sta::PinSet clk_pins(db_net);
   clk_pins.insert(clk_pin);
-  const double period = sta_->units()->timeUnit()->userToSta(0.45);
+  const double period = sta_->units()->timeUnit()->userToSta(0.515);
   sta::FloatSeq wave;
   wave.push_back(0.0);
   wave.push_back(period / 2.0);
@@ -199,9 +208,9 @@ TEST_F(FusionEngineWiringFixture,
   const bool repaired = resizer.repairSetup(
       /*setup_margin=*/0.0,
       /*repair_tns_end_percent=*/1.0,
-      /*max_passes=*/2,
-      /*max_iterations=*/240,
-      /*max_repairs_per_pass=*/1,
+      /*max_passes=*/4,
+      /*max_iterations=*/1200,
+      /*max_repairs_per_pass=*/100,
       /*match_cell_footprint=*/false,
       /*verbose=*/true,
       /*sequence=*/{},
@@ -213,7 +222,7 @@ TEST_F(FusionEngineWiringFixture,
       /*skip_buffering=*/false,
       /*skip_buffer_removal=*/false,
       /*skip_buffer_to_inverters=*/false,
-      /*skip_last_gasp=*/false,
+      /*skip_last_gasp=*/true,
       /*skip_vt_swap=*/false,
       /*skip_crit_vt_swap=*/false);
   const auto t1 = std::chrono::steady_clock::now();
@@ -221,12 +230,14 @@ TEST_F(FusionEngineWiringFixture,
       = std::chrono::duration<double, std::milli>(t1 - t0).count();
   EXPECT_TRUE(repaired);
 
+  opendp.detailedPlacement(0, 0);
+  ep.updateParasitics();
   const double after_wns
       = sta::delayAsFloat(sta_->worstSlack(sta::MinMax::max()));
   const double after_tns
       = sta::delayAsFloat(sta_->totalNegativeSlack(sta::MinMax::max()));
-  EXPECT_GT(after_wns, init_wns);
-  EXPECT_GT(after_tns, init_tns);
+  EXPECT_GE(after_wns, 0.0);
+  EXPECT_EQ(after_tns, 0.0);
   std::cout << "[Wired rsz FUSION phase] " << fusion_ms
             << " ms | WNS: " << (init_wns * 1e12) << " -> "
             << (after_wns * 1e12) << " ps, TNS: " << (init_tns * 1e12) << " -> "
