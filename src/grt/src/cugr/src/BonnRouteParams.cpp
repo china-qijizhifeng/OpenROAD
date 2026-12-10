@@ -114,6 +114,8 @@ bool BonnRouteParams::set(const std::string& name, const double value)
     stop_patience = std::max(1, static_cast<int>(value));
   } else if (name == "adapt_objective") {
     adapt_objective = value != 0.0;
+  } else if (name == "goal_target_boxes") {
+    goal_target_boxes = value != 0.0;
   } else if (name == "goal_orientation") {
     goal_orientation = std::clamp(static_cast<int>(value), 0, 1);
   } else if (name == "landmarks") {

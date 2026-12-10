@@ -42,6 +42,8 @@ struct BonnRouteDRParams
   // 1: partial rip-up; 2: partial rip-up with fallback to full victim tear-down
   // if partial reconnection fails.
   int partial_ripup = 2;
+  // Also retry partial rip-up when a nested victim or a search limit failed.
+  bool partial_fallback_all = false;
   // Sec. 4.4: dynamically generate new off-track access paths during rip-up
   // mode when feasible or rip-up-free access options fall below
   // offtrack_regenerate, respecting worker.limit and max_ripup_level.

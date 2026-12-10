@@ -102,6 +102,8 @@ bool BonnRouteDRParams::set(const std::string& name, const double value)
     critical_ripup_level = std::clamp<int>(v, 1, br::kMaxRemovableLevel);
   } else if (name == "first_pass_ripup_level") {
     first_pass_ripup_level = std::clamp<int>(v, 1, br::kMaxRemovableLevel);
+  } else if (name == "partial_fallback_all") {
+    partial_fallback_all = v != 0;
   } else if (name == "partial_ripup") {
     partial_ripup = std::clamp(v, 0, 2);
   } else if (name == "ripup_regenerate_access") {

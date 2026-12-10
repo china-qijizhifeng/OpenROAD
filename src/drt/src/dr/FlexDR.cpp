@@ -716,6 +716,13 @@ void FlexDR::init()
           }
         };
         if (num_terms > 16) {
+          const bool any_unconnected = std::ranges::any_of(
+              net->getVias(), [](const std::unique_ptr<frVia>& via) {
+                return !via->isBottomConnected();
+              });
+          if (!any_unconnected) {
+            continue;
+          }
           std::vector<std::pair<odb::Rect, size_t>> term_boxes;
           term_boxes.reserve(num_terms);
           for (size_t idx = 0; idx < num_inst_terms; ++idx) {
@@ -733,6 +740,9 @@ void FlexDR::init()
           const RTree<size_t> term_rtree(term_boxes.begin(), term_boxes.end());
           std::vector<std::pair<odb::Rect, size_t>> hits;
           for (const auto& via : net->getVias()) {
+            if (via->isBottomConnected()) {
+              continue;
+            }
             const odb::Rect bottom_box = via->getLayer1BBox();
             const odb::Rect top_box = via->getLayer2BBox();
             odb::Rect query_box = bottom_box;
@@ -762,6 +772,9 @@ void FlexDR::init()
           }
         } else {
           for (const auto& via : net->getVias()) {
+            if (via->isBottomConnected()) {
+              continue;
+            }
             const odb::Rect bottom_box = via->getLayer1BBox();
             const odb::Rect top_box = via->getLayer2BBox();
             for (const auto* term : inst_terms) {
