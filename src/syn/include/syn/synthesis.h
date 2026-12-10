@@ -104,7 +104,8 @@ class Synthesis : public sta::dbStaState
                   bool exclude_buffers,
                   bool allow_lateral,
                   float timing_opt_effort,
-                  bool apply);
+                  bool apply,
+                  int max_heads = 0);
 
   // 4-valued liveness propagation: replace registers (and optionally any
   // combinational driver) whose value is provably never A with a constant.

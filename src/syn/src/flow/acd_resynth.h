@@ -345,7 +345,8 @@ class Resynthesis : public sta::dbStaState
                     bool exclude_buffers,
                     bool allow_lateral,
                     float timing_opt_effort,
-                    bool apply);
+                    bool apply,
+                    int max_heads = 0);
   void resynthesizePin(const sta::Pin* head);
 
   // Put the substitutions found in place of the logic they stand for.
@@ -522,6 +523,7 @@ class Resynthesis : public sta::dbStaState
 
   // Control for area/slack trade-off; determines how much area is a unit of
   // slack improvement worth
+  int max_heads_ = 0;
   float timing_opt_effort_ = 0;
   // Set for the duration of a `resynthesize` call
   int max_leaves_ = 0;

@@ -193,17 +193,22 @@ proc check_placement { args } {
   dpl::check_placement_cmd $verbose $file_name $check_fixed $check_placeable
 }
 
-sta::define_cmd_args "optimize_mirroring" {}
+sta::define_cmd_args "optimize_mirroring" { [-pa_weight weight] }
 
 proc optimize_mirroring { args } {
-  sta::parse_key_args "optimize_mirroring" args keys {} flags {}
+  sta::parse_key_args "optimize_mirroring" args keys {-pa_weight} flags {}
 
   if { [ord::get_db_block] == "NULL" } {
     utl::error DPL 104 "No design block found."
   }
 
+  set pa_weight 0.0
+  if { [info exists keys(-pa_weight)] } {
+    set pa_weight $keys(-pa_weight)
+    sta::check_positive_float "-pa_weight" $pa_weight
+  }
   sta::check_argc_eq0 "optimize_mirroring" $args
-  dpl::optimize_mirroring_cmd
+  dpl::optimize_mirroring_cmd $pa_weight
 }
 
 sta::define_cmd_args "improve_placement" {\

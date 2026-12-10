@@ -93,6 +93,8 @@ proc acd_resynth { args } {
     keys {-max_leaves -max_intermediate_leaves -max_cells -max_outerfans -effort} \
     flags {-exclude_buffers -allow_lateral -apply}
 
+  set top_k_cones 200
+  if { [info exists keys(-top_k_cones)] } { set top_k_cones $keys(-top_k_cones) }
   set max_leaves 6
   if { [info exists keys(-max_leaves)] } {
     set max_leaves $keys(-max_leaves)
@@ -146,5 +148,17 @@ proc stats { } {
 
 proc memory_usage { } {
   memory_usage_cmd
+}
+
+proc physical_remap { args } {
+  sta::parse_key_args "physical_remap" args  keys {-top_k_cones -max_leaves -max_cells}  flags {-apply}
+  set top_k_cones 200
+  if { [info exists keys(-top_k_cones)] } { set top_k_cones $keys(-top_k_cones) }
+  set max_leaves 6
+  if { [info exists keys(-max_leaves)] } { set max_leaves $keys(-max_leaves) }
+  set max_cells 12
+  if { [info exists keys(-max_cells)] } { set max_cells $keys(-max_cells) }
+  set apply [info exists flags(-apply)]
+  acd_resynth_cmd $max_leaves 8 $max_cells 3 1 0 1.0e11 $apply $top_k_cones
 }
 }

@@ -2,6 +2,8 @@
 // Copyright (c) 2019-2025, The OpenROAD Authors
 
 #include "grt/GlobalRouter.h"
+#include "fusion/FusionStore.h"
+#include "fusion/TrackAssigner.h"
 
 #include <omp.h>
 
@@ -8242,6 +8244,100 @@ std::size_t GSegmentHash::operator()(const GSegment& seg) const
        seg.final_x,
        seg.final_y,
        seg.final_layer});
+}
+
+
+int GlobalRouter::runTrackAssignment()
+{
+  if (block_ == nullptr) {
+    return 0;
+  }
+  utl::Timer timer;
+  ord::fusion::FusionStore store(block_);
+  ord::fusion::TrackPanelConfig cfg;
+  cfg.num_tracks = 16;
+  cfg.displacement_weight = 1.0;
+  cfg.si_coupling_weight = 100.0;
+  ord::fusion::TrackAssigner assigner(cfg);
+
+  struct PanelKey {
+    int layer;
+    int panel;
+    bool operator<(const PanelKey& o) const
+    {
+      return layer != o.layer ? layer < o.layer : panel < o.panel;
+    }
+  };
+  std::map<PanelKey, std::vector<ord::fusion::TrackSegment>> panels;
+  uint32_t seg_id = 0;
+
+  for (odb::dbNet* net : block_->getNets()) {
+    if (net->isSpecial() || net->getSigType().isSupply()) {
+      continue;
+    }
+    const uint32_t net_id = net->getId();
+    const bool is_clk = (net->getSigType() == odb::dbSigType::CLOCK);
+    for (odb::dbGuide* guide : net->getGuides()) {
+      odb::dbTechLayer* layer = guide->getLayer();
+      if (layer == nullptr || layer->getRoutingLevel() <= 0) {
+        continue;
+      }
+      const odb::Rect box = guide->getBox();
+      const bool horiz = (layer->getDirection() == odb::dbTechLayerDir::HORIZONTAL);
+      const int pitch = std::max<int>(1, layer->getPitch());
+      const int panel_span = std::max<int>(pitch * cfg.num_tracks, 1);
+      const int coord_perp = horiz ? ((box.yMin() + box.yMax()) / 2)
+                                   : ((box.xMin() + box.xMax()) / 2);
+      const int panel_idx = coord_perp / panel_span;
+      const int pref_track = std::clamp(
+          ((coord_perp - panel_idx * panel_span) * cfg.num_tracks) / panel_span,
+          0,
+          cfg.num_tracks - 1);
+
+      ord::fusion::TrackSegment seg;
+      seg.segment_id = seg_id++;
+      seg.net_db_id = net_id;
+      seg.layer = layer->getRoutingLevel();
+      seg.start = horiz ? box.xMin() : box.yMin();
+      seg.end = horiz ? box.xMax() : box.yMax();
+      if (seg.end <= seg.start) {
+        continue;
+      }
+      seg.preferred_track = pref_track;
+      seg.criticality = is_clk ? 1.0 : 0.25;
+      seg.ndr_extra_tracks = is_clk ? 1 : 0;
+      panels[PanelKey{seg.layer, panel_idx}].push_back(seg);
+    }
+  }
+
+  int total_assigned = 0;
+  uint32_t nets_annotated = 0;
+  double total_coupling = 0.0;
+  for (const auto& [key, segs] : panels) {
+    if (segs.size() < 2) {
+      continue;
+    }
+    constexpr size_t kMaxPanelBatch = 128;
+    for (size_t off = 0; off < segs.size(); off += kMaxPanelBatch) {
+      std::vector<ord::fusion::TrackSegment> batch(
+          segs.begin() + off,
+          segs.begin() + std::min(segs.size(), off + kMaxPanelBatch));
+      ord::fusion::TrackAssignResult res = assigner.assignPanel(batch);
+      total_assigned += static_cast<int>(res.assignments.size());
+      total_coupling += res.total_effective_coupling_cap;
+      nets_annotated += ord::fusion::TrackAssigner::annotateFusionStore(store, res);
+    }
+  }
+  logger_->info(utl::GRT,
+                9205,
+                "TrackAssigner: panels={} assigned_segments={} tier2_nets={} "
+                "est_coupling_cap={:.3e} runtime={:.2f}s",
+                panels.size(),
+                total_assigned,
+                nets_annotated,
+                total_coupling,
+                timer.elapsed());
+  return total_assigned;
 }
 
 }  // namespace grt

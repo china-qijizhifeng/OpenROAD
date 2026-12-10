@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include "sta/FuncExpr.hh"
 #include <memory>
 #include <unordered_set>
 #include <vector>
@@ -102,10 +104,13 @@ bool SetupFusionPolicy::start()
   fusion_ctx_->deltaBus().addSubscriber(pa_model_.get());
 
   ord::fusion::UnifiedMoveEvaluator::LocalLegalizerFn legalizer;
-  if (dpl::Opendp* opendp = resizer_.opendp()) {
-    legalizer = [opendp](const std::vector<odb::dbInst*>& insts) -> int64_t {
-      return opendp->legalizeLocalWindow(insts).total_displacement;
-    };
+  if (!config_.match_cell_footprint) {
+    if (dpl::Opendp* opendp = resizer_.opendp()) {
+      opendp->initMacrosAndGrid();
+      legalizer = [opendp](const std::vector<odb::dbInst*>& insts) -> int64_t {
+        return opendp->legalizeLocalWindow(insts).total_displacement;
+      };
+    }
   }
 
   auto sta_probe = [this](ord::fusion::MoveMetrics& m) {
@@ -149,8 +154,9 @@ void SetupFusionPolicy::iterate()
   weights.beta_wns = 4.0;
   weights.lambda_cong = 0.05;
   weights.lambda_pa = 0.5;
-  weights.delta_area = 0.0;
-  weights.min_improvement = 0.05;  // >= 0.05 ps equivalent gain
+  weights.delta_area = 1e-7;
+  weights.max_wns_degradation = 0.5;  // guard against >0.5 ps WNS loss
+  weights.min_improvement = 0.05;     // >= 0.05 ps equivalent gain
 
   int total_accepted = 0;
   int total_evaluated = 0;
@@ -191,8 +197,17 @@ void SetupFusionPolicy::iterate()
         continue;
       }
       sta::PathExpanded expanded(path, sta_);
-      for (size_t pi = 1; pi < expanded.size() && total_evaluated < max_iters;
-           ++pi) {
+      struct PathNode
+      {
+        odb::dbInst* db_inst = nullptr;
+        sta::Instance* sta_inst = nullptr;
+        sta::LibertyCell* cur_cell = nullptr;
+        sta::LibertyPort* crit_in_port = nullptr;
+        sta::LibertyPort* out_port = nullptr;
+      };
+      std::vector<PathNode> path_nodes;
+      path_nodes.reserve(expanded.size());
+      for (size_t pi = 1; pi < expanded.size(); ++pi) {
         const sta::Path* pnode = expanded.path(pi);
         const sta::Pin* pin = pnode->pin(sta_);
         if (pin == nullptr || !network_->isDriver(pin)) {
@@ -213,9 +228,44 @@ void SetupFusionPolicy::iterate()
         if (db_inst == nullptr || db_inst->isFixed()) {
           continue;
         }
+        bool is_clock_inst = false;
+        for (odb::dbITerm* it : db_inst->getITerms()) {
+          if (it->getNet() != nullptr
+              && it->getNet()->getSigType() == odb::dbSigType::CLOCK) {
+            is_clock_inst = true;
+            break;
+          }
+        }
+        if (is_clock_inst) {
+          continue;
+        }
         if (!visited_inst_ids.insert(db_inst->getId()).second) {
           continue;
         }
+        sta::LibertyPort* crit_in_port = nullptr;
+        if (pi >= 2) {
+          const sta::Pin* prev_pin = expanded.path(pi - 1)->pin(sta_);
+          if (prev_pin != nullptr && network_->instance(prev_pin) == sta_inst
+              && network_->isLoad(prev_pin)) {
+            crit_in_port = network_->libertyPort(prev_pin);
+          }
+        }
+        path_nodes.push_back(PathNode{
+            db_inst,
+            sta_inst,
+            cur_cell,
+            crit_in_port,
+            network_->libertyPort(pin),
+        });
+      }
+
+      for (const PathNode& node : path_nodes) {
+        if (total_evaluated >= max_iters) {
+          break;
+        }
+        odb::dbInst* db_inst = node.db_inst;
+        sta::Instance* sta_inst = node.sta_inst;
+        sta::LibertyCell* cur_cell = node.cur_cell;
 
         // Collect stronger equivalent swappable masters sorted ascending by
         // physical area so we take minimal adequate upsize steps.
@@ -232,7 +282,13 @@ void SetupFusionPolicy::iterate()
           if (cand_master == nullptr || cand_master == cur_master) {
             continue;
           }
-          if (cand_master->getArea() > cur_area) {
+          if (config_.match_cell_footprint) {
+            if (cur_master != nullptr
+                && cand_master->getWidth() == cur_master->getWidth()
+                && cand_master->getHeight() == cur_master->getHeight()) {
+              candidates.push_back(cand_master);
+            }
+          } else if (cand_master->getArea() > cur_area) {
             candidates.push_back(cand_master);
           }
         }
@@ -247,7 +303,145 @@ void SetupFusionPolicy::iterate()
         candidates.erase(std::unique(candidates.begin(), candidates.end()),
                          candidates.end());
 
-        // Evaluate up to 2 next-size-up masters per instance through
+        // W1-B (1): Evaluate physical barycenter RelocateCell through
+        // UnifiedMoveEvaluator (atomic FusionTx + local legalization).
+        if (!config_.match_cell_footprint && total_evaluated < max_iters) {
+          int cur_x = 0;
+          int cur_y = 0;
+          db_inst->getLocation(cur_x, cur_y);
+          double sum_x = 0.0;
+          double sum_y = 0.0;
+          double sum_w = 0.0;
+          for (odb::dbITerm* iterm : db_inst->getITerms()) {
+            odb::dbNet* net = iterm->getNet();
+            if (net == nullptr || net->isSpecial() || net->getSigType().isSupply()
+                || net->getSigType() == odb::dbSigType::CLOCK) {
+              continue;
+            }
+            const double net_w = (iterm->getIoType() == odb::dbIoType::OUTPUT) ? 3.0 : 1.0;
+            int xmin = std::numeric_limits<int>::max();
+            int xmax = std::numeric_limits<int>::min();
+            int ymin = std::numeric_limits<int>::max();
+            int ymax = std::numeric_limits<int>::min();
+            int cnt = 0;
+            for (odb::dbITerm* other : net->getITerms()) {
+              if (other->getInst() == db_inst) { continue; }
+              int ox = 0, oy = 0;
+              if (other->getAvgXY(&ox, &oy)) {
+                xmin = std::min(xmin, ox); xmax = std::max(xmax, ox);
+                ymin = std::min(ymin, oy); ymax = std::max(ymax, oy);
+                ++cnt;
+              }
+            }
+            for (odb::dbBTerm* bterm : net->getBTerms()) {
+              int bx = 0, by = 0;
+              if (bterm->getFirstPinLocation(bx, by)) {
+                xmin = std::min(xmin, bx); xmax = std::max(xmax, bx);
+                ymin = std::min(ymin, by); ymax = std::max(ymax, by);
+                ++cnt;
+              }
+            }
+            if (cnt > 0) {
+              sum_x += net_w * ((xmin + xmax) * 0.5);
+              sum_y += net_w * ((ymin + ymax) * 0.5);
+              sum_w += net_w;
+            }
+          }
+          if (sum_w > 0.0) {
+            const odb::Point raw_tgt(static_cast<int>(std::llround(sum_x / sum_w)),
+                                     static_cast<int>(std::llround(sum_y / sum_w)));
+            const odb::Point tgt = resizer_.clampLocToCore(raw_tgt, cur_master);
+            const int64_t dist = std::abs(tgt.x() - cur_x) + std::abs(tgt.y() - cur_y);
+            const int min_move = std::max<int>(1000, cur_master ? cur_master->getWidth() : 1000);
+            const int max_move = min_move * 40;
+            if (dist >= min_move && dist <= max_move) {
+              const ord::fusion::MoveEvalResult rres = move_eval_->evaluateAndApply(
+                  [db_inst, tgt]() {
+                    db_inst->setLocation(tgt.x(), tgt.y());
+                    return true;
+                  },
+                  weights);
+              ++total_evaluated;
+              if (rres.accepted) {
+                committer_.recordExternalCommittedMove(MoveType::kRelocateCell, sta_inst);
+                ++pass_accepted;
+                ++total_accepted;
+              }
+            }
+          }
+        }
+
+        // W1-B (2): Evaluate equivalent input pin swap (SwapPins) via
+        // Resizer::swapPins (keeps OpenSTA graph & dbNetwork synchronized).
+        if (!config_.match_cell_footprint && !config_.skip_pin_swap
+            && total_evaluated < max_iters && node.crit_in_port != nullptr
+            && node.out_port != nullptr && node.out_port->function() != nullptr) {
+          const sta::FuncExpr* fn = node.out_port->function();
+          if (fn->op() == sta::FuncExpr::Op::not_) { fn = fn->left(); }
+          auto isCommutativePort = [](const sta::FuncExpr* e,
+                                      sta::FuncExpr::Op root_op,
+                                      const sta::LibertyPort* target,
+                                      auto& self) -> bool {
+            if (e == nullptr) { return false; }
+            if (e->op() == sta::FuncExpr::Op::port) { return e->port() == target; }
+            if (e->op() == root_op) {
+              return self(e->left(), root_op, target, self)
+                     || self(e->right(), root_op, target, self);
+            }
+            return false;
+          };
+          const bool comm_op = (fn != nullptr)
+                               && (fn->op() == sta::FuncExpr::Op::and_
+                                   || fn->op() == sta::FuncExpr::Op::or_
+                                   || fn->op() == sta::FuncExpr::Op::xor_);
+          if (comm_op
+              && isCommutativePort(fn, fn->op(), node.crit_in_port, isCommutativePort)) {
+            sta::LibertyPort* swap_port = nullptr;
+            for (odb::dbITerm* cand_iterm : db_inst->getITerms()) {
+              if (cand_iterm->getIoType() != odb::dbIoType::INPUT
+                  || cand_iterm->getNet() == nullptr) {
+                continue;
+              }
+              sta::Pin* cand_pin = db_network->dbToSta(cand_iterm);
+              sta::LibertyPort* cand_port
+                  = cand_pin ? network_->libertyPort(cand_pin) : nullptr;
+              if (cand_port == nullptr || cand_port == node.crit_in_port) {
+                continue;
+              }
+              if (isCommutativePort(fn, fn->op(), cand_port, isCommutativePort)) {
+                swap_port = cand_port;
+                break;
+              }
+            }
+            if (swap_port != nullptr) {
+              if (estimate_parasitics_ != nullptr) {
+                estimate_parasitics_->updateParasitics();
+              }
+              const double before_wns = sta::delayAsFloat(sta_->worstSlack(max_)) * 1e12;
+              const double before_tns = sta::delayAsFloat(sta_->totalNegativeSlack(max_)) * 1e12;
+              if (resizer_.swapPins(sta_inst, node.crit_in_port, swap_port, false)) {
+                if (estimate_parasitics_ != nullptr) {
+                  estimate_parasitics_->updateParasitics();
+                }
+                const double after_wns = sta::delayAsFloat(sta_->worstSlack(max_)) * 1e12;
+                const double after_tns = sta::delayAsFloat(sta_->totalNegativeSlack(max_)) * 1e12;
+                ++total_evaluated;
+                const double gain = weights.beta_wns * (after_wns - before_wns)
+                                    + weights.alpha_tns * (after_tns - before_tns);
+                if (gain >= weights.min_improvement
+                    && (before_wns - after_wns) <= weights.max_wns_degradation) {
+                  committer_.recordExternalCommittedMove(MoveType::kSwapPins, sta_inst);
+                  ++pass_accepted;
+                  ++total_accepted;
+                } else {
+                  resizer_.swapPins(sta_inst, node.crit_in_port, swap_port, false);
+                }
+              }
+            }
+          }
+        }
+
+        // W1-B (3): Evaluate up to 2 next-size-up masters per instance through
         // UnifiedMoveEvaluator (atomic rollback on non-improving moves).
         const size_t try_limit = std::min<size_t>(candidates.size(), 2u);
         for (size_t ci = 0; ci < try_limit && total_evaluated < max_iters;

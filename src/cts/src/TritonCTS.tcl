@@ -407,7 +407,8 @@ sta::define_cmd_args "clock_tree_synthesis" {[-wire_unit unit]
                                              [-library] \
                                              [-repair_clock_nets] \
                                              [-no_insertion_delay] \
-                                             [-useful_skew]
+                                             [-useful_skew] \
+                                             [-skew_cluster_weight weight]
 }
 
 proc clock_tree_synthesis { args } {
@@ -420,7 +421,8 @@ proc clock_tree_synthesis { args } {
           -macro_clustering_size -macro_clustering_max_diameter \
           -sink_clustering_levels -tree_buf \
           -apply_ndr \
-          -sink_buffer_max_cap_derate -delay_buffer_derate -library} \
+          -sink_buffer_max_cap_derate -delay_buffer_derate -library \
+          -skew_cluster_weight} \
     flags {-post_cts_disable -sink_clustering_enable -balance_levels \
            -obstruction_aware -no_obstruction_aware \
            -dont_use_dummy_load -repair_clock_nets -no_insertion_delay \
@@ -594,6 +596,12 @@ proc clock_tree_synthesis { args } {
     }
   } else {
     cts::set_useful_skew false
+  }
+
+  if { [info exists keys(-skew_cluster_weight)] } {
+    cts::set_skew_cluster_weight $keys(-skew_cluster_weight)
+  } else {
+    cts::set_skew_cluster_weight 0.0
   }
 
   if { [ord::get_db_block] == "NULL" } {

@@ -343,6 +343,20 @@ highlight_steiner_tree(const Pin *drvr_pin)
   estimate_parasitics->highlightSteiner(drvr_pin);
 }
 
+double
+calibrate_parasitics_cmd(int corner_idx = 0)
+{
+  est::EstimateParasitics *estimate_parasitics = getEstimateParasitics();
+  return estimate_parasitics->calibrateParasitics(corner_idx);
+}
+
+void
+set_rc_calibration_scale_cmd(double c_scale, double r_scale)
+{
+  est::EstimateParasitics *estimate_parasitics = getEstimateParasitics();
+  estimate_parasitics->setCalibratedRcScale(c_scale, r_scale);
+}
+
 } // namespace
 
 %} // inline

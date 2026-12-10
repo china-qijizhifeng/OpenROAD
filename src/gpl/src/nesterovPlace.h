@@ -123,6 +123,8 @@ class NesterovPlace
   // Re-evaluate every GCell's current gradient at curSLP, so that the next
   // step length estimate compares gradients of the same objective.
   void refreshCurGradients();
+  void updateContinuousCongestionAndPaFields(int iter);
+  std::vector<std::vector<float>> smooth_bin_cap_scales_;
   enum class DivergeAction
   {
     kNone,

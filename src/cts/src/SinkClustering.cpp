@@ -74,6 +74,20 @@ void SinkClustering::normalizePoints(float maxDiameter)
       const double yNorm = ySpan ? (y - yMin) / ySpan : 0;
       p = Point<double>(xNorm, yNorm);
     }
+    if (skew_cluster_weight_ > 0.0 && !pointsTargetLatency_.empty()) {
+      double tMin = std::numeric_limits<double>::infinity();
+      double tMax = -std::numeric_limits<double>::infinity();
+      for (double t : pointsTargetLatency_) {
+        tMin = std::min(tMin, t);
+        tMax = std::max(tMax, t);
+      }
+      const double tSpan = tMax - tMin;
+      if (tSpan > 1e-15) {
+        for (double& t : pointsTargetLatency_) {
+          t = (t - tMin) / tSpan;
+        }
+      }
+    }
   }
   double span;
   if (xSpan_ == 0 && ySpan_ == 0) {
@@ -101,7 +115,12 @@ void SinkClustering::computeAllThetas()
     thetaIndexVector_.reserve(points_.size());
     for (unsigned idx = 0; idx < points_.size(); ++idx) {
       const Point<double>& p = points_[idx];
-      const double theta = computeTheta(p.getX(), p.getY());
+      double theta = computeTheta(p.getX(), p.getY());
+      if (skew_cluster_weight_ > 0.0 && idx < pointsTargetLatency_.size()) {
+        const int band = std::clamp(
+            static_cast<int>(pointsTargetLatency_[idx] * 4.0), 0, 3);
+        theta += static_cast<double>(band) * 4.0 * skew_cluster_weight_;
+      }
       thetaIndexVector_.emplace_back(theta, idx);
     }
     // clang-format off

@@ -166,7 +166,7 @@ class Opendp
                        const char* prefix,
                        bool verbose);
   void removeFillers();
-  void optimizeMirroring();
+  void optimizeMirroring(double pa_weight = 0.0);
   void resetGlobalSwapParams();
   void configureGlobalSwapParams(int passes,
                                  double tolerance,

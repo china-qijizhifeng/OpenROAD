@@ -54,7 +54,7 @@ class OptimizeMirroring
                     PlacementDRC* drc_engine,
                     int num_threads = 1);
 
-  void run();
+  void run(double pa_weight = 0.0);
 
  private:
   // Mirroring swaps the left/right cell edges, so the LEF58 cell edge

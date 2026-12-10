@@ -357,7 +357,8 @@ void Synthesis::acdResynth(int max_leaves,
                            bool exclude_buffers,
                            bool allow_lateral,
                            float effort,
-                           bool apply)
+                           bool apply,
+                           int max_heads)
 {
   // A cut's function is carried in a 64-bit truth table
   if (max_leaves < 1 || max_leaves > 6) {
@@ -394,7 +395,8 @@ void Synthesis::acdResynth(int max_leaves,
                              exclude_buffers,
                              allow_lateral,
                              effort,
-                             apply);
+                             apply,
+                             max_heads);
 }
 
 void Synthesis::livenessOpt(bool replace_combinational)

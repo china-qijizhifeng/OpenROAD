@@ -236,6 +236,7 @@ cc_library(
         "//src/dbSta:dbNetwork",
         "//src/dpl",
         "//src/drt:pin_access_service",
+        "//src/fusion",
         "//src/odb/src/db",
         "//src/sta:opensta_lib",
         "//src/stt",

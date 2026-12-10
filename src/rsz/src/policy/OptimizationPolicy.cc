@@ -20,6 +20,7 @@
 #include "RepairSetupContext.hh"
 #include "RepairSetupProfiler.hh"
 #include "RepairTargetCollector.hh"
+#include "RelocateCellGenerator.hh"
 #include "RerouteGenerator.hh"
 #include "SequentialTimingEstimator.hh"
 #include "SizeDownFanoutGenerator.hh"
@@ -169,6 +170,9 @@ void OptimizationPolicy::buildMoveGenerators(
         break;
       case MoveType::kReroute:
         generator = std::make_unique<RerouteGenerator>(context);
+        break;
+      case MoveType::kRelocateCell:
+        generator = std::make_unique<RelocateCellGenerator>(context);
         break;
       case MoveType::kCount:
         break;

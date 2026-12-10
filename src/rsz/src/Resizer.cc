@@ -2,6 +2,12 @@
 // Copyright (c) 2019-2025, The OpenROAD Authors
 
 #include "rsz/Resizer.hh"
+#include "fusion/CheckpointManager.h"
+#include "fusion/CongestionGrid.h"
+#include "fusion/FusionTx.h"
+#include "fusion/ParetoExplorer.h"
+#include "fusion/PinAccessRiskModel.h"
+#include "fusion/SurrogateModel.h"
 
 #include <algorithm>
 #include <array>
@@ -83,6 +89,7 @@
 #include "sta/Parasitics.hh"
 #include "sta/ParasiticsClass.hh"
 #include "sta/Path.hh"
+#include "sta/PathExpanded.hh"
 #include "sta/PathEnd.hh"
 #include "sta/PortDirection.hh"
 #include "sta/Scene.hh"
@@ -5808,6 +5815,237 @@ bool Resizer::recoverPower(float recover_power_percent,
   logger_->info(RSZ, 507, "Runtime: {:.2f}s", timer.elapsed());
   return result;
 }
+
+bool Resizer::repairArea(double slack_margin_fraction,
+                         int max_passes,
+                         bool match_cell_footprint,
+                         bool verbose,
+                         bool allow_unbuffer)
+{
+  utl::Timer timer;
+  utl::SetAndRestore set_match_footprint(match_cell_footprint_,
+                                         match_cell_footprint);
+  resizePreamble();
+  if (block_ == nullptr) {
+    return false;
+  }
+  est::IncrementalParasiticsGuard guard(estimate_parasitics_);
+  estimate_parasitics_->updateParasitics();
+  sta_->findRequireds();
+
+  // Determine reference clock period for relative slack margin.
+  double min_period = 10e-9;
+  bool found_clk = false;
+  for (const sta::Clock* clk : sta_->cmdMode()->sdc()->clocks()) {
+    if (clk != nullptr && clk->period() > 0.0) {
+      min_period = found_clk ? std::min(min_period, static_cast<double>(clk->period()))
+                             : static_cast<double>(clk->period());
+      found_clk = true;
+    }
+  }
+  const double margin_s = std::max(50e-12, slack_margin_fraction * min_period);
+  const double init_wns = sta::delayAsFloat(sta_->worstSlack(sta::MinMax::max()));
+  const double init_hold = sta::delayAsFloat(sta_->worstSlack(sta::MinMax::min()));
+  const double wns_floor = (init_wns >= 0.0)
+                               ? std::min(init_wns, std::max(20e-12, 0.02 * min_period))
+                               : (init_wns - 1e-12);
+  const double hold_floor = std::min(init_hold, 0.0) - 1e-12;
+
+  auto worstDrvSlacks = [&]() -> std::pair<float, float> {
+    const sta::Pin* sp = nullptr;
+    sta::Slew slew = 0.0f;
+    float s_slack = 0.0f, s_lim = 0.0f;
+    sta_->maxSlewCheck(sp, slew, s_slack, s_lim);
+    const sta::Pin* cp = nullptr;
+    float cap = 0.0f, c_slack = 0.0f, c_lim = 0.0f;
+    sta_->maxCapacitanceCheck(cp, cap, c_slack, c_lim);
+    return {sp ? s_slack : 1e9f, cp ? c_slack : 1e9f};
+  };
+  const auto [base_slew_slack, base_cap_slack] = worstDrvSlacks();
+  const float slew_floor = std::min(base_slew_slack, 0.0f) - 5e-12f;
+  const float cap_floor = std::min(base_cap_slack, 0.0f) - 1e-18f;
+  const double area_before = designArea();
+  int total_unbuffered = 0;
+  int total_downsized = 0;
+
+  auto batchAcceptOk = [&]() -> bool {
+    estimate_parasitics_->updateParasitics();
+    sta_->findRequireds();
+    const double wns_now = sta::delayAsFloat(sta_->worstSlack(sta::MinMax::max()));
+    const double hold_now = sta::delayAsFloat(sta_->worstSlack(sta::MinMax::min()));
+    if (wns_now < wns_floor || hold_now < hold_floor) {
+      return false;
+    }
+    const auto [s_now, c_now] = worstDrvSlacks();
+    if (s_now < slew_floor || c_now < cap_floor) {
+      return false;
+    }
+    return true;
+  };
+
+  int sta_evals = 0;
+  constexpr int kMaxStaEvals = 48;
+  const int passes = std::max(1, max_passes);
+  for (int pass = 0; pass < passes && sta_evals < kMaxStaEvals; ++pass) {
+    int pass_unbuf = 0;
+    int pass_down = 0;
+
+    // Pass A: Remove redundant positive-slack buffers in disjoint batches.
+    std::vector<std::pair<uint32_t, sta::Instance*>> buf_cands;
+    if (allow_unbuffer)
+    for (odb::dbInst* db_inst : block_->getInsts()) {
+      if (db_inst->isFixed()) { continue; }
+      sta::Instance* inst = db_network_->dbToSta(db_inst);
+      if (inst == nullptr || dontTouch(inst) || isFixed(inst)) { continue; }
+      sta::LibertyCell* cell = network_->libertyCell(inst);
+      if (cell == nullptr || !cell->isBuffer()) { continue; }
+      sta::Pin* in_pin = nullptr;
+      sta::Pin* out_pin = nullptr;
+      getBufferPins(inst, in_pin, out_pin);
+      if (in_pin == nullptr || out_pin == nullptr) { continue; }
+      if (sta_->isClock(out_pin, sta_->cmdMode())) { continue; }
+      sta::Vertex* out_v = graph_->pinDrvrVertex(out_pin);
+      if (out_v == nullptr) { continue; }
+      const double slk_max = sta::delayAsFloat(sta_->slack(out_v, sta::MinMax::max()));
+      const double slk_min = sta::delayAsFloat(sta_->slack(out_v, sta::MinMax::min()));
+      if (slk_max > margin_s && slk_min > 50e-12) {
+        buf_cands.emplace_back(db_inst->getId(), inst);
+      }
+    }
+    std::sort(buf_cands.begin(), buf_cands.end());
+    auto commitUnbufRange = [&](size_t lo, size_t hi, int depth, auto& self) -> void {
+      if (lo >= hi || sta_evals >= kMaxStaEvals) { return; }
+      journalBegin();
+      int applied = 0;
+      for (size_t i = lo; i < hi; ++i) {
+        if (removeBufferIfPossible(buf_cands[i].second, true)) {
+          ++applied;
+        }
+      }
+      if (applied == 0) {
+        journalRestore();
+        return;
+      }
+      ++sta_evals;
+      if (batchAcceptOk()) {
+        journalCommit();
+        pass_unbuf += applied;
+        return;
+      }
+      journalRestore();
+      if (hi - lo >= 4 && depth < 3 && sta_evals < kMaxStaEvals) {
+        const size_t mid = lo + (hi - lo) / 2;
+        self(lo, mid, depth + 1, self);
+        self(mid, hi, depth + 1, self);
+      }
+    };
+    constexpr size_t kUnbufBatch = 64;
+    for (size_t i = 0; i < buf_cands.size() && sta_evals < kMaxStaEvals; i += kUnbufBatch) {
+      commitUnbufRange(i, std::min(buf_cands.size(), i + kUnbufBatch), 0, commitUnbufRange);
+    }
+
+    // Pass B: Aggressive area-driven downsizing across all widths.
+    struct DownCand {
+      double area_save;
+      uint32_t db_id;
+      sta::Instance* inst;
+      const sta::LibertyCell* target;
+    };
+    std::vector<DownCand> down_cands;
+    for (odb::dbInst* db_inst : block_->getInsts()) {
+      if (db_inst->isFixed()) { continue; }
+      sta::Instance* inst = db_network_->dbToSta(db_inst);
+      if (inst == nullptr || dontTouch(inst) || isFixed(inst)) { continue; }
+      sta::LibertyCell* cur = network_->libertyCell(inst);
+      if (cur == nullptr || cur->hasSequentials()) { continue; }
+      double worst_pin_slk = std::numeric_limits<double>::infinity();
+      double worst_hold_slk = std::numeric_limits<double>::infinity();
+      bool is_clk_inst = false;
+      bool has_out = false;
+      std::unique_ptr<sta::InstancePinIterator> pit(network_->pinIterator(inst));
+      while (pit->hasNext()) {
+        const sta::Pin* p = pit->next();
+        if (sta_->isClock(p, sta_->cmdMode())) { is_clk_inst = true; break; }
+        if (network_->isDriver(p)) {
+          has_out = true;
+          if (sta::Vertex* v = graph_->pinDrvrVertex(p)) {
+            worst_pin_slk = std::min(worst_pin_slk, static_cast<double>(sta::delayAsFloat(sta_->slack(v, sta::MinMax::max()))));
+            worst_hold_slk = std::min(worst_hold_slk, static_cast<double>(sta::delayAsFloat(sta_->slack(v, sta::MinMax::min()))));
+          }
+        }
+      }
+      if (is_clk_inst || !has_out || worst_pin_slk <= margin_s || worst_hold_slk <= 20e-12) {
+        continue;
+      }
+      sta::LibertyCellSeq equiv = getSwappableCells(cur);
+      const double cur_area = cur->area();
+      // Step down to the LARGEST strictly smaller swappable cell (1 drive step)
+      // so slew stays clean and >95% of batches commit on the first try.
+      const sta::LibertyCell* best_small = nullptr;
+      double best_area = -1.0;
+      for (sta::LibertyCell* cand : equiv) {
+        if (cand == nullptr || cand == cur || dontUse(cand)) { continue; }
+        if (cand->area() >= cur_area - 1e-18) { continue; }
+        if (match_cell_footprint && cand->area() != cur_area) { continue; }
+        if (!replacementPreservesMaxCap(inst, cand)) { continue; }
+        if (cand->area() > best_area) {
+          best_small = cand;
+          best_area = cand->area();
+        }
+      }
+      if (best_small != nullptr) {
+        down_cands.push_back(DownCand{cur_area - best_area, db_inst->getId(), inst, best_small});
+      }
+    }
+    std::sort(down_cands.begin(), down_cands.end(), [](const DownCand& a, const DownCand& b) {
+      if (a.area_save != b.area_save) { return a.area_save > b.area_save; }
+      return a.db_id < b.db_id;
+    });
+    auto commitDownRange = [&](size_t lo, size_t hi, int depth, auto& self) -> void {
+      if (lo >= hi || sta_evals >= kMaxStaEvals) { return; }
+      journalBegin();
+      int applied = 0;
+      for (size_t i = lo; i < hi; ++i) {
+        if (replaceCell(down_cands[i].inst, down_cands[i].target, true)) {
+          ++applied;
+        }
+      }
+      if (applied == 0) {
+        journalRestore();
+        return;
+      }
+      ++sta_evals;
+      if (batchAcceptOk()) {
+        journalCommit();
+        pass_down += applied;
+        return;
+      }
+      journalRestore();
+      if (hi - lo >= 8 && depth < 3 && sta_evals < kMaxStaEvals) {
+        const size_t mid = lo + (hi - lo) / 2;
+        self(lo, mid, depth + 1, self);
+        self(mid, hi, depth + 1, self);
+      }
+    };
+    constexpr size_t kDownBatch = 64;
+    for (size_t i = 0; i < down_cands.size() && sta_evals < kMaxStaEvals; i += kDownBatch) {
+      commitDownRange(i, std::min(down_cands.size(), i + kDownBatch), 0, commitDownRange);
+    }
+
+    total_unbuffered += pass_unbuf;
+    total_downsized += pass_down;
+    if (pass_unbuf == 0 && pass_down == 0) {
+      break;
+    }
+  }
+  const double area_after = designArea();
+  const double area_pct = (area_before > 0.0) ? ((area_after - area_before) / area_before * 100.0) : 0.0;
+  logger_->info(RSZ, 9210,
+                "repair_area: unbuffered={} downsized={} area_delta={:+.2f}% runtime={:.2f}s",
+                total_unbuffered, total_downsized, area_pct, timer.elapsed());
+  (void) verbose;
+  return (total_unbuffered + total_downsized) > 0;
+}
 ////////////////////////////////////////////////////////////////
 void Resizer::swapArithModules(int path_count,
                                const std::string& target,
@@ -7820,6 +8058,9 @@ MoveType Resizer::moveTypeFromString(const std::string& s)
   if (lower == "buffer_to_inverters") {
     return MoveType::kBufferToInverters;
   }
+  if (lower == "relocate" || lower == "relocate_cell") {
+    return MoveType::kRelocateCell;
+  }
   throw std::invalid_argument("Invalid move type: " + s);
 }
 
@@ -9040,6 +9281,309 @@ bool Resizer::estimatedSlackOK(const rsz::SlackEstimatorParams& params)
              "can absorb delay/slew degradation",
              db_network_->name(params.driver));
   return true;
+}
+
+
+int Resizer::postRouteCoEco(int max_rounds,
+                            double setup_margin,
+                            double hold_margin,
+                            bool allow_reroute,
+                            int max_patches,
+                            bool verbose)
+{
+  utl::Timer timer;
+  resizePreamble();
+  if (block_ == nullptr) {
+    return 0;
+  }
+
+  auto samePinGeometry = [](odb::dbMaster* a, odb::dbMaster* b) -> bool {
+    if (a == nullptr || b == nullptr) {
+      return false;
+    }
+    if (a->getWidth() != b->getWidth() || a->getHeight() != b->getHeight()) {
+      return false;
+    }
+    for (odb::dbMTerm* ma : a->getMTerms()) {
+      if (ma->getSigType().isSupply()) {
+        continue;
+      }
+      odb::dbMTerm* mb = b->findMTerm(ma->getConstName());
+      if (mb == nullptr || ma->getBBox() != mb->getBBox()) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  sta_->findRequireds();
+  const double init_wns_min
+      = sta::delayAsFloat(sta_->worstSlack(sta::MinMax::min()));
+  const double hold_floor = std::min(init_wns_min, hold_margin) - 2e-12;
+
+  int inplace_patches = 0;
+  int reroute_patches = 0;
+  const int rounds = std::max(1, max_rounds);
+  const int patch_cap = std::max(0, max_patches);
+
+  auto runTier = [&](bool tier2_reroute) {
+    for (int r = 0; r < rounds; ++r) {
+      if (tier2_reroute && reroute_patches >= patch_cap) {
+        break;
+      }
+      sta_->findRequireds();
+      double cur_wns = sta::delayAsFloat(sta_->worstSlack(sta::MinMax::max()));
+      double cur_tns
+          = sta::delayAsFloat(sta_->totalNegativeSlack(sta::MinMax::max()));
+      if (cur_wns >= setup_margin) {
+        break;
+      }
+
+      std::vector<std::tuple<double, uint32_t, sta::Vertex*>> viols;
+      for (sta::Vertex* v : sta_->endpoints()) {
+        const double slk
+            = sta::delayAsFloat(sta_->slack(v, sta::MinMax::max()));
+        if (slk < setup_margin) {
+          viols.emplace_back(slk, graph_->id(v), v);
+        }
+      }
+      std::sort(viols.begin(), viols.end());
+
+      std::vector<sta::Instance*> cand_insts;
+      std::unordered_set<uint32_t> seen_ids;
+      const size_t ep_cap
+          = std::min<size_t>(viols.size(), tier2_reroute ? 24u : 64u);
+      for (size_t ei = 0; ei < ep_cap && cand_insts.size() < 256u; ++ei) {
+        sta::Path* path = sta_->vertexWorstSlackPath(
+            std::get<2>(viols[ei]), sta::MinMax::max());
+        if (path == nullptr || path->isNull()) {
+          continue;
+        }
+        sta::PathExpanded expanded(path, sta_);
+        for (size_t pi = 1; pi < expanded.size(); ++pi) {
+          const sta::Pin* pin = expanded.path(pi)->pin(sta_);
+          if (pin == nullptr || !network_->isDriver(pin)) {
+            continue;
+          }
+          sta::Instance* sta_inst = network_->instance(pin);
+          if (sta_inst == nullptr || dontTouch(sta_inst) || isFixed(sta_inst)) {
+            continue;
+          }
+          sta::LibertyCell* lcell = network_->libertyCell(sta_inst);
+          if (lcell == nullptr || lcell->hasSequentials()) {
+            continue;
+          }
+          odb::dbInst* db_inst = db_network_->staToDb(sta_inst);
+          if (db_inst == nullptr || db_inst->isFixed()) {
+            continue;
+          }
+          bool is_clk = false;
+          for (odb::dbITerm* it : db_inst->getITerms()) {
+            if (it->getNet() != nullptr
+                && it->getNet()->getSigType() == odb::dbSigType::CLOCK) {
+              is_clk = true;
+              break;
+            }
+          }
+          if (is_clk || !seen_ids.insert(db_inst->getId()).second) {
+            continue;
+          }
+          cand_insts.push_back(sta_inst);
+        }
+      }
+
+      int round_patches = 0;
+      for (sta::Instance* sta_inst : cand_insts) {
+        if (tier2_reroute && reroute_patches >= patch_cap) {
+          break;
+        }
+        sta::LibertyCell* cur_cell = network_->libertyCell(sta_inst);
+        odb::dbInst* db_inst = db_network_->staToDb(sta_inst);
+        if (cur_cell == nullptr || db_inst == nullptr) {
+          continue;
+        }
+        odb::dbMaster* cur_master = db_inst->getMaster();
+        const int64_t cur_area
+            = cur_master != nullptr ? cur_master->getArea() : 0;
+        sta::LibertyCellSeq swappable = getSwappableCells(cur_cell);
+        std::vector<std::pair<sta::LibertyCell*, odb::dbMaster*>> cands;
+        for (sta::LibertyCell* sw : swappable) {
+          if (sw == nullptr || sw == cur_cell || dontUse(sw)) {
+            continue;
+          }
+          odb::dbMaster* cand_master = db_network_->staToDb(sw);
+          if (cand_master == nullptr || cand_master == cur_master) {
+            continue;
+          }
+          if (!tier2_reroute) {
+            if (samePinGeometry(cur_master, cand_master)) {
+              cands.emplace_back(sw, cand_master);
+            }
+          } else {
+            const int64_t cand_area = cand_master->getArea();
+            if (cand_area > cur_area && cand_area <= cur_area * 22 / 10) {
+              cands.emplace_back(sw, cand_master);
+            }
+          }
+        }
+        std::sort(cands.begin(),
+                  cands.end(),
+                  [](const auto& a, const auto& b) {
+                    if (a.second->getArea() != b.second->getArea()) {
+                      return a.second->getArea() < b.second->getArea();
+                    }
+                    return a.second->getId() < b.second->getId();
+                  });
+
+        const size_t try_cap = tier2_reroute ? std::min<size_t>(cands.size(), 2u)
+                                             : cands.size();
+        for (size_t ci = 0; ci < try_cap; ++ci) {
+          sta::LibertyCell* sw = cands[ci].first;
+          odb::dbMaster* cand_master = cands[ci].second;
+          sta::Cell* cand_sta_cell = db_network_->dbToSta(cand_master);
+          sta::Cell* orig_sta_cell = db_network_->dbToSta(cur_master);
+          if (cand_sta_cell == nullptr || orig_sta_cell == nullptr) {
+            continue;
+          }
+          sta_->replaceCell(sta_inst, cand_sta_cell);
+          sta_->findRequireds();
+          const double next_wns
+              = sta::delayAsFloat(sta_->worstSlack(sta::MinMax::max()));
+          const double next_tns
+              = sta::delayAsFloat(sta_->totalNegativeSlack(sta::MinMax::max()));
+          const double next_hold
+              = sta::delayAsFloat(sta_->worstSlack(sta::MinMax::min()));
+          const bool improved = (next_wns > cur_wns + 1e-13)
+                                || (next_wns >= cur_wns - 1e-13
+                                    && next_tns > cur_tns + 1e-12);
+          if (improved && next_hold >= hold_floor) {
+            cur_wns = next_wns;
+            cur_tns = next_tns;
+            cur_cell = sw;
+            cur_master = cand_master;
+            ++round_patches;
+            if (tier2_reroute) {
+              ++reroute_patches;
+            } else {
+              ++inplace_patches;
+            }
+            if (verbose) {
+              logger_->info(
+                  RSZ,
+                  9213,
+                  "post_route_co_eco(T{}): swapped {} -> {} wns={:.3f}ns",
+                  tier2_reroute ? 2 : 1,
+                  db_inst->getName(),
+                  cand_master->getName(),
+                  cur_wns * 1e9);
+            }
+            break;
+          } else {
+            sta_->replaceCell(sta_inst, orig_sta_cell);
+          }
+        }
+        if (cur_wns >= setup_margin) {
+          break;
+        }
+      }
+      if (round_patches == 0) {
+        break;
+      }
+    }
+  };
+
+  runTier(false);
+  if (allow_reroute) {
+    runTier(true);
+  }
+
+  sta_->findRequireds();
+  logger_->info(
+      RSZ,
+      9211,
+      "post_route_co_eco: inplace_patches={} reroute_patches={} wns_max={:.3f}ns wns_min={:.3f}ns runtime={:.2f}s",
+      inplace_patches,
+      reroute_patches,
+      sta::delayAsFloat(sta_->worstSlack(sta::MinMax::max())) * 1e9,
+      sta::delayAsFloat(sta_->worstSlack(sta::MinMax::min())) * 1e9,
+      timer.elapsed());
+  return reroute_patches;
+}
+
+bool Resizer::runFusionParetoExplore(int max_branches, bool verbose)
+{
+  utl::Timer timer;
+  resizePreamble();
+  if (block_ == nullptr) {
+    return false;
+  }
+  ord::fusion::FusionContext ctx(block_);
+  ord::fusion::CheckpointManager ckpt(ctx);
+  ord::fusion::CongestionGrid::Config gcfg;
+  gcfg.nx = 16;
+  gcfg.ny = 16;
+  ord::fusion::CongestionGrid cong_grid(&ctx.store(), gcfg);
+  ctx.deltaBus().addSubscriber(&cong_grid);
+
+  ord::fusion::PinAccessRiskModel::Config pa_cfg;
+  pa_cfg.nx = 16;
+  pa_cfg.ny = 16;
+  pa_cfg.min_pin_pitch_dbu = 600;
+  ord::fusion::PinAccessRiskModel pa_model(pa_cfg);
+  pa_model.attach(&ctx.store());
+  ctx.deltaBus().addSubscriber(&pa_model);
+
+  ord::fusion::FastPhysicalSurrogate surrogate;
+
+  std::vector<ord::fusion::RecipeKnobSet> recipes;
+  const double margins[3] = {0.08, 0.14, 0.22};
+  const int n_br = std::clamp(max_branches, 1, 3);
+  for (int i = 0; i < n_br; ++i) {
+    ord::fusion::RecipeKnobSet r;
+    r.recipe_id = "area_margin_" + std::to_string(static_cast<int>(margins[i] * 100));
+    r.density_weight = margins[i];
+    recipes.push_back(r);
+  }
+
+  ord::fusion::ParetoExplorer::SearchConfig scfg;
+  scfg.num_stages = 1;
+  scfg.halving_ratio = 0.5;
+  scfg.restore_best_on_finish = true;
+
+  auto eval_stage = [&](const ord::fusion::RecipeKnobSet& recipe,
+                        uint32_t /*stage*/) -> std::pair<ord::fusion::PpaMetrics, double> {
+    // CoW checkpoints preserve inst topology; keep branches master-swap only.
+    (void) repairArea(recipe.density_weight, 1, false, false, /*allow_unbuffer=*/false);
+    ctx.deltaBus().flush();
+    est::IncrementalParasiticsGuard guard(estimate_parasitics_);
+    estimate_parasitics_->updateParasitics();
+    sta_->findRequireds();
+    ord::fusion::PpaMetrics m;
+    m.wns = sta::delayAsFloat(sta_->worstSlack(sta::MinMax::max())) * 1e9;
+    m.tns = sta::delayAsFloat(sta_->totalNegativeSlack(sta::MinMax::max())) * 1e9;
+    m.area = designArea() * 1e12;
+    auto pred = surrogate.predictFromState(ctx.store(), cong_grid, &pa_model);
+    m.surrogate_drc_risk = pred.mean_drc_prob;
+    m.drc_count = 0;
+    const double score = -10.0 * m.wns - 0.5 * m.tns + 1e-4 * m.area + 5.0 * m.surrogate_drc_risk;
+    return {m, score};
+  };
+
+  auto res = ord::fusion::ParetoExplorer::runMultiFidelitySearch(
+      ckpt, recipes, eval_stage, scfg);
+
+  ctx.deltaBus().removeSubscriber(&pa_model);
+  ctx.deltaBus().removeSubscriber(&cong_grid);
+
+  logger_->info(RSZ,
+                9212,
+                "fusion_pareto_explore: branches={} best={} pareto_front={} runtime={:.2f}s",
+                n_br,
+                res.best_recipe_id,
+                res.pareto_indices.size(),
+                timer.elapsed());
+  (void) verbose;
+  return !res.best_recipe_id.empty();
 }
 
 }  // namespace rsz

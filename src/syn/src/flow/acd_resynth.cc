@@ -261,7 +261,8 @@ void Resynthesis::resynthesize(const int max_leaves,
                                const bool exclude_buffers,
                                const bool allow_lateral,
                                const float timing_opt_effort,
-                               const bool apply)
+                               const bool apply,
+                               const int max_heads)
 {
   stats_ = Stats();
   init();
@@ -282,6 +283,7 @@ void Resynthesis::resynthesize(const int max_leaves,
   exclude_buffers_ = exclude_buffers;
   allow_lateral_ = allow_lateral;
   timing_opt_effort_ = timing_opt_effort;
+  max_heads_ = max_heads;
   substitutions_.clear();
 
   odb::dbBlock* block = db_network_->block();
@@ -292,17 +294,34 @@ void Resynthesis::resynthesize(const int max_leaves,
 
   // Take the heads up front: once evaluateCut starts editing the netlist it
   // is no longer sound to walk the instance list as we go.
-  std::vector<const sta::Pin*> heads;
+  std::vector<std::pair<float, const sta::Pin*>> scored_heads;
   for (odb::dbInst* inst : block->getInsts()) {
     for (odb::dbITerm* pin : inst->getITerms()) {
       if (isSignalOutput(pin)) {
         sta::Pin* sta_pin = db_network_->dbToSta(pin);
-        if (sta_->slack(graph_->pinDrvrVertex(sta_pin), sta::MinMax::max())
-            < 0) {
-          heads.push_back(sta_pin);
+        const float slk = sta::delayAsFloat(
+            sta_->slack(graph_->pinDrvrVertex(sta_pin), sta::MinMax::max()));
+        if (slk < 0.0f) {
+          scored_heads.emplace_back(slk, sta_pin);
         }
       }
     }
+  }
+  if (max_heads_ > 0 && static_cast<int>(scored_heads.size()) > max_heads_) {
+    std::sort(scored_heads.begin(),
+              scored_heads.end(),
+              [this](const auto& a, const auto& b) {
+                if (a.first != b.first) {
+                  return a.first < b.first;
+                }
+                return db_network_->id(a.second) < db_network_->id(b.second);
+              });
+    scored_heads.resize(static_cast<size_t>(max_heads_));
+  }
+  std::vector<const sta::Pin*> heads;
+  heads.reserve(scored_heads.size());
+  for (const auto& [slk, sp] : scored_heads) {
+    heads.push_back(sp);
   }
 
   debugPrint(logger_,
@@ -509,6 +528,35 @@ bool Resynthesis::applySubstitution(const Substitution& s, ConePins& obsoleted)
         = db_network_->flatNet(s.original.nodes[orig_node].driver_pin);
   }
 
+  // W2-B: Compute placed centroid of replaced cone so remapped cells stay
+  // physically localized and ready for local legalization.
+  int64_t sum_x = 0;
+  int64_t sum_y = 0;
+  int placed_cnt = 0;
+  for (const GateNode& onode : s.original.nodes) {
+    sta::Instance* oinst = db_network_->instance(onode.driver_pin);
+    if (oinst == nullptr) { continue; }
+    odb::dbInst* odb_inst = nullptr;
+    odb::dbModInst* mod_inst = nullptr;
+    db_network_->staToDb(oinst, odb_inst, mod_inst);
+    if (odb_inst != nullptr && odb_inst->isPlaced()) {
+      int ox = 0, oy = 0;
+      odb_inst->getLocation(ox, oy);
+      sum_x += ox;
+      sum_y += oy;
+      ++placed_cnt;
+    }
+  }
+  const odb::Rect core = block->getCoreArea();
+  const int cx = placed_cnt > 0
+                     ? std::clamp<int>(static_cast<int>(sum_x / placed_cnt),
+                                       core.xMin(), core.xMax())
+                     : (core.xMin() + core.xMax()) / 2;
+  const int cy = placed_cnt > 0
+                     ? std::clamp<int>(static_cast<int>(sum_y / placed_cnt),
+                                       core.yMin(), core.yMax())
+                     : (core.yMin() + core.yMax()) / 2;
+
   std::vector<odb::dbNet*> node_net(s.replacement.nodes.size(), nullptr);
   for (size_t ni = 0; ni < s.replacement.nodes.size(); ni++) {
     const GateNode& node = s.replacement.nodes[ni];
@@ -517,6 +565,10 @@ bool Resynthesis::applySubstitution(const Substitution& s, ConePins& obsoleted)
         = odb::dbInst::create(block,
                               db_network_->staToDb(cell),
                               ("remap" + std::to_string(made_++)).c_str());
+    if (placed_cnt > 0 && inst != nullptr) {
+      inst->setLocation(cx, cy);
+      inst->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+    }
 
     auto it = taken_over.find((int) ni);
     node_net[ni]
@@ -1428,6 +1480,14 @@ void Resynthesis::flushPendingCuts()
 
     if (res.cand_slack <= task.orig_slack + epsilon_) {
       continue;
+    }
+    if (max_heads_ > 0) {
+      const double orig_area = networkArea(task.orig_net);
+      const double cand_area = networkArea(res.cand);
+      if (orig_area > 0.0 && cand_area > orig_area * 1.35
+          && (res.cand_slack - task.orig_slack) < 3.0f * epsilon_) {
+        continue;
+      }
     }
 
     const float gain = res.cand_slack - task.orig_slack;

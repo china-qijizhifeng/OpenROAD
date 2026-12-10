@@ -198,7 +198,8 @@ void SetupLegacyBase::buildMainMoveSequence(const bool log_sequence)
           pushMoveIfEnabled(!config_.skip_buffer_to_inverters,
                             MoveType::kBufferToInverters);
           break;
-        case MoveType::kCount:
+        case MoveType::kRelocateCell:
+    case MoveType::kCount:
           break;
       }
     }

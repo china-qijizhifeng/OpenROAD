@@ -129,6 +129,7 @@ std::unique_ptr<MoveGenerator> makeParallelEvalGenerator(
     case MoveType::kSizeUpMatch:
     case MoveType::kReroute:
     case MoveType::kBufferToInverters:
+    case MoveType::kRelocateCell:
     case MoveType::kCount:
       break;
   }
@@ -882,6 +883,7 @@ bool SetupParallelEvalPolicy::generatorAllowed(
     case MoveType::kSplitLoad:
     case MoveType::kReroute:
     case MoveType::kBufferToInverters:
+    case MoveType::kRelocateCell:
     case MoveType::kCount:
       return true;
   }
@@ -1742,6 +1744,7 @@ bool SetupParallelEvalPolicy::moveEnabled(const MoveType type) const
     case MoveType::kBufferToInverters:
       return !config_.skip_buffer_to_inverters;
     // parseMoveSequence() never yields kCount.
+    case MoveType::kRelocateCell:
     case MoveType::kCount:
       break;
   }

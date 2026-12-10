@@ -177,7 +177,7 @@ OptimizeMirroring::OptimizeMirroring(utl::Logger* logger,
 {
 }
 
-void OptimizeMirroring::run()
+void OptimizeMirroring::run(double pa_weight)
 {
   edge_spacing_reject_count_ = 0;
   blocked_layers_reject_count_ = 0;
@@ -356,9 +356,47 @@ void OptimizeMirroring::run()
     }
   }
 
-  // Evaluate candidates offline without mutating ODB; only commit accepted
-  // flips that satisfy DRC and do not increase total connected-net HPWL.
+  // W2-C: Optional PinAccessRiskModel-consistent local pin-pitch conflict table.
+  const bool use_pa = pa_weight > 0.0;
+  const int pa_pitch_dbu = 600;
+  const int pa_bucket_w = pa_pitch_dbu;
+  struct PaPinEntry { int x; int y; uint32_t inst_id; };
+  std::unordered_map<int64_t, std::vector<PaPinEntry>> pa_grid;
+  auto paBucketKey = [&](int x, int y) -> int64_t {
+    const int bx = x / pa_bucket_w;
+    const int by = y / (pa_bucket_w * 4);
+    return (static_cast<int64_t>(bx) << 32) ^ static_cast<uint32_t>(by);
+  };
+  auto countPinConflicts = [&](int x, int y, uint32_t self_id) -> int {
+    int conflicts = 0;
+    const int bx = x / pa_bucket_w;
+    const int by = y / (pa_bucket_w * 4);
+    for (int dx = -1; dx <= 1; ++dx) {
+      for (int dy = -1; dy <= 1; ++dy) {
+        const int64_t key = (static_cast<int64_t>(bx + dx) << 32) ^ static_cast<uint32_t>(by + dy);
+        auto it = pa_grid.find(key);
+        if (it == pa_grid.end()) { continue; }
+        for (const PaPinEntry& e : it->second) {
+          if (e.inst_id == self_id) { continue; }
+          if (std::abs(e.x - x) < pa_pitch_dbu && std::abs(e.y - y) < pa_pitch_dbu) {
+            ++conflicts;
+          }
+        }
+      }
+    }
+    return conflicts;
+  };
+  if (use_pa) {
+    pa_grid.reserve(num_active_nets * 2);
+    for (int n = 0; n < num_active_nets; ++n) {
+      for (const FlatPin& fp : net_pins[n]) {
+        pa_grid[paBucketKey(fp.x, fp.y)].push_back(PaPinEntry{fp.x, fp.y, fp.inst->getId()});
+      }
+    }
+  }
+
   int mirror_count = 0;
+  int64_t pa_conflicts_reduced = 0;
   std::vector<std::pair<int, odb::Rect>> pending_box_updates;
   pending_box_updates.reserve(16);
 
@@ -457,9 +495,43 @@ void OptimizeMirroring::run()
       idx = end;
     }
 
-    if (delta_hpwl <= 0) {
+    int delta_pa = 0;
+    if (use_pa) {
+      const uint32_t self_id = inst->getId();
+      int pa_before = 0;
+      int pa_after = 0;
+      for (const CandPinRef& ref : c_pins) {
+        const FlatPin& fp = net_pins[ref.net_idx][ref.pin_idx];
+        pa_before += countPinConflicts(fp.x, fp.y, self_id);
+        pa_after += countPinConflicts(ref.new_x, ref.new_y, self_id);
+      }
+      delta_pa = pa_after - pa_before;
+    }
+    const bool accept = use_pa
+                            ? ((static_cast<double>(delta_hpwl)
+                                + pa_weight * static_cast<double>(delta_pa) * pa_pitch_dbu) < 0.0
+                               || (delta_hpwl <= 0 && delta_pa <= 0))
+                            : (delta_hpwl <= 0);
+    if (accept) {
       inst->setLocationOrient(orient_my);
       cell->adjustCurrOrient(orient_my);
+      if (use_pa) {
+        pa_conflicts_reduced -= delta_pa;
+        const uint32_t self_id = inst->getId();
+        for (const CandPinRef& ref : c_pins) {
+          const FlatPin& fp = net_pins[ref.net_idx][ref.pin_idx];
+          auto& old_vec = pa_grid[paBucketKey(fp.x, fp.y)];
+          for (size_t k = 0; k < old_vec.size(); ++k) {
+            if (old_vec[k].inst_id == self_id && old_vec[k].x == fp.x && old_vec[k].y == fp.y) {
+              old_vec[k] = old_vec.back();
+              old_vec.pop_back();
+              break;
+            }
+          }
+          pa_grid[paBucketKey(ref.new_x, ref.new_y)].push_back(
+              PaPinEntry{ref.new_x, ref.new_y, self_id});
+        }
+      }
       for (const CandPinRef& ref : c_pins) {
         net_pins[ref.net_idx][ref.pin_idx].x = ref.new_x;
         net_pins[ref.net_idx][ref.pin_idx].y = ref.new_y;

@@ -6,6 +6,9 @@
 #include "nesterovPlace.h"
 
 #include <algorithm>
+#include "fusion/CongestionGrid.h"
+#include "fusion/FusionStore.h"
+#include "fusion/PinAccessRiskModel.h"
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -1430,6 +1433,7 @@ int NesterovPlace::doNesterovPlace(int start_iter)
     }
 
     updateNextIter(nesterov_iter);
+    updateContinuousCongestionAndPaFields(nesterov_iter);
 
     if (penalty_guard_active) {
       guardIncrementalDensityPenalty(penalty_guard_factor,
@@ -1780,6 +1784,105 @@ void nesterovDbCbk::inDbNetCreate(odb::dbNet* db_net)
 void nesterovDbCbk::inDbNetDestroy(odb::dbNet* db_net)
 {
   nesterov_place_->destroyCbkGNet(db_net);
+}
+
+
+void NesterovPlace::updateContinuousCongestionAndPaFields(int iter)
+{
+  const float w_cong = npVars_.congestionFieldWeight;
+  const float w_pa = npVars_.pinAccessRiskWeight;
+  if (w_cong <= 0.0f && w_pa <= 0.0f) {
+    return;
+  }
+  if (iter < 15 || (iter % 15) != 0 || average_overflow_unscaled_ > 0.75f) {
+    return;
+  }
+  odb::dbBlock* block = pbc_->db()->getChip()->getBlock();
+  if (block == nullptr) {
+    return;
+  }
+  nbc_->updateDbGCells();
+
+  ord::fusion::FusionStore store(block);
+  constexpr int kGridDim = 32;
+  const odb::Rect die_cap = block->getDieArea();
+  const double tile_w = std::max(1.0, static_cast<double>(die_cap.dx()) / kGridDim);
+  const double tile_h = std::max(1.0, static_cast<double>(die_cap.dy()) / kGridDim);
+  double phys_tracks = 0.0;
+  if (odb::dbTech* tech = block->getTech()) {
+    for (odb::dbTechLayer* layer : tech->getLayers()) {
+      if (layer->getType() == odb::dbTechLayerType::ROUTING && layer->getRoutingLevel() > 0) {
+        const double pitch = std::max(1.0, static_cast<double>(layer->getPitch()));
+        const double span = (layer->getDirection() == odb::dbTechLayerDir::HORIZONTAL) ? tile_h : tile_w;
+        phys_tracks += 0.6 * (span / pitch);
+      }
+    }
+  }
+  const double tile_cap = std::max(24.0, phys_tracks);
+  std::unique_ptr<ord::fusion::CongestionGrid> cong_grid;
+  if (w_cong > 0.0f) {
+    ord::fusion::CongestionGrid::Config gcfg;
+    gcfg.nx = kGridDim;
+    gcfg.ny = kGridDim;
+    gcfg.tile_wire_capacity = tile_cap;
+    gcfg.max_pins_per_tile = std::max(48.0, tile_cap * 0.5);
+    cong_grid = std::make_unique<ord::fusion::CongestionGrid>(&store, gcfg);
+  }
+  std::unique_ptr<ord::fusion::PinAccessRiskModel> pa_model;
+  constexpr double kTracksPerTile = 10.0;
+  if (w_pa > 0.0f) {
+    ord::fusion::PinAccessRiskModel::Config pa_cfg;
+    pa_cfg.nx = kGridDim;
+    pa_cfg.ny = kGridDim;
+    pa_cfg.min_pin_pitch_dbu = 600;
+    pa_cfg.tracks_per_tile = kTracksPerTile;
+    pa_model = std::make_unique<ord::fusion::PinAccessRiskModel>(pa_cfg);
+    pa_model->analyze(store);
+  }
+
+  if (smooth_bin_cap_scales_.size() != nbVec_.size()) {
+    smooth_bin_cap_scales_.assign(nbVec_.size(), {});
+  }
+  const odb::Rect die = block->getDieArea();
+  const int64_t die_dx = std::max<int64_t>(1, die.dx());
+  const int64_t die_dy = std::max<int64_t>(1, die.dy());
+
+  for (size_t r = 0; r < nbVec_.size(); ++r) {
+    auto& nb = nbVec_[r];
+    const BinGrid& bg = nb->getBinGrid();
+    const auto& cols = bg.numericBins();
+    const size_t nbins = bg.getBinsConst().size();
+    auto& smooth = smooth_bin_cap_scales_[r];
+    if (smooth.size() != nbins) {
+      smooth.assign(nbins, 1.0f);
+    }
+    for (size_t b = 0; b < nbins; ++b) {
+      const int cx = (cols.at<BinColumns::lx>(b) + cols.at<BinColumns::ux>(b)) / 2;
+      const int cy = (cols.at<BinColumns::ly>(b) + cols.at<BinColumns::uy>(b)) / 2;
+      float penalty = 0.0f;
+      if (cong_grid) {
+        const double ratio = cong_grid->congestionRatioAt(cx, cy);
+        if (ratio > 0.85) {
+          penalty += w_cong * static_cast<float>(ratio - 0.85);
+        }
+      }
+      if (pa_model) {
+        const int tx = std::clamp(
+            static_cast<int>(((cx - die.xMin()) * kGridDim) / die_dx),
+            0,
+            kGridDim - 1);
+        const int ty = std::clamp(
+            static_cast<int>(((cy - die.yMin()) * kGridDim) / die_dy),
+            0,
+            kGridDim - 1);
+        const double pa_ratio = pa_model->tileBlockedTracks(tx, ty) / kTracksPerTile;
+        penalty += w_pa * static_cast<float>(pa_ratio);
+      }
+      const float target_scale = std::clamp(1.0f / (1.0f + penalty), 0.45f, 1.0f);
+      smooth[b] = 0.5f * smooth[b] + 0.5f * target_scale;
+    }
+    nb->setBinCapScales(smooth);
+  }
 }
 
 }  // namespace gpl

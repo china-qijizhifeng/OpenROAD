@@ -83,6 +83,10 @@ static gpl::PlaceOptions getOptions(
   checkKey(keys, "-overflow", options.overflow);
   checkKey(keys, "-timing_driven_net_weight_max", options.timingNetWeightMax);
   checkKey(keys, "-power_driven_net_weight", options.powerDrivenNetWeight);
+  checkKey(keys, "-compact_density_cap", options.compactDensityCap);
+  checkKey(keys, "-congestion_field_weight", options.congestionFieldWeight);
+  checkKey(
+      keys, "-pin_access_risk_weight", options.routabilityPinAccessRiskWeight);
   checkKey(
       keys, "-keep_resize_below_overflow", options.keepResizeBelowOverflow);
   checkKey(keys,

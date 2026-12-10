@@ -784,6 +784,13 @@ void BinGrid::setBinTargetDensity(float density)
   targetDensity_ = density;
 }
 
+void BinGrid::setBinCapScales(std::vector<float> scales)
+{
+  if (scales.size() == bins_.size()) {
+    bin_cap_scale_ = std::move(scales);
+  }
+}
+
 void BinGrid::setBinCnt(int binCntX, int binCntY)
 {
   isSetBinCnt_ = true;
@@ -1323,13 +1330,29 @@ void BinGrid::updateBinsGCellDensityArea(
         = static_cast<int64_t>(columns.at<BinColumns::ux>(b)
                                - columns.at<BinColumns::lx>(b))
           * (columns.at<BinColumns::uy>(b) - columns.at<BinColumns::ly>(b));
-    const float scaledBinArea = static_cast<float>(
-        binArea * columns.at<BinColumns::targetDensity>(b));
-    columns.at<BinColumns::density>(b)
-        = ((static_cast<float>(columns.at<BinColumns::instPlacedArea>(b))
-            + static_cast<float>(columns.at<BinColumns::fillerArea>(b))
-            + static_cast<float>(columns.at<BinColumns::nonPlaceArea>(b)))
-           / scaledBinArea);
+    const float binTarget = columns.at<BinColumns::targetDensity>(b);
+    const float capScale
+        = (b < bin_cap_scale_.size()) ? bin_cap_scale_[b] : 1.0f;
+    const float scaledBinArea = static_cast<float>(binArea * binTarget);
+    if (compactDensityCapMode_) {
+      const float effTarget = std::max(0.15f, binTarget * capScale);
+      const float effScaledBinArea = static_cast<float>(binArea * effTarget);
+      columns.at<BinColumns::density>(b)
+          = ((static_cast<float>(columns.at<BinColumns::instPlacedArea>(b))
+              + static_cast<float>(columns.at<BinColumns::fillerArea>(b))
+              + static_cast<float>(columns.at<BinColumns::nonPlaceArea>(b)))
+             / effScaledBinArea);
+    } else {
+      const float effScaledBinArea
+          = (capScale < 0.9999f)
+                ? static_cast<float>(binArea * std::max(0.15f, binTarget * capScale))
+                : scaledBinArea;
+      columns.at<BinColumns::density>(b)
+          = ((static_cast<float>(columns.at<BinColumns::instPlacedArea>(b))
+              + static_cast<float>(columns.at<BinColumns::fillerArea>(b))
+              + static_cast<float>(columns.at<BinColumns::nonPlaceArea>(b)))
+             / effScaledBinArea);
+    }
 
     const float overflowArea = std::max(
         0.0f,
@@ -1425,6 +1448,7 @@ NesterovBaseVars::NesterovBaseVars(const PlaceOptions& options)
       useUniformTargetDensity(options.uniformTargetDensityMode),
       placeIosMode(options.placeIosMode),
       targetDensity(options.density),
+      compactDensityCap(options.compactDensityCap),
       binCntX(isSetBinCnt ? options.binGridCntX : 0),
       binCntY(isSetBinCnt ? options.binGridCntY : 0),
       minPhiCoef(options.minPhiCoef),
@@ -1454,7 +1478,9 @@ NesterovPlaceVars::NesterovPlaceVars(const PlaceOptions& options,
       timingDrivenRepairTiming(options.timingDrivenRepairTiming),
       timingDrivenRepairTnsEndPercent(options.timingDrivenRepairTnsEndPercent),
       routability_driven_mode(options.routabilityDrivenMode),
-      disableRevertIfDiverge(options.disableRevertIfDiverge)
+      disableRevertIfDiverge(options.disableRevertIfDiverge),
+      congestionFieldWeight(options.congestionFieldWeight),
+      pinAccessRiskWeight(options.routabilityPinAccessRiskWeight)
 {
 }
 
@@ -2724,13 +2750,28 @@ void NesterovBase::initFillerGCells()
 
   const int64_t nesterovInstanceArea = getNesterovInstsArea();
 
+  uniformTargetDensity_ = static_cast<float>(nesterovInstanceArea)
+                          / static_cast<float>(whiteSpaceArea_);
+  uniformTargetDensity_ = ceilf(uniformTargetDensity_ * 100) / 100;
+
+  if (nbVars_.compactDensityCap > 0.0f) {
+    targetDensity_ = std::clamp(
+        std::max({nbVars_.compactDensityCap, targetDensity_, uniformTargetDensity_}),
+        0.10f,
+        0.95f);
+    bg_.setCompactDensityCapMode(true);
+    log_->info(GPL,
+               335,
+               "Compact density cap active: cap={:.3f}, util={:.3f} "
+               "(perimeter-biased charge-neutral fillers)",
+               targetDensity_,
+               uniformTargetDensity_);
+  }
+
   // TODO density screening
   movableArea_ = whiteSpaceArea_ * targetDensity_;
 
   totalFillerArea_ = movableArea_ - nesterovInstanceArea;
-  uniformTargetDensity_ = static_cast<float>(nesterovInstanceArea)
-                          / static_cast<float>(whiteSpaceArea_);
-  uniformTargetDensity_ = ceilf(uniformTargetDensity_ * 100) / 100;
 
   if (totalFillerArea_ < 0) {
     log_->warn(GPL,
@@ -3064,6 +3105,7 @@ void NesterovBase::checkConsistency()
         block->dbuAreaToMicrons(pb_->getDie().coreArea()),
         block->dbuAreaToMicrons(pb_->nonPlaceInstsArea()));
   }
+
 
   const int64_t expected_movable_area = whiteSpaceArea_ * targetDensity_;
   if (std::abs(movableArea_ - expected_movable_area) > tolerance) {
@@ -3647,6 +3689,7 @@ void NesterovBase::rebuildNbDeviceCtx()
   const char* host_density_env = std::getenv("GPL_GPU_HOST_DENSITY");
   use_device_density_ = !npVars_->timingDrivenMode
                         && !npVars_->routability_driven_mode
+                        && !(nbVars_.compactDensityCap > 0.0f)
                         && !(host_density_env && host_density_env[0] == '1');
 #endif
 }
@@ -5004,6 +5047,7 @@ void NesterovBase::cutFillerCells(int64_t inflation_area)
                block->dbuAreaToMicrons(inflation_area));
     return;
   }
+
 
   int removed_count = 0;
   const int64_t single_filler_area = getFillerCellArea();
