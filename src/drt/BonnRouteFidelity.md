@@ -69,3 +69,32 @@ Results are generated from run logs; see the PR description and the E2E
 reports. Results with BonnRoute GR or DR describe the combined flow with
 FlexDR clean-up; the logs report how many nets and violations FlexDR
 receives.
+
+### Experimental routing speed settings
+
+The standard `2013-improved` profile retains its prior search and cleanup
+behavior. To try the P2 settings together, run the following before global and
+detailed routing in a fresh OpenROAD process:
+
+```tcl
+set_bonnroute_profile 2013-improved
+set_bonnroute_param early_stop 1
+set_bonnroute_param goal_target_boxes 1
+set_bonnroute_dr_param cleanup_incremental_iterations 0
+set_bonnroute_dr_param ripup_box_order 1
+set_bonnroute_dr_param ripup_box_chunk_retry 1
+set_bonnroute_dr_param partial_fallback_all 1
+```
+
+The global router can stop after convergence and use a bounding box per
+terminal for high-fanout searches. The detailed router changes cleanup work
+and rip-up ordering. With partial rip-up enabled at level 2 or higher,
+`partial_fallback_all` also allows full tear-down after a nested failure
+or search limit. These choices can change the routing solution.
+
+In two paired runs per version on a frozen ASAP7 AES placement, the P2
+settings reduced mean routing time from 40.78 s to 33.47 s. Independent DRC
+increased from 147 to 184 violations, and setup WNS worsened from −165.0 ps
+to −179.3 ps. Both runs of each version reproduced its quality metrics. The
+router's own final violation count was zero in both versions, so compare
+independent DRC and post-route STA before adopting these settings on a design.

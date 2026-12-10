@@ -42,6 +42,8 @@ struct BonnRouteDRParams
   // 1: partial rip-up; 2: partial rip-up with fallback to full victim tear-down
   // if partial reconnection fails.
   int partial_ripup = 2;
+  // Also retry partial rip-up when a nested victim or a search limit failed.
+  bool partial_fallback_all = false;
   // Sec. 4.4: dynamically generate new off-track access paths during rip-up
   // mode when feasible or rip-up-free access options fall below
   // offtrack_regenerate, respecting worker.limit and max_ripup_level.
@@ -102,8 +104,8 @@ struct BonnRouteDRParams
   // disjointLayerOrder, layers formed in queue order), so a chain of waiting
   // sequences holds at most one sequence per layer; 0: queue order. Both
   // change the serial order the results equal, not their determinism.
-  bool ripup_box_chunk_retry = true;
-  bool ripup_box_order = true;
+  bool ripup_box_chunk_retry = false;
+  bool ripup_box_order = false;
   // Off-track pin access: largest jog to a track, in pitches.
   int max_access_jog = 2;
   int max_access_options = 8;
@@ -507,7 +509,7 @@ struct BonnRouteDRParams
   // left nets get one more reroute pass before iteration 3 and the result
   // stays within the spread of BonnRoute routings; 0 hands more markers to
   // iteration 3, which then rips up BonnRoute nets (more vias).
-  int cleanup_incremental_iterations = 0;
+  int cleanup_incremental_iterations = 1;
   // In the incremental iterations, a FlexDR worker whose nets all carry
   // initial routing has nothing to reroute; it runs the design-rule check
   // (with FlexGC's patches) and writes back the same result without

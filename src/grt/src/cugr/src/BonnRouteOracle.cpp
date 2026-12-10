@@ -801,31 +801,26 @@ void BonnRouteGlobal::setGoalTargets(GoalContext& goal,
     if (connected[t]) {
       continue;
     }
-    int tlx = std::numeric_limits<int>::max();
-    int thx = std::numeric_limits<int>::min();
-    int tly = std::numeric_limits<int>::max();
-    int thy = std::numeric_limits<int>::min();
-    int tll = std::numeric_limits<int>::max();
-    int thl = std::numeric_limits<int>::min();
+    const auto first = goal.targets.size();
     for (const auto& c : state.terminals[t].cells) {
       if (c[0] < num_layers) {
         goal.targets.push_back(
             {static_cast<int16_t>(c[0]), 0, c[1], c[2]});
-        tlx = std::min(tlx, c[1]);
-        thx = std::max(thx, c[1]);
-        tly = std::min(tly, c[2]);
-        thy = std::max(thy, c[2]);
-        tll = std::min(tll, c[0]);
-        thl = std::max(thl, c[0]);
       }
     }
-    if (tlx <= thx) {
-      goal.target_boxes.push_back({static_cast<int16_t>(tll),
-                                   static_cast<int16_t>(thl),
-                                   tlx,
-                                   thx,
-                                   tly,
-                                   thy});
+    if (params_.goal_target_boxes && first < goal.targets.size()) {
+      const auto& start = goal.targets[first];
+      GoalBox box{start.l, start.l, start.x, start.x, start.y, start.y};
+      for (size_t i = first + 1; i < goal.targets.size(); ++i) {
+        const auto& cell = goal.targets[i];
+        box.ll = std::min(box.ll, cell.l);
+        box.hl = std::max(box.hl, cell.l);
+        box.lx = std::min(box.lx, cell.x);
+        box.hx = std::max(box.hx, cell.x);
+        box.ly = std::min(box.ly, cell.y);
+        box.hy = std::max(box.hy, cell.y);
+      }
+      goal.target_boxes.push_back(box);
     }
   }
   goal.exact = goal.targets.size() <= kExactTargets;
@@ -833,13 +828,13 @@ void BonnRouteGlobal::setGoalTargets(GoalContext& goal,
                    && goal.target_boxes.size() <= kMaxTargetBoxes;
   goal.lx = goal.ly = goal.ll = std::numeric_limits<int>::max();
   goal.hx = goal.hy = goal.hl = std::numeric_limits<int>::min();
-  for (const GoalBox& b : goal.target_boxes) {
-    goal.lx = std::min(goal.lx, b.lx);
-    goal.hx = std::max(goal.hx, b.hx);
-    goal.ly = std::min(goal.ly, b.ly);
-    goal.hy = std::max(goal.hy, b.hy);
-    goal.ll = std::min(goal.ll, static_cast<int>(b.ll));
-    goal.hl = std::max(goal.hl, static_cast<int>(b.hl));
+  for (const GoalTarget& t : goal.targets) {
+    goal.lx = std::min(goal.lx, t.x);
+    goal.hx = std::max(goal.hx, t.x);
+    goal.ly = std::min(goal.ly, t.y);
+    goal.hy = std::max(goal.hy, t.y);
+    goal.ll = std::min(goal.ll, static_cast<int>(t.l));
+    goal.hl = std::max(goal.hl, static_cast<int>(t.l));
   }
   if (goal.alt != nullptr) {
     const int K = params_.landmarks;

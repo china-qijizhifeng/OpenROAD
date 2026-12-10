@@ -394,6 +394,7 @@ TEST_F(BonnRouteIssue38Test, HighFanoutPerTerminalGoalBoxExactness)
   params.phases = 12;
   params.early_stop = false;
   params.goal_orientation = 1;
+  ASSERT_TRUE(params.set("goal_target_boxes", 1));
   params.goal_check = true;
   params.verbose = false;
   params.full_graph = true;

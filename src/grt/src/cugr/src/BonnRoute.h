@@ -101,7 +101,7 @@ struct BonnRouteParams
   // Keep CUGR obstacle deduction for verbose capacity comparison.
   bool compare_cugr_capacity = false;
   // Resource sharing early stopping (primal-dual convergence).
-  bool early_stop = true;
+  bool early_stop = false;
   int min_phases = 25;
   double stop_max_load = 1.0;
   double stop_call_ratio = 1.0;
@@ -118,6 +118,8 @@ struct BonnRouteParams
   // costs, and ALT bounds from `landmarks` landmarks [Goldberg and
   // Harrelson 2005] recomputed every `landmark_refresh` phases.
   int goal_orientation = 1;
+  // Tighten the high-fanout A* bound using one box per target terminal.
+  bool goal_target_boxes = false;
   int landmarks = 0;
   int landmark_refresh = 25;
   // Debug: rerun every oracle without goal orientation and compare the

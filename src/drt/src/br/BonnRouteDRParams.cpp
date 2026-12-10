@@ -27,9 +27,6 @@ void BonnRouteDRParams::applyProfile(const int which)
     tail_batch = 0;
     potential = 4;
     spreading = true;
-    ripup_box_chunk_retry = false;
-    ripup_box_order = false;
-    cleanup_incremental_iterations = 1;
   } else {
     // 2013-improved: measured optimizations (vertex search, speculative
     // tail batches, unresolved nets to FlexDR), and wire spreading (Sec.
@@ -52,9 +49,6 @@ void BonnRouteDRParams::applyProfile(const int which)
     ray_fast_forward = true;
     pattern_fast_path = true;
     spreading = true;
-    ripup_box_chunk_retry = true;
-    ripup_box_order = true;
-    cleanup_incremental_iterations = 0;
   }
   partitions = true;
   critical_nets = true;
@@ -108,6 +102,8 @@ bool BonnRouteDRParams::set(const std::string& name, const double value)
     critical_ripup_level = std::clamp<int>(v, 1, br::kMaxRemovableLevel);
   } else if (name == "first_pass_ripup_level") {
     first_pass_ripup_level = std::clamp<int>(v, 1, br::kMaxRemovableLevel);
+  } else if (name == "partial_fallback_all") {
+    partial_fallback_all = v != 0;
   } else if (name == "partial_ripup") {
     partial_ripup = std::clamp(v, 0, 2);
   } else if (name == "ripup_regenerate_access") {

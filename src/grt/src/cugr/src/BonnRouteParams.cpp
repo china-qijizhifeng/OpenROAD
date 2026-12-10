@@ -28,15 +28,13 @@ void BonnRouteParams::applyProfile(const int which)
     landmarks = 8;
     concurrent_prices = true;
     extra_space = true;
-    early_stop = false;
   } else {
-    // 2013-improved: the l1 bound (faster than landmarks here),
-    // deterministic frozen-price batches, and primal-dual early stopping;
-    // extra space stays off until it has been measured.
+    // 2013-improved: the l1 bound (faster than landmarks here) and
+    // deterministic frozen-price batches; extra space stays off until it
+    // has been measured.
     landmarks = 0;
     concurrent_prices = false;
     extra_space = false;
-    early_stop = true;
   }
 }
 
@@ -116,6 +114,8 @@ bool BonnRouteParams::set(const std::string& name, const double value)
     stop_patience = std::max(1, static_cast<int>(value));
   } else if (name == "adapt_objective") {
     adapt_objective = value != 0.0;
+  } else if (name == "goal_target_boxes") {
+    goal_target_boxes = value != 0.0;
   } else if (name == "goal_orientation") {
     goal_orientation = std::clamp(static_cast<int>(value), 0, 1);
   } else if (name == "landmarks") {
