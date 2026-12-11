@@ -163,8 +163,8 @@ class FlexDR
   struct IterationProgress
   {
     int total_num_workers{0};
-    int cnt_done_workers{0};
-    int last_reported_perc{0};
+    std::atomic<int> cnt_done_workers{0};
+    std::atomic<int> last_reported_perc{0};
     frTime time;
   };
   // constructors
@@ -650,6 +650,7 @@ class FlexDRWorker
   std::vector<frMarker>& getBestMarkers() { return bestMarkers_; }
   const FlexDRWorkerRegionQuery& getWorkerRegionQuery() const { return rq_; }
   FlexDRWorkerRegionQuery& getWorkerRegionQuery() { return rq_; }
+  size_t getBoundaryNetCount() const { return boundaryPin_.size(); }
   int getInitNumMarkers() const { return initNumMarkers_; }
   int getNumMarkers() const { return markers_.size(); }
   int getBestNumMarkers() const { return bestMarkers_.size(); }
