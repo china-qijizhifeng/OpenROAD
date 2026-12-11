@@ -146,6 +146,9 @@ class FlexDR
     // initial routing; iteration 3 follows the last of them. 2 keeps
     // FlexDR's sequence.
     int incremental_iterations = 2;
+    // Per-worker cap including the first route of each leftover subnet.
+    // Zero retains the strategy's mazeEndIter.
+    int incremental_attempts = 0;
     // In the incremental iterations 0-2, a worker whose nets all carry
     // initial routing runs only the design-rule check.
     bool check_only_workers = false;

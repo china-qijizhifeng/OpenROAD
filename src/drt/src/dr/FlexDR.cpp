@@ -3788,6 +3788,14 @@ int FlexDR::main()
         args.ripupMode = RipUpMode::INCR;
       }
     }
+    // While the imported wires are locked, retrying a blocked subnet can
+    // repeat the same expensive search. Keep the shifted windows; iteration
+    // 3 can move the blocking wires and uses its own full repair budget.
+    if (incremental && iter_ <= 2 && args.ripupMode == RipUpMode::INCR
+        && initial_routing_cleanup_.incremental_attempts > 0) {
+      args.mazeEndIter = std::min(
+          args.mazeEndIter, initial_routing_cleanup_.incremental_attempts);
+    }
     flow_args_mode_.reset();
     if (args.ripupMode == RipUpMode::ALL) {
       const auto it = iter_mode_override.find(iter_);
