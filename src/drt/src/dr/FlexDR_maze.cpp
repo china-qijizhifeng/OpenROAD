@@ -212,26 +212,23 @@ void FlexDRWorker::modCornerToCornerSpacing_helper(const odb::Rect& box,
 {
   FlexMazeIdx p1, p2;
   gridGraph_.getIdxBox(p1, p2, box, FlexGridGraph::isEnclosed);
-  for (int i = p1.x(); i <= p2.x(); i++) {
-    for (int j = p1.y(); j <= p2.y(); j++) {
-      frMIdx idx = gridGraph_.getIdx(i, j, z);
-      switch (type) {
-        case subRouteShape:
-          gridGraph_.subRouteShapeCostPlanar(idx);
-          break;
-        case addRouteShape:
-          gridGraph_.addRouteShapeCostPlanar(idx);
-          break;
-        case subFixedShape:
-          gridGraph_.subFixedShapeCostPlanar(idx);
-          break;
-        case addFixedShape:
-          gridGraph_.addFixedShapeCostPlanar(idx);
-          break;
-        default:;
-      }
+  gridGraph_.visitBox(p1, p2, z, [&](frMIdx, frMIdx, frMIdx idx) {
+    switch (type) {
+      case subRouteShape:
+        gridGraph_.subRouteShapeCostPlanar(idx);
+        break;
+      case addRouteShape:
+        gridGraph_.addRouteShapeCostPlanar(idx);
+        break;
+      case subFixedShape:
+        gridGraph_.subFixedShapeCostPlanar(idx);
+        break;
+      case addFixedShape:
+        gridGraph_.addFixedShapeCostPlanar(idx);
+        break;
+      default:;
     }
-  }
+  });
 }
 void FlexDRWorker::modCornerToCornerSpacing(const odb::Rect& box,
                                             frMIdx z,
@@ -422,110 +419,129 @@ void FlexDRWorker::modMinSpacingCostPlanarHelper(const odb::Rect& box,
                    box.yMax() - width2 / 2);
     gridGraph_.getIdxBox(mPinLL, mPinUR, sBox);
   }
-  const frMIdx yLo = mIdx1.y();
-  const int rows = mIdx2.y() - yLo + 1;
-  if (mIdx2.x() < mIdx1.x() || rows <= 0) {
-    return;
-  }
-  SpacingCostScratch& scratch = spacingCostScratch();
-  scratch.resize(rows);
-  frSquaredDistance* rowDistSquare = scratch.row_dist_square.data();
-  uint8_t* hit = scratch.hit_count.data();
-  for (int k = 0; k < rows; k++) {
-    const frCoord y = gridGraph_.yCoord(yLo + k);
-    rowDistSquare[k]
-        = std::min(axisDistSquare(y - halfwidth2, box.yMin(), box.yMax()),
-                   axisDistSquare(y + halfwidth2, box.yMin(), box.yMax()));
-  }
-  for (int i = mIdx1.x(); i <= mIdx2.x(); i++) {
-    const frCoord x = gridGraph_.xCoord(i);
-    const frSquaredDistance colDistSquare
-        = std::min(axisDistSquare(x + halfwidth2, box.xMin(), box.xMax()),
-                   axisDistSquare(x - halfwidth2, box.xMin(), box.xMax()));
-    if (colDistSquare >= bloatDistSquare) {
-      continue;
+  const auto update_rows = [&]<bool inner_x>() {
+    const int first = inner_x ? mIdx1.x() : mIdx1.y();
+    const int last = inner_x ? mIdx2.x() : mIdx2.y();
+    const int outer_first = inner_x ? mIdx1.y() : mIdx1.x();
+    const int outer_last = inner_x ? mIdx2.y() : mIdx2.x();
+    if (last < first || outer_last < outer_first) {
+      return;
     }
-    // colDistSquare + rowDistSquare < bloatDistSquare
-    const frSquaredDistance rowLimit = bloatDistSquare - colDistSquare;
-    for (int k = 0; k < rows; k++) {
-      hit[k] = rowDistSquare[k] < rowLimit;
+    const int width = last - first + 1;
+    auto& scratch = spacingCostScratch();
+    scratch.resize(width);
+    auto* distance = scratch.row_dist_square.data();
+    auto* hit = scratch.hit_count.data();
+    const auto min_distance
+        = [halfwidth2](frCoord coord, frCoord low, frCoord high) {
+            return std::min(axisDistSquare(coord - halfwidth2, low, high),
+                            axisDistSquare(coord + halfwidth2, low, high));
+          };
+    for (int k = 0; k < width; ++k) {
+      distance[k]
+          = inner_x ? min_distance(
+                          gridGraph_.xCoord(first + k), box.xMin(), box.xMax())
+                    : min_distance(
+                          gridGraph_.yCoord(first + k), box.yMin(), box.yMax());
     }
-    for (int k = 0; k < rows; k++) {
-      if (!hit[k]) {
+    for (int outer = outer_first; outer <= outer_last; ++outer) {
+      const auto dist
+          = inner_x
+                ? min_distance(gridGraph_.yCoord(outer), box.yMin(), box.yMax())
+                : min_distance(
+                      gridGraph_.xCoord(outer), box.xMin(), box.xMax());
+      if (dist >= bloatDistSquare) {
         continue;
       }
-      const frMIdx j = yLo + k;
-      switch (type) {
-        case subRouteShape:
-          gridGraph_.subRouteShapeCostPlanar(gridGraph_.getIdx(i, j, z),
-                                             ndr);  // safe access
-          break;
-        case addRouteShape:
-          gridGraph_.addRouteShapeCostPlanar(gridGraph_.getIdx(i, j, z),
-                                             ndr);  // safe access
-          break;
-        case subFixedShape:
-          gridGraph_.subFixedShapeCostPlanar(gridGraph_.getIdx(i, j, z),
-                                             ndr);  // safe access
-          break;
-        case addFixedShape:
-          gridGraph_.addFixedShapeCostPlanar(gridGraph_.getIdx(i, j, z),
-                                             ndr);  // safe access
-          break;
-        case resetFixedShape:
-          if (resetHorz) {
-            gridGraph_.setFixedShapeCostPlanarHorz(
-                gridGraph_.getIdx(i, j, z), 0, ndr);  // safe access
-          }
-          if (resetVert) {
-            gridGraph_.setFixedShapeCostPlanarVert(
-                gridGraph_.getIdx(i, j, z), 0, ndr);  // safe access
-          }
-          break;
-        case setFixedShape: {
-          frMIdx idx = gridGraph_.getIdx(i, j, z);
-          gridGraph_.setFixedShapeCostPlanarHorz(idx, 1, ndr);  // safe access
-          gridGraph_.setFixedShapeCostPlanarVert(idx, 1, ndr);  // safe access
-          break;
+      const auto limit = bloatDistSquare - dist;
+      for (int k = 0; k < width; ++k) {
+        hit[k] = distance[k] < limit;
+      }
+      const int base = inner_x ? gridGraph_.getIdx(first, outer, z)
+                               : gridGraph_.getIdx(outer, first, z);
+      for (int k = 0; k < width; ++k) {
+        if (!hit[k]) {
+          continue;
         }
-        case resetBlocked:
-          if (isMacroPin) {
-            if (j >= mPinLL.y() && j <= mPinUR.y()) {
+        const int i = inner_x ? first + k : outer;
+        const int j = inner_x ? outer : first + k;
+        const frMIdx idx = base + k;
+        switch (type) {
+          case subRouteShape:
+            gridGraph_.subRouteShapeCostPlanar(idx,
+                                               ndr);  // safe access
+            break;
+          case addRouteShape:
+            gridGraph_.addRouteShapeCostPlanar(idx,
+                                               ndr);  // safe access
+            break;
+          case subFixedShape:
+            gridGraph_.subFixedShapeCostPlanar(idx,
+                                               ndr);  // safe access
+            break;
+          case addFixedShape:
+            gridGraph_.addFixedShapeCostPlanar(idx,
+                                               ndr);  // safe access
+            break;
+          case resetFixedShape:
+            if (resetHorz) {
+              gridGraph_.setFixedShapeCostPlanarHorz(
+                  idx, 0, ndr);  // safe access
+            }
+            if (resetVert) {
+              gridGraph_.setFixedShapeCostPlanarVert(
+                  idx, 0, ndr);  // safe access
+            }
+            break;
+          case setFixedShape: {
+            gridGraph_.setFixedShapeCostPlanarHorz(idx, 1, ndr);  // safe access
+            gridGraph_.setFixedShapeCostPlanarVert(idx, 1, ndr);  // safe access
+            break;
+          }
+          case resetBlocked:
+            if (isMacroPin) {
+              if (j >= mPinLL.y() && j <= mPinUR.y()) {
+                gridGraph_.resetBlocked(i, j, z, frDirEnum::E);
+                if (i == 0) {
+                  gridGraph_.resetBlocked(i, j, z, frDirEnum::W);
+                }
+              }
+              if (i >= mPinLL.x() && i <= mPinUR.x()) {
+                gridGraph_.resetBlocked(i, j, z, frDirEnum::N);
+                if (j == 0) {
+                  gridGraph_.resetBlocked(i, j, z, frDirEnum::S);
+                }
+              }
+            } else {
               gridGraph_.resetBlocked(i, j, z, frDirEnum::E);
+              gridGraph_.resetBlocked(i, j, z, frDirEnum::N);
               if (i == 0) {
                 gridGraph_.resetBlocked(i, j, z, frDirEnum::W);
               }
-            }
-            if (i >= mPinLL.x() && i <= mPinUR.x()) {
-              gridGraph_.resetBlocked(i, j, z, frDirEnum::N);
               if (j == 0) {
                 gridGraph_.resetBlocked(i, j, z, frDirEnum::S);
               }
             }
-          } else {
-            gridGraph_.resetBlocked(i, j, z, frDirEnum::E);
-            gridGraph_.resetBlocked(i, j, z, frDirEnum::N);
+            break;
+          case setBlocked:  // set blocked
+            gridGraph_.setBlocked(i, j, z, frDirEnum::E);
+            gridGraph_.setBlocked(i, j, z, frDirEnum::N);
             if (i == 0) {
-              gridGraph_.resetBlocked(i, j, z, frDirEnum::W);
+              gridGraph_.setBlocked(i, j, z, frDirEnum::W);
             }
             if (j == 0) {
-              gridGraph_.resetBlocked(i, j, z, frDirEnum::S);
+              gridGraph_.setBlocked(i, j, z, frDirEnum::S);
             }
-          }
-          break;
-        case setBlocked:  // set blocked
-          gridGraph_.setBlocked(i, j, z, frDirEnum::E);
-          gridGraph_.setBlocked(i, j, z, frDirEnum::N);
-          if (i == 0) {
-            gridGraph_.setBlocked(i, j, z, frDirEnum::W);
-          }
-          if (j == 0) {
-            gridGraph_.setBlocked(i, j, z, frDirEnum::S);
-          }
-          break;
-        default:;
+            break;
+          default:;
+        }
       }
     }
+  };
+  if (gridGraph_.xStride_[z] == 1) {
+    update_rows.template operator()<true>();
+  } else {
+    update_rows.template operator()<false>();
   }
 }
 
@@ -672,7 +688,7 @@ void FlexDRWorker::modMinimumcutCostVia(const odb::Rect& box,
           tmpBx = viaBox;
           frMIdx idx = gridGraph_.getIdx(i, j, zIdx);
           if (gridGraph_.isSVia(idx)) {
-            auto sViaDef = apSVia_[FlexMazeIdx(i, j, zIdx)]->getAccessViaDef();
+            auto sViaDef = apSVia_.at(idx)->getAccessViaDef();
             sVia.setViaDef(sViaDef);
             sViaBox = sVia.getCutBBox();
             tmpBx = sViaBox;
@@ -989,9 +1005,10 @@ void FlexDRWorker::modMinSpacingCostViaHelper(const odb::Rect& box,
                     + colEolUpDown * (rowEolUp[k] + rowEolDown[k])
                     + rowEolSide[k] * colEolSides;
     }
+    const frMIdx base = gridGraph_.getIdx(i, yLo, zIdx);
     for (int k = 0; k < rows; k++) {
       const frMIdx j = yLo + k;
-      frMIdx idx = gridGraph_.getIdx(i, j, zIdx);
+      const frMIdx idx = base + k * gridGraph_.yStride_[zIdx];
       if (!gridGraph_.isSVia(idx)) {
         for (int c = 0; c < hitCount[k]; c++) {
           applyCost(idx);
@@ -1002,7 +1019,7 @@ void FlexDRWorker::modMinSpacingCostViaHelper(const odb::Rect& box,
       gridGraph_.getPoint(pt, i, j);
       odb::dbTransform xform(pt);
       odb::Rect tmpBx;
-      auto sViaDef = apSVia_[FlexMazeIdx(i, j, zIdx)]->getAccessViaDef();
+      auto sViaDef = apSVia_.at(idx)->getAccessViaDef();
       sVia.setViaDef(sViaDef);
       if (isUpperVia) {
         tmpBx = sVia.getLayer1BBox();
@@ -1096,94 +1113,91 @@ void FlexDRWorker::modEolSpacingCost_helper(const odb::Rect& testbox,
   odb::Rect sViaBox;
   odb::Point pt;
 
-  for (int i = mIdx1.x(); i <= mIdx2.x(); i++) {
-    for (int j = mIdx1.y(); j <= mIdx2.y(); j++) {
-      if (eolType == 0) {
-        frMIdx idx = gridGraph_.getIdx(i, j, z);
-        switch (type) {
-          case subRouteShape:
-            gridGraph_.subRouteShapeCostPlanar(idx);  // safe access
-            break;
-          case addRouteShape:
-            gridGraph_.addRouteShapeCostPlanar(idx);  // safe access
-            break;
-          case subFixedShape:
-            gridGraph_.subFixedShapeCostPlanar(idx);  // safe access
-            break;
-          case addFixedShape:
-            gridGraph_.addFixedShapeCostPlanar(idx);  // safe access
-            break;
-          case resetFixedShape:
-            if (resetHorz) {
-              gridGraph_.setFixedShapeCostPlanarHorz(idx, 0);  // safe access
+  const frMIdx via_or_planar_z = eolType == 1 ? z - 1 : z;
+  gridGraph_.visitBox(
+      mIdx1, mIdx2, via_or_planar_z, [&](frMIdx i, frMIdx j, frMIdx idx) {
+        if (eolType == 0) {
+          switch (type) {
+            case subRouteShape:
+              gridGraph_.subRouteShapeCostPlanar(idx);  // safe access
+              break;
+            case addRouteShape:
+              gridGraph_.addRouteShapeCostPlanar(idx);  // safe access
+              break;
+            case subFixedShape:
+              gridGraph_.subFixedShapeCostPlanar(idx);  // safe access
+              break;
+            case addFixedShape:
+              gridGraph_.addFixedShapeCostPlanar(idx);  // safe access
+              break;
+            case resetFixedShape:
+              if (resetHorz) {
+                gridGraph_.setFixedShapeCostPlanarHorz(idx, 0);  // safe access
+              }
+              if (resetVert) {
+                gridGraph_.setFixedShapeCostPlanarVert(idx, 0);  // safe access
+              }
+              break;
+            case setFixedShape:
+              gridGraph_.setFixedShapeCostPlanarHorz(idx, 1);  // safe access
+              gridGraph_.setFixedShapeCostPlanarVert(idx, 1);  // safe access
+              break;
+            default:;
+          }
+        } else if (eolType == 1) {
+          if (gridGraph_.isSVia(idx)) {
+            gridGraph_.getPoint(pt, i, j);
+            auto sViaDef = apSVia_.at(idx)->getAccessViaDef();
+            sVia.setViaDef(sViaDef);
+            sVia.setOrigin(pt);
+            sViaBox = sVia.getLayer2BBox();
+            if (!sViaBox.overlaps(testbox)) {
+              return;
             }
-            if (resetVert) {
-              gridGraph_.setFixedShapeCostPlanarVert(idx, 0);  // safe access
+          }
+          switch (type) {
+            case subRouteShape:
+              gridGraph_.subRouteShapeCostVia(idx);  // safe access
+              break;
+            case addRouteShape:
+              gridGraph_.addRouteShapeCostVia(idx);  // safe access
+              break;
+            case subFixedShape:
+              gridGraph_.subFixedShapeCostVia(idx);  // safe access
+              break;
+            case addFixedShape:
+              gridGraph_.addFixedShapeCostVia(idx);  // safe access
+              break;
+            default:;
+          }
+        } else if (eolType == 2) {
+          if (gridGraph_.isSVia(idx)) {
+            gridGraph_.getPoint(pt, i, j);
+            auto sViaDef = apSVia_.at(idx)->getAccessViaDef();
+            sVia.setViaDef(sViaDef);
+            sVia.setOrigin(pt);
+            sViaBox = sVia.getLayer1BBox();
+            if (!sViaBox.overlaps(testbox)) {
+              return;
             }
-            break;
-          case setFixedShape:
-            gridGraph_.setFixedShapeCostPlanarHorz(idx, 1);  // safe access
-            gridGraph_.setFixedShapeCostPlanarVert(idx, 1);  // safe access
-            break;
-          default:;
-        }
-      } else if (eolType == 1) {
-        frMIdx idx = gridGraph_.getIdx(i, j, z - 1);
-        if (gridGraph_.isSVia(idx)) {
-          gridGraph_.getPoint(pt, i, j);
-          auto sViaDef = apSVia_[FlexMazeIdx(i, j, z - 1)]->getAccessViaDef();
-          sVia.setViaDef(sViaDef);
-          sVia.setOrigin(pt);
-          sViaBox = sVia.getLayer2BBox();
-          if (!sViaBox.overlaps(testbox)) {
-            continue;
+          }
+          switch (type) {
+            case subRouteShape:
+              gridGraph_.subRouteShapeCostVia(idx);  // safe access
+              break;
+            case addRouteShape:
+              gridGraph_.addRouteShapeCostVia(idx);  // safe access
+              break;
+            case subFixedShape:
+              gridGraph_.subFixedShapeCostVia(idx);  // safe access
+              break;
+            case addFixedShape:
+              gridGraph_.addFixedShapeCostVia(idx);  // safe access
+              break;
+            default:;
           }
         }
-        switch (type) {
-          case subRouteShape:
-            gridGraph_.subRouteShapeCostVia(idx);  // safe access
-            break;
-          case addRouteShape:
-            gridGraph_.addRouteShapeCostVia(idx);  // safe access
-            break;
-          case subFixedShape:
-            gridGraph_.subFixedShapeCostVia(idx);  // safe access
-            break;
-          case addFixedShape:
-            gridGraph_.addFixedShapeCostVia(idx);  // safe access
-            break;
-          default:;
-        }
-      } else if (eolType == 2) {
-        frMIdx idx = gridGraph_.getIdx(i, j, z);
-        if (gridGraph_.isSVia(idx)) {
-          gridGraph_.getPoint(pt, i, j);
-          auto sViaDef = apSVia_[FlexMazeIdx(i, j, z)]->getAccessViaDef();
-          sVia.setViaDef(sViaDef);
-          sVia.setOrigin(pt);
-          sViaBox = sVia.getLayer1BBox();
-          if (!sViaBox.overlaps(testbox)) {
-            continue;
-          }
-        }
-        switch (type) {
-          case subRouteShape:
-            gridGraph_.subRouteShapeCostVia(idx);  // safe access
-            break;
-          case addRouteShape:
-            gridGraph_.addRouteShapeCostVia(idx);  // safe access
-            break;
-          case subFixedShape:
-            gridGraph_.subFixedShapeCostVia(idx);  // safe access
-            break;
-          case addFixedShape:
-            gridGraph_.addFixedShapeCostVia(idx);  // safe access
-            break;
-          default:;
-        }
-      }
-    }
-  }
+      });
 }
 
 void FlexDRWorker::modEolSpacingRulesCost(const odb::Rect& box,
@@ -2899,7 +2913,7 @@ void FlexDRWorker::routeNet_postAstarWritePath(
         gridGraph_.getPoint(loc, startX, startY);
         FlexMazeIdx mi(startX, startY, currZ);
         auto via = getTech()->getLayer(startLayerNum + 1)->getDefaultViaDef();
-        auto it = apSVia_.find(mi);
+        auto it = apSVia_.find(gridGraph_.getIdx(mi.x(), mi.y(), mi.z()));
         if (gridGraph_.isSVia(startX, startY, currZ) && it != apSVia_.end()) {
           via = it->second->getAccessViaDef();
         }
