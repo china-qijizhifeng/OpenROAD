@@ -1706,7 +1706,12 @@ void TritonRoute::getDRCMarkers(frList<std::unique_ptr<frMarker>>& markers,
     for (const auto& worker : workers) {
       for (auto& marker : worker->getMarkers()) {
         odb::Rect bbox = marker->getBBox();
-        if (!bbox.intersects(requiredDrcBox)) {
+        // The extended box only supplies context. Near its edge a worker
+        // can see a via and a wire but miss the patch joining their metal.
+        // Match FlexDRWorker::endAddMarkers: trust the worker responsible
+        // for the marker, which sees the surrounding shapes as well.
+        if (!bbox.intersects(requiredDrcBox)
+            || !bbox.intersects(worker->getDrcBox())) {
           continue;
         }
         auto layerNum = marker->getLayerNum();

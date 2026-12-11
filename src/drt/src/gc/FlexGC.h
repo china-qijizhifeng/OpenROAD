@@ -48,6 +48,7 @@ class FlexGCWorker
   void setEnableSurgicalFix(bool in);
   void addPAObj(frConnFig* obj, frBlockObject* owner);
   // getters
+  const odb::Rect& getDrcBox() const;
   std::vector<std::unique_ptr<gcNet>>& getNets();
   gcNet* getNet(frNet* net);
   frDesign* getDesign() const;
