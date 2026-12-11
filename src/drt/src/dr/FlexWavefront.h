@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -23,8 +22,6 @@ class FlexWavefrontGrid
  public:
   static constexpr uint8_t kDirMask = (1u << DIRBITSIZE) - 1u;
   static constexpr uint8_t kWavefrontBitMask = (1u << WAVEFRONTBITSIZE) - 1u;
-  static constexpr uint8_t kHighDirMask
-      = static_cast<uint8_t>(kDirMask << (WAVEFRONTBITSIZE - DIRBITSIZE));
 
   FlexWavefrontGrid(int xIn,
                     int yIn,
@@ -38,8 +35,8 @@ class FlexWavefrontGrid
                     frCost costIn,
                     uint8_t backTraceBufferIn = 0,
                     frMIdx parentIdx = -1)
-      : cost_(costIn),
-        dist_(distIn),
+      : priority_((uint64_t{costIn} << 32)
+                  | (static_cast<uint32_t>(distIn) ^ 0x80000000u)),
         pathCost_(pathCostIn),
         xIdx_(xIn),
         yIdx_(yIn),
@@ -54,12 +51,8 @@ class FlexWavefrontGrid
   }
   bool operator<(const FlexWavefrontGrid& b) const
   {
-    if (cost_ != b.cost_) {
-      return cost_ > b.cost_;  // prefer smaller cost
-    }
-    if (dist_ != b.dist_) {
-      return dist_ > b.dist_;  // prefer routing close to pin gravity center
-                               // (centerPt)
+    if (priority_ != b.priority_) {
+      return priority_ > b.priority_;
     }
     if (zIdx_ != b.zIdx_) {
       return zIdx_ < b.zIdx_;  // prefer upper layer
@@ -92,13 +85,14 @@ class FlexWavefrontGrid
     }
     return backTraceBuffer_ > b.backTraceBuffer_;
   }
+
   // getters
   frMIdx x() const { return xIdx_; }
   frMIdx y() const { return yIdx_; }
   frMIdx z() const { return zIdx_; }
   frMIdx getParentIdx() const { return parentIdx_; }
   frCost getPathCost() const { return pathCost_; }
-  frCost getCost() const { return cost_; }
+  frCost getCost() const { return priority_ >> 32; }
   uint8_t getBackTraceBuffer() const { return backTraceBuffer_; }
   frCoord getLength() const { return vLengthX_; }
   void getVLength(frCoord& vLengthXIn, frCoord& vLengthYIn) const
@@ -120,23 +114,27 @@ class FlexWavefrontGrid
   {
     return static_cast<frDirEnum>(backTraceBuffer_ & kDirMask);
   }
-  bool isBufferFull() const { return (backTraceBuffer_ & kHighDirMask) != 0; }
-  frDirEnum shiftAddBuffer(const frDirEnum dir)
+  frDirEnum getTailDir() const
   {
-    const auto ret = static_cast<frDirEnum>(
-        backTraceBuffer_ >> (WAVEFRONTBITSIZE - DIRBITSIZE));
+    return static_cast<frDirEnum>(backTraceBuffer_
+                                  >> (WAVEFRONTBITSIZE - DIRBITSIZE));
+  }
+  void shiftAddBuffer(const frDirEnum dir)
+  {
     backTraceBuffer_ = static_cast<uint8_t>(
         ((backTraceBuffer_ << DIRBITSIZE) | static_cast<uint8_t>(dir))
         & kWavefrontBitMask);
-    return ret;
   }
   void setSrcTaperBox(const frBox3D* b) { srcTaperBox_ = b; }
   const frBox3D* getSrcTaperBox() const { return srcTaperBox_; }
 
  private:
-  frCost cost_;              // path + est cost
-  frCoord dist_;             // to maze center
-  frCost pathCost_;          // path cost
+  // Prefer smaller path + estimate, then smaller distance to the pin
+  // gravity center. Bias the signed distance so one unsigned comparison
+  // orders both fields without changing the tie breakers below.
+  static_assert(sizeof(frCost) == 4 && sizeof(frCoord) == 4);
+  uint64_t priority_;
+  frCost pathCost_;  // path cost
   frMIdx xIdx_;
   frMIdx yIdx_;
   int16_t zIdx_;
@@ -191,11 +189,20 @@ class myPriorityQueue
       if (first >= n) {
         break;
       }
-      std::size_t best = first;
-      const std::size_t end = std::min(first + 4, n);
-      for (std::size_t c = first + 1; c < end; ++c) {
-        if (data_[best] < data_[c]) {
-          best = c;
+      std::size_t best;
+      if (first + 3 < n) {
+        // Compare both pairs independently. Keep the left child on ties,
+        // including equal NDR labels with different source taper boxes.
+        const auto better = [&](std::size_t a, std::size_t b) {
+          return data_[a] < data_[b] ? b : a;
+        };
+        best = better(better(first, first + 1), better(first + 2, first + 3));
+      } else {
+        best = first;
+        for (std::size_t c = first + 1; c < n; ++c) {
+          if (data_[best] < data_[c]) {
+            best = c;
+          }
         }
       }
       if (last < data_[best]) {
