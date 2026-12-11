@@ -2132,7 +2132,7 @@ void FlexDRWorker::initMazeCost_ap()
         if (ap->hasAccessViaDef(frDirEnum::U)
             || ap->hasAccessViaDef(frDirEnum::D)) {
           gridGraph_.setSVia(mi.x(), mi.y(), mi.z());
-          apSVia_[gridGraph_.getIdx(mi.x(), mi.y(), mi.z())] = ap.get();
+          apSVia_[mi] = ap.get();
         }
       }
     }

@@ -10,7 +10,6 @@
 #include <fstream>
 #include <iostream>
 #include <map>
-#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -1288,32 +1287,6 @@ class FlexGridGraph
   }
 
   // internal getters
-  template <typename Visit>
-  void visitBox(const FlexMazeIdx& lo,
-                const FlexMazeIdx& hi,
-                frMIdx z,
-                Visit visit)
-  {
-    if (lo.x() > hi.x() || lo.y() > hi.y()) {
-      return;
-    }
-    if (xStride_[z] == 1) {
-      for (frMIdx y = lo.y(); y <= hi.y(); ++y) {
-        const auto first = getIdx(lo.x(), y, z);
-        for (frMIdx x = lo.x(); x <= hi.x(); ++x) {
-          visit(x, y, first + (x - lo.x()));
-        }
-      }
-    } else {
-      for (frMIdx x = lo.x(); x <= hi.x(); ++x) {
-        const auto first = getIdx(x, lo.y(), z);
-        for (frMIdx y = lo.y(); y <= hi.y(); ++y) {
-          visit(x, y, first + (y - lo.y()));
-        }
-      }
-    }
-  }
-
   frMIdx getIdx(frMIdx xIdx, frMIdx yIdx, frMIdx zIdx) const
   {
     return zBase_[zIdx] + xIdx * xStride_[zIdx] + yIdx * yStride_[zIdx];
@@ -1462,8 +1435,7 @@ class FlexGridGraph
                        frMIdx currIdx,
                        const SearchDstInfo& dstInfo,
                        const odb::Point& centerPt,
-                       bool route_with_jumpers,
-                       std::optional<FlexWavefrontGrid>& inline_grid);
+                       bool route_with_jumpers);
   bool isExpandable(const FlexWavefrontGrid& currGrid,
                     frMIdx currIdx,
                     frDirEnum dir,
@@ -1480,8 +1452,7 @@ class FlexGridGraph
               frMIdx nextIdx,
               const SearchDstInfo& dstInfo,
               const odb::Point& centerPt,
-              bool route_with_jumpers,
-              std::optional<FlexWavefrontGrid>* inline_grid);
+              bool route_with_jumpers);
   bool hasAlignedUpDefTrack(
       frLayerNum layerNum,
       const std::map<frLayerNum, frTrackPattern*>& xSubMap,

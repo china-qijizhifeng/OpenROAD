@@ -465,9 +465,6 @@ void FlexGCWorker::Impl::initNet_pins_polygon(gcNet* net)
   // init pin from polygons
   std::vector<gtl::polygon_90_with_holes_data<frCoord>> polys;
   for (int i = 0; i < numLayers; i++) {
-    if (!net->rebuildPins(i)) {
-      continue;
-    }
     const auto& route_polys = net->getPolygons(i, false);
     const auto& fixed_polys = net->getPolygons(i, true);
     const bool has_route = !route_polys.empty();
@@ -492,9 +489,6 @@ void FlexGCWorker::Impl::initNet_pins_polygon(gcNet* net)
   }
   // init pin from rectangles
   for (int i = 0; i < numLayers; i++) {
-    if (!net->rebuildPins(i)) {
-      continue;
-    }
     for (auto& rect : net->getRectangles(i, false)) {
       net->addPin(rect, i);
     }
@@ -724,7 +718,7 @@ void FlexGCWorker::Impl::initNet_pins_polygonEdges(gcNet* net)
   std::vector<int> layer_fixed_mode(numLayers, 0);
   bool any_mixed = false;
   for (int i = 0; i < numLayers; i++) {
-    if (!net->rebuildPins(i) || net->getPins(i).empty()) {
+    if (net->getPins(i).empty()) {
       layer_fixed_mode[i] = -1;
       continue;
     }
@@ -751,9 +745,6 @@ void FlexGCWorker::Impl::initNet_pins_polygonEdges(gcNet* net)
 
   // loop through all merged polygons and build mark edges
   for (int i = 0; i < numLayers; i++) {
-    if (!net->rebuildPins(i)) {
-      continue;
-    }
     for (auto& pin : net->getPins(i)) {
       auto poly = pin->getPolygon();
       initNet_pins_polygonEdges_helper_outer(
@@ -916,7 +907,7 @@ void FlexGCWorker::Impl::initNet_pins_polygonCorners(gcNet* net)
   int numLayers = getTech()->getLayers().size();
   for (int i = 0; i < numLayers; i++) {
     auto& pins = net->getPins(i);
-    if (!net->rebuildPins(i) || pins.empty()) {
+    if (pins.empty()) {
       continue;
     }
     const bool has_fixed = !net->getPolygons(i, true).empty()
@@ -1012,7 +1003,7 @@ void FlexGCWorker::Impl::initNet_pins_maxRectangles(gcNet* net)
   std::vector<int> layer_fixed_mode(numLayers, 0);
   bool any_mixed = false;
   for (int i = 0; i < numLayers; i++) {
-    if (!net->rebuildPins(i) || net->getPins(i).empty()) {
+    if (net->getPins(i).empty()) {
       layer_fixed_mode[i] = -1;
       continue;
     }
@@ -1040,9 +1031,6 @@ void FlexGCWorker::Impl::initNet_pins_maxRectangles(gcNet* net)
   // gen all max rectangles
   std::vector<gtl::rectangle_data<frCoord>> rects;
   for (int i = 0; i < numLayers; i++) {
-    if (!net->rebuildPins(i)) {
-      continue;
-    }
     for (auto& pin : net->getPins(i)) {
       const auto* poly = pin->getPolygon();
       if (poly->size() == 4 && poly->size_holes() == 0) {
@@ -1114,7 +1102,7 @@ void FlexGCWorker::Impl::initPA1()
   initRegionQuery();
 }
 
-void FlexGCWorker::Impl::updateGCWorker(bool incremental)
+void FlexGCWorker::Impl::updateGCWorker()
 {
   if (!getDRWorker()) {
     std::cout << "Error: updateGCWorker expects a valid DRWorker\n";
@@ -1138,10 +1126,9 @@ void FlexGCWorker::Impl::updateGCWorker(bool incremental)
   // start init from dr objs
   for (auto fnet : fnets) {
     auto net = owner2nets_[fnet];
-    // Deletion and reinsertion affect R-tree traversal order even if the
-    // geometry is identical. Replay both in the original net and pin order.
-    getWorkerRegionQuery().removeFromRegionQuery(net);
-    net->beginRouteUpdate(incremental);
+    getWorkerRegionQuery().removeFromRegionQuery(
+        net);      // delete all region queries
+    net->clear();  // delete all pins and routeXXX
     // re-init gcnet from drobjs
     auto vecptr = getDRWorker()->getDRNets(fnet);
     if (vecptr) {
@@ -1172,9 +1159,8 @@ void FlexGCWorker::Impl::updateGCWorker(bool incremental)
   // init
   for (auto fnet : fnets) {
     auto net = owner2nets_[fnet];
-    net->prepareUpdatedPins();
+    // init gc net
     initNet(net);
-    net->endRouteUpdate();
     getWorkerRegionQuery().addToRegionQuery(net);
   }
 }

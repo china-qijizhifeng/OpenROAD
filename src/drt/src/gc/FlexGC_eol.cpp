@@ -329,8 +329,7 @@ bool FlexGCWorker::Impl::checkMetalEndOfLine_eol_hasParallelEdge_oneDir(
       edge, constraint, isSegLow, queryBox, queryRect);
   gtl::rectangle_data<frCoord> triggerRect;
 
-  auto& results = eol_parallel_edges_;
-  results.clear();
+  std::vector<std::pair<segment_t, gcSegment*>> results;
   auto& workerRegionQuery = getWorkerRegionQuery();
   workerRegionQuery.queryPolygonEdge(queryBox, edge->getLayerNum(), results);
   gtl::polygon_90_set_data<frCoord> tmpPoly;
@@ -727,8 +726,7 @@ void FlexGCWorker::Impl::checkMetalEndOfLine_eol_hasEol(
                                              eolNonPrlSpacing,
                                              endPrlSpacing,
                                              endPrl);
-  auto& results = eol_outer_edges_;
-  results.clear();
+  std::vector<std::pair<segment_t, gcSegment*>> results;
   auto& workerRegionQuery = getWorkerRegionQuery();
   workerRegionQuery.queryPolygonEdge(queryBox, edge->getLayerNum(), results);
   for (auto& [boostSeg, ptr] : results) {
@@ -796,8 +794,7 @@ void FlexGCWorker::Impl::checkMetalEndOfLine_eol_TN(gcSegment* edge,
                                              endPrlSpacing,
                                              endPrl,
                                              false);
-  auto& results = eol_outer_edges_;
-  results.clear();
+  std::vector<std::pair<segment_t, gcSegment*>> results;
   auto& workerRegionQuery = getWorkerRegionQuery();
   workerRegionQuery.queryPolygonEdge(queryBox, edge->getLayerNum(), results);
   for (auto& [boostSeg, ptr] : results) {

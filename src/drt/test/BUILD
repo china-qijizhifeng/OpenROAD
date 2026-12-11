@@ -511,7 +511,6 @@ cc_test(
         "fixture.cpp",
         "fixture.h",
         "gcTest.cpp",
-        "gcUpdateTest.cpp",
     ],
     includes = [
         "../src",
@@ -641,7 +640,6 @@ cc_test(
     name = "flex_dr_init_unittest",
     srcs = [
         "FlexDRInitTest.cpp",
-        "FlexMazeSearchTest.cpp",
         "fixture.cpp",
         "fixture.h",
     ],

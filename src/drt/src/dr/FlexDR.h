@@ -487,8 +487,6 @@ class FlexDRMinAreaVio
 class FlexGCWorker;
 class FlexDRWorker
 {
-  friend class GCUpdateFixture;
-
  public:
   // constructors
   FlexDRWorker(FlexDRViaData* via_data,
@@ -851,7 +849,7 @@ class FlexDRWorker
       boundaryPin_;
   int pinCnt_{0};
   int initNumMarkers_{0};
-  std::unordered_map<frMIdx, drAccessPattern*> apSVia_;
+  std::map<FlexMazeIdx, drAccessPattern*> apSVia_;
   std::set<FlexMazeIdx> planarHistoryMarkers_;
   std::set<FlexMazeIdx> viaHistoryMarkers_;
   std::vector<std::set<FlexMazeIdx>> historyMarkers_;

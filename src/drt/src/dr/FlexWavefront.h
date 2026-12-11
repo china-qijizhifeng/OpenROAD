@@ -233,10 +233,6 @@ class FlexWavefront
   const FlexWavefrontGrid& top() const { return wavefrontPQ_.top(); }
   void pop() { wavefrontPQ_.pop(); }
   FlexWavefrontGrid popTop() { return wavefrontPQ_.popTop(); }
-  bool beatsTop(const FlexWavefrontGrid& candidate) const
-  {
-    return empty() || top() < candidate;
-  }
   void push(const FlexWavefrontGrid& in) { wavefrontPQ_.push(in); }
   unsigned int size() const { return wavefrontPQ_.size(); }
   void cleanup() { wavefrontPQ_.cleanup(); }

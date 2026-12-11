@@ -25,8 +25,6 @@ class gcPin;
 
 class FlexGCWorker
 {
-  friend class GCUpdateFixture;
-
  public:
   // constructors
   FlexGCWorker(frTechObject* techIn,

@@ -432,8 +432,7 @@ void FlexGCWorker::Impl::checkLef58CutSpacingTbl(
 
   box_t queryBox;
   myBloat(*viaRect, maxSpc, queryBox);
-  auto& results = cut_table_rectangles_;
-  results.clear();
+  std::vector<rq_box_value_t<gcRect*>> results;
   auto& workerRegionQuery = getWorkerRegionQuery();
   workerRegionQuery.queryMaxRectangle(queryBox, queryLayerNum, results);
   for (auto& [box, ptr] : results) {
