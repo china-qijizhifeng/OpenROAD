@@ -1443,8 +1443,6 @@ class FlexGridGraph
                     frMIdx& nextY,
                     frMIdx& nextZ,
                     frMIdx& nextIdx) const;
-  FlexMazeIdx getTailIdx(const FlexMazeIdx& currIdx,
-                         const FlexWavefrontGrid& currGrid) const;
   void expand(FlexWavefrontGrid& currGrid,
               frMIdx currIdx,
               frDirEnum dir,
