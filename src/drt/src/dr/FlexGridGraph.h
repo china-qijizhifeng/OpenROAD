@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -1461,7 +1462,8 @@ class FlexGridGraph
                        frMIdx currIdx,
                        const SearchDstInfo& dstInfo,
                        const odb::Point& centerPt,
-                       bool route_with_jumpers);
+                       bool route_with_jumpers,
+                       std::optional<FlexWavefrontGrid>& inline_grid);
   bool isExpandable(const FlexWavefrontGrid& currGrid,
                     frMIdx currIdx,
                     frDirEnum dir,
@@ -1478,7 +1480,8 @@ class FlexGridGraph
               frMIdx nextIdx,
               const SearchDstInfo& dstInfo,
               const odb::Point& centerPt,
-              bool route_with_jumpers);
+              bool route_with_jumpers,
+              std::optional<FlexWavefrontGrid>* inline_grid);
   bool hasAlignedUpDefTrack(
       frLayerNum layerNum,
       const std::map<frLayerNum, frTrackPattern*>& xSubMap,

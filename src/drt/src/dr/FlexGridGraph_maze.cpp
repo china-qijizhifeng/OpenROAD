@@ -8,6 +8,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -117,7 +118,8 @@ void FlexGridGraph::expand(FlexWavefrontGrid& currGrid,
                            const frMIdx nextIdx,
                            const SearchDstInfo& dstInfo,
                            const odb::Point& centerPt,
-                           const bool route_with_jumpers)
+                           const bool route_with_jumpers,
+                           std::optional<FlexWavefrontGrid>* inline_grid)
 {
   const frMIdx currX = currGrid.x();
   const frMIdx currY = currGrid.y();
@@ -212,6 +214,17 @@ void FlexGridGraph::expand(FlexWavefrontGrid& currGrid,
   }
   // update wavefront buffer
   const frDirEnum tailDir = nextWavefrontGrid.shiftAddBuffer(dir);
+  const auto enqueue = [&]() {
+    if (debug_) {
+      ++curr_id_;
+      printExpansion(nextWavefrontGrid, "Pushing");
+    }
+    if (inline_grid != nullptr) {
+      *inline_grid = nextWavefrontGrid;
+    } else {
+      wavefront_.push(nextWavefrontGrid);
+    }
+  };
   // commit grid prev direction if needed
   if (tailDir != frDirEnum::UNKNOWN) {
     // The two buffered steps from the child lead through currGrid to its
@@ -221,18 +234,10 @@ void FlexGridGraph::expand(FlexWavefrontGrid& currGrid,
     const frDirEnum prevTailDir = getPrevAstarNodeDirIdx(tailFlatIdx);
     if (prevTailDir == frDirEnum::UNKNOWN || prevTailDir == tailDir) {
       setPrevAstarNodeDirIdx(tailFlatIdx, tailDir);
-      if (debug_) {
-        ++curr_id_;
-        printExpansion(nextWavefrontGrid, "Pushing");
-      }
-      wavefront_.push(nextWavefrontGrid);
+      enqueue();
     }
   } else {
-    if (debug_) {
-      ++curr_id_;
-      printExpansion(nextWavefrontGrid, "Pushing");
-    }
-    wavefront_.push(nextWavefrontGrid);
+    enqueue();
   }
   if (drWorker_->getDRIter() >= debugMazeIter) {
     std::cout << "Creating " << nextWavefrontGrid.x() << " "
@@ -244,12 +249,18 @@ void FlexGridGraph::expand(FlexWavefrontGrid& currGrid,
   }
 }
 
-void FlexGridGraph::expandWavefront(FlexWavefrontGrid& currGrid,
-                                    const frMIdx currIdx,
-                                    const SearchDstInfo& dstInfo,
-                                    const odb::Point& centerPt,
-                                    const bool route_with_jumpers)
+void FlexGridGraph::expandWavefront(
+    FlexWavefrontGrid& currGrid,
+    const frMIdx currIdx,
+    const SearchDstInfo& dstInfo,
+    const odb::Point& centerPt,
+    const bool route_with_jumpers,
+    std::optional<FlexWavefrontGrid>& inline_grid)
 {
+  // Equal heap keys are interchangeable for ordinary nets. For NDR nets
+  // the source taper box can differ between equal keys and affect later cost.
+  const auto straight = (!ndr_ && !debug_ && !graphics_) ? currGrid.getLastDir()
+                                                         : frDirEnum::UNKNOWN;
   for (const auto dir : frDirEnumAll) {
     frMIdx nextX, nextY, nextZ, nextIdx;
     if (isExpandable(currGrid, currIdx, dir, nextX, nextY, nextZ, nextIdx)) {
@@ -262,8 +273,15 @@ void FlexGridGraph::expandWavefront(FlexWavefrontGrid& currGrid,
              nextIdx,
              dstInfo,
              centerPt,
-             route_with_jumpers);
+             route_with_jumpers,
+             dir == straight ? &inline_grid : nullptr);
     }
+  }
+  // All siblings have committed their backtrace and entered the heap in the
+  // usual expansion order. Carry only a strictly better straight continuation.
+  if (inline_grid && !wavefront_.beatsTop(*inline_grid)) {
+    wavefront_.push(*inline_grid);
+    inline_grid.reset();
   }
 }
 
@@ -957,8 +975,10 @@ MazeSearchStatus FlexGridGraph::search(
     }
     wavefront_.push(currGrid);
   }
-  while (!wavefront_.empty()) {
-    auto currGrid = wavefront_.popTop();
+  std::optional<FlexWavefrontGrid> inline_grid;
+  while (inline_grid || !wavefront_.empty()) {
+    auto currGrid = inline_grid ? *inline_grid : wavefront_.popTop();
+    inline_grid.reset();
     if (debug_) {
       printExpansion(currGrid, "Popping");
     }
@@ -985,7 +1005,8 @@ MazeSearchStatus FlexGridGraph::search(
       return MazeSearchStatus::kFound;
     }
     // expand and update wavefront
-    expandWavefront(currGrid, currIdx, dstInfo, centerPt, route_with_jumpers);
+    expandWavefront(
+        currGrid, currIdx, dstInfo, centerPt, route_with_jumpers, inline_grid);
   }
   return MazeSearchStatus::kNoPath;
 }
