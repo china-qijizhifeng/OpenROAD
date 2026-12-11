@@ -204,7 +204,8 @@ void FlexGridGraph::expand(FlexWavefrontGrid& currGrid,
       wrong_way_watermark_multiplier_ != 1.0f
           ? addWatermarkCosts(nextPathCost, nextEstCost)
           : nextPathCost + nextEstCost,
-      currGrid.getBackTraceBuffer());
+      currGrid.getBackTraceBuffer(),
+      currIdx);
   if (currGrid.getSrcTaperBox()
       && currGrid.getSrcTaperBox()->contains(nextX, nextY, nextZ)) {
     nextWavefrontGrid.setSrcTaperBox(currGrid.getSrcTaperBox());
@@ -213,9 +214,10 @@ void FlexGridGraph::expand(FlexWavefrontGrid& currGrid,
   const frDirEnum tailDir = nextWavefrontGrid.shiftAddBuffer(dir);
   // commit grid prev direction if needed
   if (tailDir != frDirEnum::UNKNOWN) {
-    const FlexMazeIdx nextMazeIdx(nextX, nextY, nextZ);
-    const auto tailIdx = getTailIdx(nextMazeIdx, nextWavefrontGrid);
-    const frMIdx tailFlatIdx = getIdx(tailIdx.x(), tailIdx.y(), tailIdx.z());
+    // The two buffered steps from the child lead through currGrid to its
+    // parent, including when either step crosses a layer.
+    static_assert(WAVEFRONTBUFFERSIZE == 2);
+    const frMIdx tailFlatIdx = currGrid.getParentIdx();
     const frDirEnum prevTailDir = getPrevAstarNodeDirIdx(tailFlatIdx);
     if (prevTailDir == frDirEnum::UNKNOWN || prevTailDir == tailDir) {
       setPrevAstarNodeDirIdx(tailFlatIdx, tailDir);
@@ -609,7 +611,25 @@ frCost FlexGridGraph::getCostsImpl(const frMIdx gridZ,
   } else {
     gridCost = edge.hasGridCostUp;
     apCost = edge.hasApCostUp;
-    blockCost = (dir == frDirEnum::U || dir == frDirEnum::D) && edge.isBlockedUp;
+    blockCost
+        = (dir == frDirEnum::U || dir == frDirEnum::D) && edge.isBlockedUp;
+  }
+
+  if constexpr (!kWatermark) {
+    if (!considerNDR && !route_with_jumpers && !blockCost && guides_[dstIdx]) {
+      const Node& dst = nodes_[dstIdx];
+      const auto penalties
+          = dir == frDirEnum::U || dir == frDirEnum::D
+                ? (edge.routeShapeCostVia | edge.markerCostVia
+                   | edge.fixedShapeCostVia)
+                : (dst.routeShapeCostPlanar | dst.markerCostPlanar
+                   | dst.fixedShapeCostPlanarHorz
+                   | dst.fixedShapeCostPlanarVert);
+      if (penalties == 0) {
+        return edgeLength
+               + (gridCost || apCost ? router_cfg_->GRIDCOST * edgeLength : 0);
+      }
+    }
   }
 
   bool drcCost;
@@ -700,22 +720,6 @@ frMIdx FlexGridGraph::getUpperBoundIndex(const frVector<frCoord>& tracks,
     it = std::prev(it);
   }
   return it - tracks.begin();
-}
-
-FlexMazeIdx FlexGridGraph::getTailIdx(const FlexMazeIdx& currIdx,
-                                      const FlexWavefrontGrid& currGrid) const
-{
-  int gridX = currIdx.x();
-  int gridY = currIdx.y();
-  int gridZ = currIdx.z();
-  uint8_t backTraceBuffer = currGrid.getBackTraceBuffer();
-  for (int i = 0; i < WAVEFRONTBUFFERSIZE; ++i) {
-    const auto currDir
-        = static_cast<frDirEnum>(backTraceBuffer & FlexWavefrontGrid::kDirMask);
-    backTraceBuffer >>= DIRBITSIZE;
-    getPrevGrid(gridX, gridY, gridZ, currDir);
-  }
-  return FlexMazeIdx(gridX, gridY, gridZ);
 }
 
 bool FlexGridGraph::isExpandable(const FlexWavefrontGrid& currGrid,

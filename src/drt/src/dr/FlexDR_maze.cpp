@@ -17,6 +17,7 @@
 #include <set>
 #include <sstream>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -2087,12 +2088,26 @@ void FlexDRWorker::identifyCongestionLevel()
 void FlexDRWorker::route_queue_main(std::queue<RouteQueueEntry>& rerouteQueue)
 {
   using Clock = std::chrono::steady_clock;
-  const auto seconds_since = [](const Clock::time_point& start) {
-    return std::chrono::duration<double>(Clock::now() - start).count();
+  const bool time_queue
+      = logger_->debugCheck(DRT, "bonnroute_cleanup_worker", 1);
+  const auto start_timer = [time_queue]() {
+    return time_queue ? Clock::now() : Clock::time_point{};
   };
-  const Clock::time_point queue_start = Clock::now();
+  const auto record_time = [time_queue](Clock::time_point start,
+                                        double& seconds) {
+    if (time_queue) {
+      seconds += std::chrono::duration<double>(Clock::now() - start).count();
+    }
+  };
+  const auto queue_start = start_timer();
   int gc_version = 1;
-  std::map<frBlockObject*, std::pair<int, int>> obj_gc_version;
+  std::unordered_map<frBlockObject*, std::pair<int, int>> obj_gc_version;
+  obj_gc_version.reserve(std::min(getNets().size(), rerouteQueue.size()));
+  const auto checked_clean = [&](frBlockObject* obj) {
+    const auto it = obj_gc_version.find(obj);
+    return it != obj_gc_version.end()
+           && it->second == std::make_pair(gc_version, 0);
+  };
   auto& workerRegionQuery = getWorkerRegionQuery();
   while (!rerouteQueue.empty()) {
     if (first_clean_ != nullptr
@@ -2120,10 +2135,7 @@ void FlexDRWorker::route_queue_main(std::queue<RouteQueueEntry>& rerouteQueue)
         continue;
       }
       if (ripupMode_ == RipUpMode::DRC && checking_obj != nullptr
-          && obj_gc_version.find(net->getFrNet()) != obj_gc_version.end()
-          && obj_gc_version.find(checking_obj) != obj_gc_version.end()
-          && obj_gc_version[net->getFrNet()] == std::make_pair(gc_version, 0)
-          && obj_gc_version[checking_obj] == std::make_pair(gc_version, 0)) {
+          && checked_clean(net->getFrNet()) && checked_clean(checking_obj)) {
         work_statistics_.dropped_entries++;
         continue;
       }
@@ -2160,9 +2172,9 @@ void FlexDRWorker::route_queue_main(std::queue<RouteQueueEntry>& rerouteQueue)
       // route
       mazeNetInit(net);
       std::vector<FlexMazeIdx> paths;
-      const Clock::time_point maze_start = Clock::now();
+      const auto maze_start = start_timer();
       const MazeSearchStatus route_status = routeNet(net, paths);
-      work_statistics_.maze_seconds += seconds_since(maze_start);
+      record_time(maze_start, work_statistics_.maze_seconds);
       if (route_status == MazeSearchStatus::kCancelled) {
         return;  // stopped_ is set; the worker is discarded
       }
@@ -2199,11 +2211,11 @@ void FlexDRWorker::route_queue_main(std::queue<RouteQueueEntry>& rerouteQueue)
       didRoute = true;
       // gc
       if (gcWorker_->setTargetNet(net)) {
-        const Clock::time_point check_start = Clock::now();
+        const auto check_start = start_timer();
         gcWorker_->updateDRNet(net);
         gcWorker_->setEnableSurgicalFix(true);
         gcWorker_->main();
-        work_statistics_.check_seconds += seconds_since(check_start);
+        record_time(check_start, work_statistics_.check_seconds);
         modEolCosts_poly(gcWorker_->getTargetNet(), ModCostType::addRouteShape);
         // write back GC patches
         drNet* currNet = net;
@@ -2288,12 +2300,12 @@ void FlexDRWorker::route_queue_main(std::queue<RouteQueueEntry>& rerouteQueue)
         }
       } else {
         gcWorker_->setEnableSurgicalFix(false);
-        if (obj_gc_version.find(obj) != obj_gc_version.end()
-            && obj_gc_version[obj].first == gc_version) {
+        if (const auto it = obj_gc_version.find(obj);
+            it != obj_gc_version.end() && it->second.first == gc_version) {
           work_statistics_.dropped_entries++;
           continue;
         }
-        const Clock::time_point check_start = Clock::now();
+        const auto check_start = start_timer();
         if (obj->typeId() == frcNet) {
           auto net = static_cast<frNet*>(obj);
           if (gcWorker_->setTargetNet(net)) {
@@ -2307,7 +2319,7 @@ void FlexDRWorker::route_queue_main(std::queue<RouteQueueEntry>& rerouteQueue)
           }
         }
         if (didCheck) {
-          work_statistics_.check_seconds += seconds_since(check_start);
+          record_time(check_start, work_statistics_.check_seconds);
           work_statistics_.checked_objects++;
         }
         obj_gc_version[obj] = {gc_version, gcWorker_->getMarkers().size()};
@@ -2331,7 +2343,7 @@ void FlexDRWorker::route_queue_main(std::queue<RouteQueueEntry>& rerouteQueue)
       }
     }
   }
-  work_statistics_.queue_seconds += seconds_since(queue_start);
+  record_time(queue_start, work_statistics_.queue_seconds);
 }
 
 void FlexDRWorker::modEolCosts_poly(gcPin* shape,

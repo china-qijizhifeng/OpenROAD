@@ -919,14 +919,23 @@ void printIterationProgress(utl::Logger* logger,
   if (iter_prog.total_num_workers <= 0) {
     return;
   }
-  int progress
-      = (++iter_prog.cnt_done_workers * 100) / iter_prog.total_num_workers;
-  progress = (progress / 10) * 10;  // clip it to multiples of 10%
-  if (progress > iter_prog.last_reported_perc && progress <= max_perc) {
-    iter_prog.last_reported_perc = progress;
-    logger->report(
-        "    Completing {}% with {} violations.", progress, num_markers);
-    logger->report("    {}.", iter_prog.time);
+  const int done
+      = 1 + iter_prog.cnt_done_workers.fetch_add(1, std::memory_order_relaxed);
+  const int progress = (int64_t{done} * 10 / iter_prog.total_num_workers) * 10;
+  if (progress > max_perc
+      || progress
+             <= iter_prog.last_reported_perc.load(std::memory_order_relaxed)) {
+    return;
+  }
+#pragma omp critical(drt_iteration_progress)
+  {
+    if (progress
+        > iter_prog.last_reported_perc.load(std::memory_order_relaxed)) {
+      iter_prog.last_reported_perc.store(progress, std::memory_order_relaxed);
+      logger->report(
+          "    Completing {}% with {} violations.", progress, num_markers);
+      logger->report("    {}.", iter_prog.time);
+    }
   }
 }
 }  // namespace
@@ -995,16 +1004,37 @@ void FlexDR::processWorkersBatch(
     IterationProgress& iter_prog)
 {
   const int num_markers = getDesign()->getTopBlock()->getNumMarkers();
+  // Worker computation reads the committed design. Only the serial end()
+  // loop publishes results, in the original batch order.
+  std::vector<std::pair<size_t, int>> order;
+  if (graphics_ == nullptr && router_cfg_->MAX_THREADS > 1
+      && workers_batch.size() > static_cast<size_t>(router_cfg_->MAX_THREADS)) {
+    order.reserve(workers_batch.size());
+    std::vector<frMarker*> markers;
+    for (int i = 0; i < static_cast<int>(workers_batch.size()); ++i) {
+      const auto& worker = workers_batch[i];
+      size_t weight = worker->getBoundaryNetCount();
+      if (num_markers != 0) {
+        markers.clear();
+        getDesign()->getRegionQuery()->queryMarker(worker->getDrcBox(),
+                                                   markers);
+        weight += markers.size();
+      }
+      order.emplace_back(weight, i);
+    }
+    std::ranges::sort(order, [](const auto& lhs, const auto& rhs) {
+      return lhs.first != rhs.first ? lhs.first > rhs.first
+                                    : lhs.second < rhs.second;
+    });
+  }
   ThreadException exception;
 #pragma omp parallel for schedule(dynamic)
   for (int i = 0; i < (int) workers_batch.size(); i++) {  // NOLINT
     try {
-      workers_batch[i]->main(getDesign());
-#pragma omp critical
-      {
-        if (router_cfg_->VERBOSE > 0) {
-          printIterationProgress(logger_, iter_prog, num_markers);
-        }
+      const int index = order.empty() ? i : order[i].second;
+      workers_batch[index]->main(getDesign());
+      if (router_cfg_->VERBOSE > 0) {
+        printIterationProgress(logger_, iter_prog, num_markers);
       }
     } catch (...) {
       exception.capture();
@@ -1057,11 +1087,8 @@ std::vector<int> FlexDR::runStubbornWorkersUntilClean(
         while (i < current && !clean.compare_exchange_weak(current, i)) {
         }
       }
-#pragma omp critical
-      {
-        if (router_cfg_->VERBOSE > 0) {
-          printIterationProgress(logger_, iter_prog, num_markers);
-        }
+      if (router_cfg_->VERBOSE > 0) {
+        printIterationProgress(logger_, iter_prog, num_markers);
       }
     } catch (...) {
       exception.capture();
@@ -1137,11 +1164,8 @@ void FlexDR::processWorkersBatchDistributed(
       deserializeWorker(workers_batch.at(workers.at(i).first).get(),
                         design_,
                         workers.at(i).second);
-#pragma omp critical
-      {
-        if (router_cfg_->VERBOSE > 0) {
-          printIterationProgress(logger_, iter_prog, num_markers);
-        }
+      if (router_cfg_->VERBOSE > 0) {
+        printIterationProgress(logger_, iter_prog, num_markers);
       }
     }
   }

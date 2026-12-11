@@ -36,7 +36,8 @@ class FlexWavefrontGrid
                     frCoord distIn,
                     frCost pathCostIn,
                     frCost costIn,
-                    uint8_t backTraceBufferIn = 0)
+                    uint8_t backTraceBufferIn = 0,
+                    frMIdx parentIdx = -1)
       : cost_(costIn),
         dist_(distIn),
         pathCost_(pathCostIn),
@@ -47,7 +48,8 @@ class FlexWavefrontGrid
         backTraceBuffer_(backTraceBufferIn),
         vLengthX_(vLengthXIn),
         vLengthY_(vLengthYIn),
-        tLength_(tLengthIn)
+        tLength_(tLengthIn),
+        parentIdx_(parentIdx)
   {
   }
   bool operator<(const FlexWavefrontGrid& b) const
@@ -94,6 +96,7 @@ class FlexWavefrontGrid
   frMIdx x() const { return xIdx_; }
   frMIdx y() const { return yIdx_; }
   frMIdx z() const { return zIdx_; }
+  frMIdx getParentIdx() const { return parentIdx_; }
   frCost getPathCost() const { return pathCost_; }
   frCost getCost() const { return cost_; }
   uint8_t getBackTraceBuffer() const { return backTraceBuffer_; }
@@ -142,6 +145,7 @@ class FlexWavefrontGrid
   frCoord vLengthX_;
   frCoord vLengthY_;
   frCoord tLength_;  // length since last turn
+  frMIdx parentIdx_;
   const frBox3D* srcTaperBox_ = nullptr;
 };
 
