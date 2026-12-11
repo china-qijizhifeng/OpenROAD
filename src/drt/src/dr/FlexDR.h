@@ -487,6 +487,8 @@ class FlexDRMinAreaVio
 class FlexGCWorker;
 class FlexDRWorker
 {
+  friend class GCUpdateFixture;
+
  public:
   // constructors
   FlexDRWorker(FlexDRViaData* via_data,

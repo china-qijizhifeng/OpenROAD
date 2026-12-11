@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -44,6 +45,9 @@ class gcNet : public gcBlockObject
     using gtl::operators::operator+=;
     if (isFixed) {
       fixedPolygons_[layerNum] += rect;
+      if (!rebuildPins_.empty()) {
+        rebuildPins_[layerNum] = true;
+      }
     } else {
       routePolygons_[layerNum] += rect;
     }
@@ -56,6 +60,9 @@ class gcNet : public gcBlockObject
         box.xMin(), box.yMin(), box.xMax(), box.yMax());
     if (isFixed) {
       fixedRectangles_[layerNum].push_back(rect);
+      if (!rebuildPins_.empty()) {
+        rebuildPins_[layerNum] = true;
+      }
     } else {
       routeRectangles_[layerNum].push_back(rect);
     }
@@ -78,22 +85,42 @@ class gcNet : public gcBlockObject
     pins_[layerNum].push_back(std::move(pin));
   }
   void setOwner(frBlockObject* in) { owner_ = in; }
-  void clear()
+  void beginRouteUpdate(bool incremental)
   {
-    auto size = routePolygons_.size();
-    routePolygons_.clear();
-    routePolygons_.resize(size);
-    routeRectangles_.clear();
-    routeRectangles_.resize(size);
-    taperedRects_.clear();
-    taperedRects_.resize(size);
-    nonTaperedRects_.clear();
-    nonTaperedRects_.resize(size);
+    if (incremental) {
+      rebuildPins_.resize(pins_.size());
+    }
+    for (size_t i = 0; i < pins_.size(); ++i) {
+      if (incremental) {
+        rebuildPins_[i]
+            = !routePolygons_[i].empty() || !routeRectangles_[i].empty();
+      }
+      routePolygons_[i].clear();
+      routeRectangles_[i].clear();
+      taperedRects_[i].clear();
+      nonTaperedRects_[i].clear();
+    }
     specialSpacingRects_.clear();
-    for (auto& layerPins : pins_) {
-      layerPins.clear();
+  }
+
+  void prepareUpdatedPins()
+  {
+    for (size_t i = 0; i < pins_.size(); ++i) {
+      if (!rebuildPins_.empty()
+          && (!routePolygons_[i].empty() || !routeRectangles_[i].empty())) {
+        rebuildPins_[i] = true;
+      }
+      if (rebuildPins(i)) {
+        pins_[i].clear();
+      }
     }
   }
+
+  bool rebuildPins(frLayerNum layer) const
+  {
+    return rebuildPins_.empty() || rebuildPins_[layer];
+  }
+  void endRouteUpdate() { rebuildPins_.clear(); }
   // getters
   const std::vector<gtl::polygon_90_set_data<frCoord>>& getPolygons(
       bool isFixed = false) const
@@ -254,6 +281,9 @@ class gcNet : public gcBlockObject
   }
 
  private:
+  // During an update, rebuild layers containing old or new routed geometry
+  // and layers receiving new fixed geometry. Other pins remain fully fixed.
+  std::vector<uint8_t> rebuildPins_;
   std::vector<gtl::polygon_90_set_data<frCoord>>
       fixedPolygons_;  // only routing layer
   std::vector<gtl::polygon_90_set_data<frCoord>>

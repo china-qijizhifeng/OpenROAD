@@ -29,6 +29,7 @@ namespace drt {
 struct FlexDRWorkerRegionQuery::Impl
 {
   FlexDRWorker* drWorker;
+  std::vector<rq_box_value_t<drConnFig*>> query_scratch;
   std::vector<RTree<drConnFig*>> shapes;  // only for drXXX in dr worker
 
   static void add(
@@ -199,9 +200,10 @@ void FlexDRWorkerRegionQuery::query(const odb::Rect& box,
                                     const frLayerNum layerNum,
                                     std::vector<drConnFig*>& result) const
 {
-  std::vector<rq_box_value_t<drConnFig*>> temp;
+  auto& temp = impl_->query_scratch;
+  temp.clear();
   impl_->shapes.at(layerNum).query(bgi::intersects(box), back_inserter(temp));
-  result.reserve(temp.size());
+  result.reserve(result.size() + temp.size());
   std::ranges::transform(
       temp, back_inserter(result), [](auto& kv) { return kv.second; });
 }

@@ -76,6 +76,8 @@ class FlexGCWorkerRegionQuery
 
 class FlexGCWorker::Impl
 {
+  friend class GCUpdateFixture;
+
   friend class FlexGCWorker;
 
  public:
@@ -125,7 +127,7 @@ class FlexGCWorker::Impl
   void initPA1();
   void initNetsFromDesign(const frDesign* design);
   // update
-  void updateGCWorker();
+  void updateGCWorker(bool incremental = true);
 
  private:
   frTechObject* tech_;
@@ -173,6 +175,10 @@ class FlexGCWorker::Impl
   std::vector<rq_box_value_t<gcRect>> metal_spacing_result_shapes_;
   std::vector<rq_box_value_t<gcRect*>> corner_spacing_outer_result_;
   std::vector<rq_box_value_t<gcRect*>> corner_spacing_result_;
+
+  std::vector<std::pair<segment_t, gcSegment*>> eol_outer_edges_;
+  std::vector<std::pair<segment_t, gcSegment*>> eol_parallel_edges_;
+  std::vector<rq_box_value_t<gcRect*>> cut_table_rectangles_;
 
   FlexGCWorkerRegionQuery& getWorkerRegionQuery() { return rq_; }
 
