@@ -574,6 +574,9 @@ void BonnRouteDRImpl::main()
   if (params_.conflict_passes > 0) {
     repairConflicts(failed_first);
   }
+  if (params_.joint_repair > 0) {
+    repairJointly();
+  }
   if (params_.keep_partial) {
     int64_t commits = 0;
     int64_t resumes = 0;

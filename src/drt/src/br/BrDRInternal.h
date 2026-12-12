@@ -975,6 +975,7 @@ class BonnRouteDRImpl
   void routeRipupQueue(const std::vector<int>& failed,
                        int64_t settled_budget = 0);
   void repairConflicts(const std::vector<int>& failed);
+  void repairJointly();
   // Ordered root decisions and recursive victim sequences of one pass.
   void routeSerialRipupPass(std::vector<int>& queue,
                             int pass,

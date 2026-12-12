@@ -482,6 +482,8 @@ struct BonnRouteDRParams
   int final_ripup_max_share = 2;
   // Bounded, cross-partition recovery of the last unresolved connections.
   int conflict_passes = 0;
+  // Experimental number of alternate conflict groups per residual net.
+  int joint_repair = 0;
   // 0: conventional cleanup, 1: accept a clean native solution, 2: require it.
   int native_closure = 0;
   // Check local via and same-net metal repairs against the geometry checker.

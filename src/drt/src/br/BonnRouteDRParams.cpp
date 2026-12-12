@@ -362,6 +362,8 @@ bool BonnRouteDRParams::set(const std::string& name, const double value)
     cleanup_incremental_attempts = std::clamp(v, 0, 3);
   } else if (name == "conflict_passes") {
     conflict_passes = std::clamp(v, 0, 8);
+  } else if (name == "joint_repair") {
+    joint_repair = std::clamp(v, 0, 4);
   } else if (name == "native_closure") {
     native_closure = std::clamp(v, 0, 2);
   } else if (name == "repair_markers") {

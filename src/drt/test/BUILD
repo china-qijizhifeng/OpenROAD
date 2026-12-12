@@ -54,6 +54,13 @@ cc_test(
 )
 
 cc_test(
+    name = "bonnroute_joint_selection_test",
+    size = "small",
+    srcs = ["BonnRouteJointSelectionTest.cpp"],
+    deps = ["//src/drt:bonnroute_core"],
+)
+
+cc_test(
     name = "bonnroute_partial_ripup_test",
     size = "small",
     srcs = ["BonnRoutePartialRipupTest.cpp"],
