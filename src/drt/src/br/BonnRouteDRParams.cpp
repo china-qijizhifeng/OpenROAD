@@ -364,6 +364,10 @@ bool BonnRouteDRParams::set(const std::string& name, const double value)
     conflict_passes = std::clamp(v, 0, 8);
   } else if (name == "joint_repair") {
     joint_repair = std::clamp(v, 0, 4);
+  } else if (name == "joint_augment") {
+    joint_augment = std::clamp(v, 0, 4);
+  } else if (name == "joint_pin_radius") {
+    joint_pin_radius = std::clamp(v, 0, 16);
   } else if (name == "native_closure") {
     native_closure = std::clamp(v, 0, 2);
   } else if (name == "repair_markers") {

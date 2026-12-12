@@ -11,6 +11,9 @@ set_bonnroute_dr_param offtrack_access 0
 set_bonnroute_dr_param postprocess 0
 set_bonnroute_dr_param incremental 1
 set_bonnroute_dr_param conflict_passes 2
+set_bonnroute_dr_param joint_repair 4
+set_bonnroute_dr_param joint_augment 4
+set_bonnroute_dr_param joint_pin_radius 6
 set_bonnroute_dr_param repair_markers 1
 set_bonnroute_dr_param native_closure 2
 

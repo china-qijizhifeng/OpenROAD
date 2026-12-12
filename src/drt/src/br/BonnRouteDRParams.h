@@ -484,6 +484,13 @@ struct BonnRouteDRParams
   int conflict_passes = 0;
   // Experimental number of alternate conflict groups per residual net.
   int joint_repair = 0;
+  // Reconnect rejected alternatives on the selected layout. 2 also retries
+  // incomplete groups with the pin constraints learned during search. At
+  // 3 and 4, reserve work for displaced routes and follow new pin failures.
+  int joint_augment = 0;
+  // Protect nearby pin entries and reuse the last tree on the first retry.
+  // Half-window along the track, in layer pitches. Zero disables.
+  int joint_pin_radius = 0;
   // 0: conventional cleanup, 1: accept a clean native solution, 2: require it.
   int native_closure = 0;
   // Check local via and same-net metal repairs against the geometry checker.

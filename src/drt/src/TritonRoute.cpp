@@ -998,6 +998,17 @@ bool TritonRoute::dr(const bool dr_obj_initialized)
       }
       frList<std::unique_ptr<frMarker>> markers;
       getDRCMarkers(markers, block->getBBox());
+      // Pruning a redundant via can leave a notch fill short of the wire
+      // that survives on its layer. Repair against the normalized metal
+      // once, then require the same full-chip check on the final geometry.
+      if (!markers.empty() && bonnroute_params_->repair_markers
+          && !bonnroute_cleanup_
+          && br::repairMarkers(getDesign(), logger_, router_cfg_.get(), markers)
+                 > 0) {
+        dr_->normalizeInitialRouting();
+        markers.clear();
+        getDRCMarkers(markers, block->getBBox());
+      }
       violations = markers.size();
       if (violations != 0 && bonnroute_params_->native_closure == 2
           && !router_cfg_->DRC_RPT_FILE.empty()) {

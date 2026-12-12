@@ -140,7 +140,7 @@ void BonnRouteDRImpl::repairJointly()
   };
 
   std::vector<Plan> plans;
-  std::vector<std::vector<int>> groups;
+  std::vector<std::vector<int>> groups(roots.size());
   int attempts = 0;
   int changed = 0;
   int paths = 0;
@@ -152,21 +152,33 @@ void BonnRouteDRImpl::repairJointly()
   int p0_no_conflicts = 0;
   int truncated = 0;
   RipupState scratch;
-  for (int root : roots) {
-    auto& group = groups.emplace_back();
+  struct Portal
+  {
+    int id;
+    int term;
+    std::vector<RShape> shapes;
+  };
+  struct Residual
+  {
+    std::vector<Portal> portals;
+    NetData seed;
+    size_t applied = 0;
+    int exhausted = -1;
+    int64_t work = 0;
+  };
+  std::vector<Residual> residuals(roots.size());
+  auto explore = [&](size_t index, bool augment) {
+    const int root = roots[index];
+    auto& group = groups[index];
+    auto& residual = residuals[index];
+    auto& portals = residual.portals;
     std::vector<std::vector<Piece>> alternatives;
     int root_avoid = -1;
     // Learn only from a failed pin, not the victim's entire wire. The
     // original pin stub plus its landing vertex is one witness that this
     // pin was accessible before the proposed repair.
-    struct Portal
-    {
-      int id;
-      int term;
-      std::vector<RShape> shapes;
-    };
-    std::vector<Portal> portals;
-    auto learn = [&](int id, int term, int round) {
+    const bool cluster = params_.joint_pin_radius > 0;
+    auto remember = [&](int id, int term, int round) {
       const auto& original = nets_[id];
       if (id == root || term < 0
           || term >= static_cast<int>(original.terms.size())
@@ -203,8 +215,53 @@ void BonnRouteDRImpl::repairJointly()
       }
       portals.push_back(std::move(portal));
     };
+    auto learn = [&](int id, int term, int round) {
+      const auto count = portals.size();
+      remember(id, term, round);
+      if (!cluster || portals.size() == count) {
+        return;
+      }
+      // A detour around one pin often consumes the landing of the next
+      // pin along that track. Preserve those entries together.
+      const Term& pin = nets_[id].terms[term];
+      const auto& path = pin.options[pin.chosen];
+      const auto [x, y] = graph_.point(path.vertex);
+      const auto& layer = layers_[path.z];
+      const auto along = params_.joint_pin_radius * layer.pitch;
+      const auto cross = layer.pitch;
+      const auto area = br::Rect{x, y, x, y}.bloated(
+          layer.horizontal ? along : cross, layer.horizontal ? cross : along);
+      br::GridWindow window;
+      shape_grid_.collect(gridLayer(layer.fr), area, window, false);
+      std::vector<int> owners;
+      for (const auto& p : window.pieces) {
+        if (p.owner >= 0 && br::isRemovable(p.type) && nets_[p.owner].routed
+            && p.owner != root) {
+          owners.push_back(p.owner);
+        }
+      }
+      std::ranges::sort(owners);
+      owners.erase(std::unique(owners.begin(), owners.end()), owners.end());
+      for (int other : owners) {
+        const auto& terms = nets_[other].terms;
+        for (int t = 0; t < static_cast<int>(terms.size()); ++t) {
+          const auto& neighbor = terms[t];
+          if (neighbor.chosen < 0
+              || neighbor.chosen >= static_cast<int>(neighbor.options.size())) {
+            continue;
+          }
+          const auto& choice = neighbor.options[neighbor.chosen];
+          const auto [nx, ny] = graph_.point(choice.vertex);
+          if (choice.z == path.z && area.contains({nx, ny})) {
+            remember(other, t, round);
+          }
+        }
+      }
+    };
     bool new_entry = false;
-    for (int round = 0; round < params_.joint_repair; ++round) {
+    const int rounds = augment ? params_.joint_augment : params_.joint_repair;
+    for (int attempt = 0; attempt < rounds; ++attempt) {
+      const int round = augment ? 4 + attempt : attempt;
       // Expanding the last, widest region is useful only if the previous
       // attempt found an additional pin to avoid and no plan has closed.
       if (round == 3 && (!group.empty() || !new_entry)) {
@@ -214,7 +271,7 @@ void BonnRouteDRImpl::repairJointly()
       Plan plan{round, {}};
       const int64_t before = w.settled;
       w.effort_start = before;
-      w.effort_budget = 420000;
+      w.effort_budget = augment ? 260000 : 420000;
       w.effort_exceeded = false;
       int remaining = 16;
       int peak = 0;
@@ -237,7 +294,59 @@ void BonnRouteDRImpl::repairJointly()
           reserved.insert(
               reserved.end(), prev.net.shapes.begin(), prev.net.shapes.end());
         }
-        if (id != root) {
+        // The original blockers are stale once selected routes have moved.
+        // Keep the seed tree except where it crosses a recovered root or a
+        // previously inaccessible pin. Other neighbors remain movable.
+        std::vector<int> keep;
+        const bool local = cluster && round == 1 && !portals.empty();
+        const bool reuse = id == root && (local || (augment && attempt == 0))
+                           && residual.seed.net != nullptr;
+        if (reuse) {
+          Route seed;
+          seed.net = residual.seed;
+          classify(seed);
+          for (int b : seed.blocked) {
+            if (std::ranges::find(roots, b) != roots.end()) {
+              keep.push_back(b);
+              const auto& shapes = nets_[b].shapes;
+              reserved.insert(reserved.end(), shapes.begin(), shapes.end());
+            }
+          }
+          if (group.empty()) {
+            for (size_t k = residual.applied; k < portals.size(); ++k) {
+              const auto& portal = portals[k];
+              reserved.insert(
+                  reserved.end(), portal.shapes.begin(), portal.shapes.end());
+            }
+          }
+          trial = std::move(seed.net);
+          if (reserved.empty()) {
+            trial.routed = true;
+            trial.shapes.clear();
+          } else {
+            // partialRipupVictim operates on installed metal. Install just
+            // for the cut, then remove the surviving pieces after search.
+            commitNet(trial);
+            if (!params_.partial_ripup
+                || !partialRipupVictim(trial, reserved, nullptr, scratch)) {
+              ripupNet(trial);
+            }
+          }
+          if (trace) {
+            logger_->report(
+                "BR_SEED root={} round={} solved={} hits={} fixed={} pins={} "
+                "kept={} "
+                "direct={}",
+                root,
+                round,
+                int(!group.empty()),
+                seed.blocked.size(),
+                keep.size(),
+                portals.size(),
+                trial.shapes.size(),
+                int(trial.routed));
+          }
+        } else if (id != root) {
           if (variant != 0 || !params_.partial_ripup
               || !partialRipupVictim(trial, reserved, nullptr, scratch)) {
             ripupNet(trial);
@@ -264,8 +373,21 @@ void BonnRouteDRImpl::repairJointly()
           if (avoid >= 0) {
             protect(nets_[avoid]);
           }
-          if (id == root && round >= 2) {
+          for (int b : keep) {
+            protect(nets_[b]);
+          }
+          // A failed pin may have been consumed by a *neighbor* in the
+          // chain. Protect its landing during backtracking too. A route
+          // can use its own pin, and a chosen parent has already moved.
+          if ((id == root && (round >= 2 || local))
+              || (augment && params_.joint_augment >= 3 && id != root)) {
             for (const auto& portal : portals) {
+              if (portal.id == id
+                  || std::ranges::any_of(plan.routes, [&](const Route& p) {
+                       return p.net.id == portal.id;
+                     })) {
+                continue;
+              }
               for (const auto& s : portal.shapes) {
                 changeShape(s,
                             br::ShapeType::kReservation,
@@ -305,8 +427,10 @@ void BonnRouteDRImpl::repairJointly()
         }
         w.history_bumps.resize(history);
         constraints(false);
-        if (id != root) {
+        if (id != root || reuse) {
           uncommitShapes(trial, nullptr);
+        }
+        if (id != root) {
           for (const auto& s : original.shapes) {
             changeShape(s, routedType(s.role), id, true, nullptr);
           }
@@ -341,17 +465,29 @@ void BonnRouteDRImpl::repairJointly()
         if (level >= 8) {
           return fail("group");
         }
-        int avoid = id == root && (round % 2) ? root_avoid : -1;
-        for (int branch = 0; branch < (id == root ? 1 : 2); ++branch) {
+        int avoid = id == root && (round % 2) && !(cluster && round == 1)
+                        ? root_avoid
+                        : -1;
+        // A partial reconnect that consumed the entire group budget is
+        // unlikely to improve on replay. Try a new tree first for that net.
+        const bool reverse = params_.joint_augment >= 3 && id != root
+                             && residual.exhausted == id;
+        for (int order = 0; order < (id == root ? 1 : 2); ++order) {
+          const int branch = reverse ? 1 - order : order;
           if (remaining <= 0 || w.effort_exceeded
               || w.settled - before >= w.effort_budget) {
             return fail("budget");
           }
           Route option;
-          if (branch != 0) {
+          if (order != 0) {
             ++retries;
           }
           if (!generate(id, id == root ? round : branch, avoid, option)) {
+            if (branch == 0 && id != root
+                && (w.effort_exceeded
+                    || w.settled - before >= w.effort_budget)) {
+              residual.exhausted = id;
+            }
             if (option.net.left_step == kLeftAccess) {
               learn(id, option.net.left_term, round);
             }
@@ -389,6 +525,11 @@ void BonnRouteDRImpl::repairJointly()
             continue;
           }
           ++branches;
+          if (id == root && !augment && (params_.joint_augment >= 2 || cluster)
+              && group.empty()) {
+            residual.seed = option.net;
+            residual.applied = (round >= 2 || cluster) ? known_entries : 0;
+          }
           plan.routes.push_back(std::move(option));
           int next = -1;
           std::vector<int> needed;
@@ -406,6 +547,13 @@ void BonnRouteDRImpl::repairJointly()
           }
           if (id == root) {
             first = root_avoid = next;
+            // The last tree search can consume the entire allowance while
+            // still returning a usable path. Give its displaced neighbors a
+            // separate, bounded opportunity to close the group.
+            if (params_.joint_augment >= 3 && next >= 0) {
+              w.effort_budget = std::max<int64_t>(w.effort_budget,
+                                                  w.settled - before + 180000);
+            }
           }
           if (trace) {
             std::string blockers;
@@ -467,19 +615,25 @@ void BonnRouteDRImpl::repairJointly()
         plans.push_back(std::move(plan));
         // A successful initial connection without a learned obstruction
         // needs no speculative retry from another pin.
-        if (round == 0 && portals.empty()) {
+        if (augment || cluster || (round == 0 && portals.empty())) {
           break;
         }
       }
       new_entry = portals.size() > known_entries;
+      if (augment && !new_entry
+          && (reason == "budget"
+              || (attempt > 0 && left_step != kLeftAccess))) {
+        break;
+      }
     }
     unique_roots += alternatives.size();
     complete_roots += !group.empty();
+  };
+  for (size_t i = 0; i < roots.size(); ++i) {
+    const int64_t before = w.settled;
+    explore(i, false);
+    residuals[i].work = w.settled - before;
   }
-  w.effort_budget = 0;
-  w.effort_exceeded = false;
-  w.defer_history = defer;
-  w.max_ripup_level = old_level;
 
   int shared = 0;
   int geometry = 0;
@@ -513,13 +667,55 @@ void BonnRouteDRImpl::repairJointly()
       }
     }
   }
-  auto singles = groups;
+  // Among equally large compatible sets prefer the expensive trees. This
+  // leaves the cheaper alternatives to adapt to the selected layout.
+  auto ordered = groups;
+  if (params_.joint_augment >= 3) {
+    std::vector<size_t> order;
+    for (size_t i = 0; i < roots.size(); ++i) {
+      order.push_back(i);
+    }
+    std::ranges::stable_sort(order, [&](size_t a, size_t b) {
+      return residuals[a].work > residuals[b].work;
+    });
+    for (size_t i = 0; i < order.size(); ++i) {
+      ordered[i] = groups[order[i]];
+    }
+  }
+  auto singles = ordered;
   for (auto& choices : singles) {
     std::erase_if(choices, [&](int i) { return plans[i].trial != 0; });
   }
   const auto baseline = br::selectRepairs(singles, conflict, 50000);
-  const auto selected = br::selectRepairs(groups, conflict, 50000);
-  for (int p : selected.best) {
+  const auto selected = br::selectRepairs(ordered, conflict, 50000);
+  if (trace && params_.joint_augment) {
+    for (const auto& choices : groups) {
+      for (int p : choices) {
+        for (int q : selected.best) {
+          if (!conflict[p][q]) {
+            continue;
+          }
+          for (const auto& a : plans[p].routes) {
+            for (const auto& b : plans[q].routes) {
+              if (clash(a, b)) {
+                logger_->report(
+                    "BR_PAIR plan={} winner={} root={} other={} a={} b={} "
+                    "shared={}",
+                    p,
+                    q,
+                    plans[p].routes.front().net.id,
+                    plans[q].routes.front().net.id,
+                    a.net.id,
+                    b.net.id,
+                    int(a.net.id == b.net.id));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  auto remove = [&](int p) {
     for (const Route& route : plans[p].routes) {
       NetData& old = nets_[route.net.id];
       if (old.routed) {
@@ -527,11 +723,15 @@ void BonnRouteDRImpl::repairJointly()
         ++changed;
       }
     }
-  }
-  for (int p : selected.best) {
+  };
+  auto install = [&](int p, bool augment) {
+    const int root = plans[p].routes.front().net.id;
     for (Route& route : plans[p].routes) {
       const int id = route.net.id;
-      if (trace) {
+      if (trace && augment) {
+        logger_->report(
+            "BR_ADD root={} round={} id={}", root, plans[p].trial, id);
+      } else if (trace) {
         logger_->report(
             "BR_PICK plan={} round={} id={}", p, plans[p].trial, id);
       }
@@ -540,6 +740,12 @@ void BonnRouteDRImpl::repairJointly()
       commitNet(net);
       setReservations(net, false);
     }
+  };
+  for (int p : selected.best) {
+    remove(p);
+  }
+  for (int p : selected.best) {
+    install(p, false);
   }
   logger_->report(
       "BR_JOINT roots={} width={} attempts={} paths={} branches={} retries={} "
@@ -569,6 +775,50 @@ void BonnRouteDRImpl::repairJointly()
       int(selected.truncated),
       w.settled - settled,
       omp_get_wtime() - start);
+  if (params_.joint_augment) {
+    const double begin = omp_get_wtime();
+    const int64_t before = w.settled;
+    const int initial_changes = changed;
+    const int initial_attempts = attempts;
+    int tried = 0;
+    int added = 0;
+    // Replay one rejected root at a time against the actual layout. Each
+    // new group has to reconnect *every* displaced route, even if it was
+    // already rerouted for another root. A failed group changes nothing.
+    for (size_t i = 0; i < roots.size(); ++i) {
+      if (nets_[roots[i]].routed) {
+        continue;
+      }
+      const auto& group = groups[i];
+      if (!group.empty()) {
+        residuals[i].seed = plans[group.front()].routes.front().net;
+      } else if (params_.joint_augment == 1) {
+        continue;
+      }
+      ++tried;
+      const size_t count = plans.size();
+      explore(i, true);
+      if (plans.size() > count) {
+        remove(group.back());
+        install(group.back(), true);
+        ++added;
+      }
+    }
+    logger_->report(
+        "BR_AUGMENT mode={} tried={} added={} changed={} attempts={} "
+        "settled={} seconds={:.3f}",
+        params_.joint_augment,
+        tried,
+        added,
+        changed - initial_changes,
+        attempts - initial_attempts,
+        w.settled - before,
+        omp_get_wtime() - begin);
+  }
+  w.effort_budget = 0;
+  w.effort_exceeded = false;
+  w.defer_history = defer;
+  w.max_ripup_level = old_level;
 }
 
 }  // namespace drt
