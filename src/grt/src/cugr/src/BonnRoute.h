@@ -79,6 +79,8 @@ struct BonnRouteParams
   // Randomized rounding seed and re-choose passes.
   unsigned seed = 1;
   int repair_passes = 8;
+  // Extra oracles only for nets crossing an overflowed edge after rounding.
+  int overflow_passes = 0;
   // Zero-overflow objective polish passes after repair_passes: switches nets
   // to lower-objective candidates already explored in resource sharing when
   // doing so does not increase overflow on any edge.
@@ -113,6 +115,8 @@ struct BonnRouteParams
   bool full_graph = false;
   // Run CUGR maze rip-up and reroute on nets still on overflowed edges.
   bool maze_cleanup = true;
+  // Require BonnRoute for all tree construction, including incremental calls.
+  bool native_only = false;
   // Sec. 2.2: the oracle's Dijkstra uses goal orientation (A*) with a
   // consistent lower bound: l1 distance times the cheapest edge and via
   // costs, and ALT bounds from `landmarks` landmarks [Goldberg and
@@ -400,6 +404,8 @@ class BonnRouteGlobal
     std::vector<int> edge_pins;
     std::vector<int64_t> pending;
     std::vector<int64_t> added;
+    // Project the parent chain onto a simple path and attach it to the tree.
+    void attachPath(int64_t node);
     uint32_t epoch = 0;
     int64_t pops = 0;
     int64_t settled = 0;
@@ -630,6 +636,16 @@ class BonnRouteGlobal
     __atomic_load(&weight_[r], &out, __ATOMIC_RELAXED);
     return out;
   }
+  // During marginal overflow repair the price array holds free capacity
+  // with this net removed. Via pads can consume far less than one track.
+  double demandCost(uint32_t resource, double use) const
+  {
+    const double value = price(resource);
+    return marginal_penalty_ > 0.0
+               ? marginal_penalty_ * std::max(0.0, use - value)
+               : value * use;
+  }
+  double marginal_penalty_ = 0.0;
   double objectiveWeight() const
   {
     double out;
@@ -644,6 +660,10 @@ class BonnRouteGlobal
   int insertCandidate(NetState& state, Candidate&& candidate);
   void resourceSharing();
   void roundAndRepair();
+  void repairOverflow(std::vector<double>& demand);
+  void exchangeOverflow(std::vector<double>& demand,
+                        Scratch& scratch,
+                        int passes);
   void commit();
 
   // Resource indexing over the CUGR wire edges.

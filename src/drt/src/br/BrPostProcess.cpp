@@ -2414,6 +2414,13 @@ void BonnRouteDRImpl::writeNets()
       const size_t first_fill = notch_fill_rects.size();
       fillNotches(nets_[id].net, id, notch_fill_rects, fill_index);
       for (size_t f = first_fill; f < notch_fill_rects.size(); f++) {
+        // The spatial index has no owner field. Publish a net's fills
+        // together so an earlier partial fill cannot block a wider one
+        // on the very same net. Other nets still see every fill.
+        if (params_.repair_markers) {
+          const auto& [layer, rect] = notch_fill_rects[f];
+          fill_index.insert(z_of_fr_[layer], rect);
+        }
         written_fills.emplace_back(id, f);
       }
     }
@@ -2547,7 +2554,14 @@ void BonnRouteDRImpl::fillNotches(
   }
   std::vector<frRect> pin_shapes;
   for (frInstTerm* it : net->getInstTerms()) {
-    it->getShapes(pin_shapes);
+    if (params_.repair_markers) {
+      // getShapes transforms every entry in its output vector.
+      std::vector<frRect> local;
+      it->getShapes(local);
+      pin_shapes.insert(pin_shapes.end(), local.begin(), local.end());
+    } else {
+      it->getShapes(pin_shapes);
+    }
   }
   for (frBTerm* bt : net->getBTerms()) {
     bt->getShapes(pin_shapes);
@@ -2652,7 +2666,9 @@ void BonnRouteDRImpl::fillNotches(
         net->addPatchWire(std::move(pwire));
         pieces.push_back({fill, true});
         fills.emplace_back(layer, fill);
-        fill_index.insert(z, fill);
+        if (!params_.repair_markers) {
+          fill_index.insert(z, fill);
+        }
         notch_fills_++;
       }
     }

@@ -38,7 +38,10 @@ class GRTreeNode : public GRPoint
     return children_;
   }
 
-  // A nonnegative pin_index makes the edge to `child` a pin link: the two
+  // A segment route preserves pin bridges but not the original pin index.
+  static constexpr int kUnindexedPin = -2;
+
+  // A nonnegative pin_index or kUnindexedPin makes the edge a pin link: the two
   // cells are connected by the existing metal of that pin (the zero-cost
   // clique K(V_p) of Gester et al., TODAES 2013, Sec. 2.1/2.2). A pin link
   // is a topological edge only; it carries no wire or via demand.
@@ -49,8 +52,8 @@ class GRTreeNode : public GRPoint
   }
 
   // True if the edge from this node's parent is a pin link.
-  bool isPinLink() const { return incoming_pin_ >= 0; }
-  // Pin index (GRNet numbering) of the incoming pin link, -1 otherwise.
+  bool isPinLink() const { return incoming_pin_ != -1; }
+  // GRNet pin index, kUnindexedPin for an adopted bridge, -1 for a real edge.
   int getLinkPin() const { return incoming_pin_; }
   // True if the edge from this node's parent belongs to the wire of an
   // antenna jumper. On the jumper's layer the pads of the via stacks at its

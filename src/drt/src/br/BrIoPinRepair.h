@@ -3,15 +3,24 @@
 
 #pragma once
 
+#include <list>
+#include <memory>
+
 namespace utl {
 class Logger;
 }
 
 namespace drt {
 class frDesign;
+class frMarker;
 struct RouterConfiguration;
 
 namespace br {
+
+int repairMarkers(frDesign* design,
+                  utl::Logger* logger,
+                  RouterConfiguration* cfg,
+                  const std::list<std::unique_ptr<frMarker>>& markers);
 
 // Add legal IO metal area patches after FlexDR has fixed the routing.
 // The drawn metal must meet area rules without the pin-purpose geometry.

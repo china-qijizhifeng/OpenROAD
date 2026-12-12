@@ -331,6 +331,8 @@ void CUGR::clear()
   incremental_candidates_.clear();
   overflow_baseline_.clear();
   incremental_routing_ = false;
+  has_adopted_routes_ = false;
+  bonnroute_cugr_capacity_.clear();
   full_slack_update_done_ = false;
   parasitics_dirty_nets_.clear();
   bonnroute_dual_state_.reset();
@@ -340,15 +342,18 @@ void CUGR::clear()
 
 void CUGR::init(const int min_routing_layer,
                 const int max_routing_layer,
-                const odb::PtrSet<odb::dbNet>& clock_nets)
+                const odb::PtrSet<odb::dbNet>& clock_nets,
+                const bool adopting_routes)
 {
   clear();
   StageClock clock;
   constants_.min_routing_layer = min_routing_layer - 1;
   constants_.gcell_scale
       = bonnroute_ && bonnroute_params_ ? bonnroute_params_->gcell_scale : 1;
+  // After DR, adopted wires supply actual demand and there is no full
+  // BonnRoute estimation pass to replace the grid's obstacle deductions.
   constants_.skip_obstacle_capacity
-      = bonnroute_
+      = bonnroute_ && !adopting_routes
         && (!bonnroute_params_
             || (bonnroute_params_->capacity_model == 1
                 && !bonnroute_params_->compare_cugr_capacity));
@@ -976,18 +981,7 @@ void CUGR::bonnRoute(std::vector<int>& net_indices)
           {space.net, space.tree, bonnroute::encodeExtraSpace(fine_edges)});
     }
   }
-  // Nets without a BonnRoute tree fall back to pattern routing.
-  for (GRNet* net : nets) {
-    if (net->getRoutingTree() != nullptr) {
-      continue;
-    }
-    PatternRoute pattern_route(
-        net, grid_graph_.get(), stt_builder_, constants_, logger_);
-    pattern_route.constructSteinerTree();
-    pattern_route.constructRoutingDAG();
-    pattern_route.run();
-    grid_graph_->addTreeUsage(net->getRoutingTree(), net->getNdrCosts());
-  }
+  completeBonnRoute(nets);
   debugNetTopology(CugrStage::patternRoute, 0);
 }
 
@@ -1027,10 +1021,22 @@ void CUGR::bonnRouteIncremental(std::vector<int>& net_indices)
   }
   BonnRouteGlobal router(grid_graph_.get(), nets, params, logger_);
   router.runIncremental(*bonnroute_dual_state_);
+  completeBonnRoute(nets);
+}
+
+void CUGR::completeBonnRoute(const std::vector<GRNet*>& nets)
+{
   // Nets without a BonnRoute tree fall back to pattern routing.
   for (GRNet* net : nets) {
     if (net->getRoutingTree() != nullptr) {
       continue;
+    }
+    if (bonnroute_params_->native_only) {
+      logger_->error(
+          GRT,
+          764,
+          "BonnRoute found no tree for {}. Pattern fallback disabled.",
+          net->getName());
     }
     PatternRoute pattern_route(
         net, grid_graph_.get(), stt_builder_, constants_, logger_);
@@ -1041,11 +1047,18 @@ void CUGR::bonnRouteIncremental(std::vector<int>& net_indices)
   }
 }
 
-std::vector<int> CUGR::relieveIncrementalOverflowBonnRoute()
+std::vector<int> CUGR::relieveIncrementalOverflowBonnRoute(
+    const bool pin_access_updated)
 {
   const std::vector<int> rerouted = incremental_candidates_;
   std::vector<EdgeId> congested_edges = findCongestedEdges(rerouted);
-  if (congested_edges.empty() || totalOverflow() == 0) {
+  // totalOverflow() rounds each layer to whole tracks. A via pad alone
+  // can exceed the remaining headroom by a fraction of a track.
+  // During timing trials the resizer routes from provisional pin centers.
+  // Avoid moving clean neighbors for fractional demand at those locations.
+  const bool weighted
+      = pin_access_updated && bonnroute_params_->overflow_passes > 0;
+  if (congested_edges.empty() || (!weighted && totalOverflow() == 0)) {
     return {};
   }
   std::vector<char> is_candidate(gr_nets_.size(), 0);
@@ -1091,10 +1104,27 @@ std::vector<int> CUGR::relieveIncrementalOverflowBonnRoute()
     for (const int index : relief_batch) {
       saved.emplace_back(index, gr_nets_[index]->saveRoute());
     }
+    // Include the neighbors' original excess. On rejection restore their
+    // prices as well as the routing trees and selected access points.
+    std::vector<double> saved_prices;
+    if (weighted) {
+      congested_edges = findCongestedEdges(incremental_candidates_);
+      saved_prices = bonnroute_dual_state_->log_price;
+    }
     const double before = sumAddedOverflow(congested_edges);
     bonnRouteIncremental(relief_batch);
+    // A reroute can leave excess on an old edge or move it to a new one.
+    // Charge both, even if the new edge only touches a relief neighbor.
+    if (weighted) {
+      const auto next = findCongestedEdges(incremental_candidates_);
+      congested_edges.insert(congested_edges.end(), next.begin(), next.end());
+      utl::sort_and_unique(congested_edges);
+    }
     const double after = sumAddedOverflow(congested_edges);
     if (before - after <= kReliefTolerance) {
+      if (weighted) {
+        bonnroute_dual_state_->log_price.swap(saved_prices);
+      }
       for (const int index : relief_batch) {
         if (gr_nets_[index]->getRoutingTree()) {
           grid_graph_->removeTreeUsage(*gr_nets_[index]);
@@ -1108,7 +1138,8 @@ std::vector<int> CUGR::relieveIncrementalOverflowBonnRoute()
       }
       break;
     }
-    congested_edges = findCongestedEdges(rerouted);
+    congested_edges
+        = findCongestedEdges(weighted ? incremental_candidates_ : rerouted);
   }
   std::vector<int> moved;
   for (const auto& [index, tree] : added_trees) {
@@ -1369,7 +1400,7 @@ double CUGR::mazeRoute(std::vector<int>& net_indices,
   return overflow_change;
 }
 
-std::vector<odb::dbNet*> CUGR::route(bool incremental)
+std::vector<odb::dbNet*> CUGR::route(bool incremental, bool pin_access_updated)
 {
   // The incremental scope comes exclusively from nets_to_route_; without it
   // the fallback below would treat the whole design as dirty.
@@ -1415,10 +1446,22 @@ std::vector<odb::dbNet*> CUGR::route(bool incremental)
   }
 
   const bool use_bonnroute = bonnroute_ && !incremental;
+  const bool native_only
+      = bonnroute_ && bonnroute_params_ && bonnroute_params_->native_only;
+  // Rebuilding from detailed wires discards the full-route dual. Native
+  // ECOs can still start from the live utilization of the adopted grid.
   const bool use_bonnroute_incr
-      = bonnroute_ && incremental && bonnroute_dual_state_
-        && bonnroute_dual_state_->valid
+      = bonnroute_ && incremental
+        && ((bonnroute_dual_state_ && bonnroute_dual_state_->valid)
+            || (native_only && has_adopted_routes_))
         && (!bonnroute_params_ || bonnroute_params_->incremental_bonnroute);
+  if (native_only && incremental && !use_bonnroute_incr) {
+    logger_->error(GRT,
+                   763,
+                   "Native BonnRoute incremental routing requires a previous "
+                   "BonnRoute solution or adopted routes, and "
+                   "incremental_bonnroute enabled.");
+  }
   StageClock clock;
   double bonnroute_time = 0.0;
   double congested_time = 0.0;
@@ -1437,7 +1480,8 @@ std::vector<odb::dbNet*> CUGR::route(bool incremental)
   } else if (use_bonnroute_incr) {
     bonnRouteIncremental(net_indices);
     bonnroute_time = clock.lap();
-    bonnroute_moved_indices = relieveIncrementalOverflowBonnRoute();
+    bonnroute_moved_indices
+        = relieveIncrementalOverflowBonnRoute(pin_access_updated);
     updateCongestedNets(net_indices);
     congested_time += clock.lap();
     congested_after_bonnroute = net_indices.size();
@@ -1460,9 +1504,10 @@ std::vector<odb::dbNet*> CUGR::route(bool incremental)
   debugPass("stage 3");
   // maze_cleanup=0 keeps the BonnRoute result exactly: no CUGR maze stage
   // and no iterative rip-up and reroute.
-  const bool cugr_cleanup = (!use_bonnroute && !use_bonnroute_incr)
-                            || !bonnroute_params_
-                            || bonnroute_params_->maze_cleanup;
+  const bool cugr_cleanup
+      = !native_only
+        && ((!use_bonnroute && !use_bonnroute_incr) || !bonnroute_params_
+            || bonnroute_params_->maze_cleanup);
   if (cugr_cleanup) {
     if (verbose_ && !net_indices.empty()) {
       logger_->report("Stage 4: Maze routing on sparsified graph.");
@@ -1519,6 +1564,28 @@ std::vector<odb::dbNet*> CUGR::route(bool incremental)
   }
 
   if (incremental) {
+    if (use_bonnroute_incr && logger_->debugCheck(GRT, "rrr", 1)) {
+      double initial = 0.0;
+      for (const auto& [edge, overflow] : overflow_baseline_) {
+        initial += overflow;
+      }
+      double total = 0.0;
+      double added = 0.0;
+      for (const auto& [edge, overflow] : grid_graph_->overflowedEdges()) {
+        total += overflow;
+        added += std::max(0.0, addedOverflow(edge));
+      }
+      debugPrint(logger_,
+                 GRT,
+                 "rrr",
+                 1,
+                 "BonnRoute incremental overflow: baseline {:.6f}, current "
+                 "{:.6f}, added {:.6f}, moved {} neighbors.",
+                 initial,
+                 total,
+                 added,
+                 moved.size());
+    }
     incremental_routing_ = false;
     incremental_candidates_.clear();
     verifyDemandConsistency("incremental");
@@ -3300,6 +3367,7 @@ std::shared_ptr<GRTreeNode> CUGR::buildTreeFromRoute(const GRoute& route) const
   // Collect gcell nodes and unit edges (deduplicated) from the segments.
   std::map<uint64_t, GRPoint> nodes;
   std::map<uint64_t, std::set<uint64_t>> adjacency;
+  std::map<uint64_t, std::set<uint64_t>> bridges;
   const auto addNode = [&](const GRPoint& point) {
     const uint64_t key = grid_graph_->hashCell(point);
     nodes.emplace(key, point);
@@ -3308,12 +3376,14 @@ std::shared_ptr<GRTreeNode> CUGR::buildTreeFromRoute(const GRoute& route) const
   // Unit edges of antenna jumper wires, (lower key, higher key).
   std::set<std::pair<uint64_t, uint64_t>> jumper_edges;
   const auto addEdge
-      = [&](const GRPoint& from, const GRPoint& to, const bool jumper = false) {
+      = [&](const GRPoint& from, const GRPoint& to, const GSegment& segment) {
           const uint64_t from_key = addNode(from);
           const uint64_t to_key = addNode(to);
-          adjacency[from_key].insert(to_key);
-          adjacency[to_key].insert(from_key);
-          if (jumper) {
+          auto& edges = segment.is_pin_bridge ? bridges : adjacency;
+          edges[from_key].insert(to_key);
+          edges[to_key].insert(from_key);
+          if (!segment.isVia() && segment.isJumper()
+              && !segment.is_pin_bridge) {
             jumper_edges.emplace(std::min(from_key, to_key),
                                  std::max(from_key, to_key));
           }
@@ -3342,7 +3412,7 @@ std::shared_ptr<GRTreeNode> CUGR::buildTreeFromRoute(const GRoute& route) const
       const auto [low_layer, high_layer] = std::minmax(init_layer, final_layer);
       addNode(GRPoint(low_layer, x, y));
       for (int layer = low_layer; layer < high_layer; layer++) {
-        addEdge(GRPoint(layer, x, y), GRPoint(layer + 1, x, y));
+        addEdge(GRPoint(layer, x, y), GRPoint(layer + 1, x, y), segment);
       }
     } else {
       if (init_layer != final_layer) {
@@ -3358,20 +3428,21 @@ std::shared_ptr<GRTreeNode> CUGR::buildTreeFromRoute(const GRoute& route) const
       // edges along the crossed axis (commitTree deposits their demand on
       // the flanking edges) instead of rejecting the whole tree.
       const int axis = cells[0].low() != cells[0].high() ? 0 : 1;
-      const bool jumper = segment.isJumper();
       if (axis == 0) {
         const int y = cells[1].low();
         addNode(GRPoint(init_layer, cells[0].low(), y));
         for (int x = cells[0].low(); x < cells[0].high(); x++) {
-          addEdge(
-              GRPoint(init_layer, x, y), GRPoint(init_layer, x + 1, y), jumper);
+          addEdge(GRPoint(init_layer, x, y),
+                  GRPoint(init_layer, x + 1, y),
+                  segment);
         }
       } else {
         const int x = cells[0].low();
         addNode(GRPoint(init_layer, x, cells[1].low()));
         for (int y = cells[1].low(); y < cells[1].high(); y++) {
-          addEdge(
-              GRPoint(init_layer, x, y), GRPoint(init_layer, x, y + 1), jumper);
+          addEdge(GRPoint(init_layer, x, y),
+                  GRPoint(init_layer, x, y + 1),
+                  segment);
         }
       }
     }
@@ -3381,16 +3452,35 @@ std::shared_ptr<GRTreeNode> CUGR::buildTreeFromRoute(const GRoute& route) const
     return nullptr;
   }
 
-  // BFS spanning tree; the restored geometry must be connected.
+  // Exhaust each physical component before following an exported pin
+  // bridge. A bridge is connectivity through existing pin metal; it must
+  // neither displace a coincident wire or via nor add routing demand.
   std::map<uint64_t, std::shared_ptr<GRTreeNode>> built;
   std::queue<uint64_t> queue;
+  std::queue<std::pair<uint64_t, uint64_t>> pending;
   const uint64_t root_key = nodes.begin()->first;
   auto root = std::make_shared<GRTreeNode>(nodes.begin()->second);
   built[root_key] = root;
   queue.push(root_key);
-  while (!queue.empty()) {
+  while (!queue.empty() || !pending.empty()) {
+    if (queue.empty()) {
+      const auto [from, to] = pending.front();
+      pending.pop();
+      if (!built.contains(to)) {
+        auto node = std::make_shared<GRTreeNode>(nodes.at(to));
+        built.at(from)->addChild(node, GRTreeNode::kUnindexedPin);
+        built.emplace(to, std::move(node));
+        queue.push(to);
+      }
+      continue;
+    }
     const uint64_t key = queue.front();
     queue.pop();
+    if (const auto it = bridges.find(key); it != bridges.end()) {
+      for (const uint64_t to : it->second) {
+        pending.emplace(key, to);
+      }
+    }
     for (const uint64_t neighbor_key : adjacency[key]) {
       if (built.contains(neighbor_key)) {
         continue;
@@ -3620,6 +3710,7 @@ void CUGR::adoptInitialRoutes(const std::vector<odb::dbNet*>& nets,
       failed++;
     }
   }
+  has_adopted_routes_ = from_wires > 0 || from_guides > 0;
 }
 
 void CUGR::removeNet(odb::dbNet* db_net)

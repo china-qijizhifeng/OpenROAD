@@ -39,6 +39,7 @@ proc route_and_check_budget { expected } {
 
 route_and_check_budget 1
 
+set_bonnroute_dr_param native_closure 1
 foreach resident {1 0} {
   set_bonnroute_dr_param incremental_resident $resident
   set net [[ord::get_db_block] findNet net_M2]

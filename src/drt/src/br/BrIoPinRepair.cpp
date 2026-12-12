@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <set>
 #include <utility>
@@ -14,6 +15,7 @@
 #include "br/BrIoPinArea.h"
 #include "db/obj/frBTerm.h"
 #include "db/obj/frBlock.h"
+#include "db/obj/frMarker.h"
 #include "db/obj/frNet.h"
 #include "db/obj/frShape.h"
 #include "db/obj/frVia.h"
@@ -128,7 +130,274 @@ LayerMetal layerMetal(const frNet* net, const frLayerNum layer)
   return result;
 }
 
+std::set<MarkerId> localMarkers(frDesign* design,
+                                utl::Logger* logger,
+                                RouterConfiguration* cfg,
+                                const odb::Rect& box)
+{
+  odb::Rect drc, ext;
+  box.bloat(cfg->DRCSAFEDIST, drc);
+  box.bloat(cfg->MTSAFEDIST, ext);
+  FlexGCWorker checker(design->getTech(), logger, cfg);
+  checker.setDrcBox(drc);
+  checker.setExtBox(ext);
+  checker.init(design);
+  checker.main();
+  std::set<MarkerId> ids;
+  for (const auto& m : checker.getMarkers()) {
+    if (m->getBBox().intersects(drc)) {
+      ids.insert(
+          {m->getBBox(), m->getLayerNum(), m->getConstraint(), m->getSrcs()});
+    }
+  }
+  return ids;
+}
+
+// Check a substitution on the actual routing and restore it unless it
+// removes the requested marker without creating any new local markers.
+bool tryVia(frDesign* design,
+            utl::Logger* logger,
+            RouterConfiguration* cfg,
+            frVia* via,
+            const frViaDef* alt,
+            const MarkerId& target)
+{
+  const auto* old = via->getViaDef();
+  const frVia replacement(alt, via->getOrigin());
+  odb::Rect box = via->getBBox();
+  box.merge(replacement.getBBox());
+  box.merge(target.box);
+  auto replace = [&](const frViaDef* def) {
+    design->getRegionQuery()->removeDRObj(via);
+    via->setViaDef(def);
+    design->getRegionQuery()->addDRObj(via);
+  };
+  const auto before = localMarkers(design, logger, cfg, box);
+  if (!before.contains(target)) {
+    return false;
+  }
+  replace(alt);
+  const auto after = localMarkers(design, logger, cfg, box);
+  if (!after.contains(target)
+      && std::ranges::includes(before, after, std::less<>{})) {
+    return true;
+  }
+  replace(old);
+  return false;
+}
+
+// Only bridge an existing gap or extend metal on an existing
+// connection. Commit candidates only after checking the exact polygon.
+bool tryFill(frDesign* design,
+             utl::Logger* logger,
+             RouterConfiguration* cfg,
+             frNet* net,
+             const MarkerId& target)
+{
+  const auto layer = target.lNum;
+  auto* tech_layer = design->getTech()->getLayer(layer);
+  frCoord width = tech_layer->getWidth();
+  if (net->hasNDR() && layer >= 2) {
+    width = std::max(width, net->getNondefaultRule()->getWidth(layer / 2 - 1));
+  }
+  const frCoord grid
+      = std::max<frCoord>(1, design->getTech()->getManufacturingGrid());
+  const auto& box = target.box;
+  if (width <= 0 || box.maxDXDY() > 6 * width) {
+    return false;
+  }
+  const auto metal = layerMetal(net, layer);
+  if (metal.anchors.empty()) {
+    return false;
+  }
+  const auto center = box.center();
+  const auto anchor
+      = *std::ranges::min_element(metal.anchors, {}, [&](const odb::Point& p) {
+          return odb::Point::manhattanDistance(p, center);
+        });
+  if (odb::Point::manhattanDistance(anchor, center) > 4 * width) {
+    return false;
+  }
+  const auto type = target.con->typeId();
+  std::vector<odb::Rect> candidates;
+  if (type == frConstraintTypeEnum::frcNonSufficientMetalConstraint) {
+    odb::Rect pad;
+    odb::Rect(anchor, anchor).bloat(width / 2, pad);
+    candidates.push_back(pad);
+  } else if (type == frConstraintTypeEnum::frcAreaConstraint) {
+    auto* area = tech_layer->getAreaConstraint();
+    if (!area || area->getMinArea() <= 0) {
+      return false;
+    }
+    // Try both one-sided extensions as well as a centred one. In a via
+    // stack the nearest foreign wire often blocks only one side.
+    const int64_t count = (area->getMinArea() + int64_t{width} * grid - 1)
+                          / (int64_t{width} * grid);
+    const frCoord length = std::max<frCoord>(width, count * grid);
+    const frCoord half = width / 2;
+    // Between two close neighbors the legal extension can be asymmetric
+    // without fitting entirely on either side of the vias.
+    const frCoord quarter = (length - width) / (4 * grid) * grid;
+    for (bool horizontal :
+         {tech_layer->isHorizontal(), !tech_layer->isHorizontal()}) {
+      for (frCoord back : {length / (2 * grid) * grid,
+                           half,
+                           length - half,
+                           half + quarter,
+                           length - half - quarter}) {
+        const frCoord front = length - back;
+        const odb::Rect candidate(anchor.x() - (horizontal ? back : half),
+                                  anchor.y() - (horizontal ? half : back),
+                                  anchor.x() + (horizontal ? front : half),
+                                  anchor.y() + (horizontal ? half : front));
+        if (std::ranges::find(candidates, candidate) == candidates.end()) {
+          candidates.push_back(candidate);
+        }
+      }
+    }
+  } else {
+    // Prefer the actual gap. A narrow overlap may require extending
+    // the fill into one of the two touching pieces.
+    candidates.push_back(box);
+    const int dx = std::max(0, width - box.dx());
+    const int dy = std::max(0, width - box.dy());
+    for (int sx : {0, dx}) {
+      for (int sy : {0, dy}) {
+        odb::Rect extra(box.xMin() - sx,
+                        box.yMin() - sy,
+                        box.xMax() + dx - sx,
+                        box.yMax() + dy - sy);
+        if (std::ranges::find(candidates, extra) == candidates.end()) {
+          candidates.push_back(extra);
+        }
+      }
+    }
+  }
+  for (const auto& rect : candidates) {
+    if (rect.minDXDY() <= 0
+        || !design->getTopBlock()->getDieBox().contains(rect)
+        || rect.xMin() % grid || rect.xMax() % grid || rect.yMin() % grid
+        || rect.yMax() % grid) {
+      continue;
+    }
+    auto patch = std::make_unique<frPatchWire>();
+    patch->setLayerNum(layer);
+    patch->setOrigin(anchor);
+    odb::Rect offset = rect;
+    offset.moveDelta(-anchor.x(), -anchor.y());
+    patch->setOffsetBox(offset);
+    odb::Rect region = rect;
+    region.merge(box);
+    const auto before = localMarkers(design, logger, cfg, region);
+    if (!before.contains(target)) {
+      return false;
+    }
+    auto* obj = patch.get();
+    net->addPatchWire(std::move(patch));
+    design->getRegionQuery()->addDRObj(obj);
+    const auto after = localMarkers(design, logger, cfg, region);
+    if (!after.contains(target)
+        && std::ranges::includes(before, after, std::less<>{})) {
+      return true;
+    }
+    design->getRegionQuery()->removeDRObj(obj);
+    net->removePatchWire(obj);
+  }
+  return false;
+}
+
 }  // namespace
+
+int repairMarkers(frDesign* design,
+                  utl::Logger* logger,
+                  RouterConfiguration* cfg,
+                  const std::list<std::unique_ptr<frMarker>>& markers)
+{
+  int fills = 0;
+  int swaps = 0;
+  int attempts = 0;
+  for (const auto& marker : markers) {
+    const MarkerId target{marker->getBBox(),
+                          marker->getLayerNum(),
+                          marker->getConstraint(),
+                          marker->getSrcs()};
+    const auto type = target.con->typeId();
+    using C = frConstraintTypeEnum;
+    const bool spacing = type == C::frcSpacingConstraint
+                         || type == C::frcSpacingTablePrlConstraint
+                         || type == C::frcSpacingTableTwConstraint;
+    const bool cut = type == C::frcCutSpacingConstraint;
+    const bool metal = type == C::frcNonSufficientMetalConstraint
+                       || type == C::frcAreaConstraint;
+    if ((!spacing && !cut && !metal) || ++attempts > 512) {
+      continue;
+    }
+    for (auto* src : target.srcs) {
+      if (src->typeId() != frcNet) {
+        continue;
+      }
+      auto* net = static_cast<frNet*>(src);
+      if (net->isSpecial() || net->isFixed() || net->isFake()
+          || (net->hasNDR() && type != C::frcAreaConstraint)
+          || !net->hasInitialRouting()) {
+        continue;
+      }
+      if ((metal || spacing) && target.srcs.size() == 1
+          && tryFill(design, logger, cfg, net, target)) {
+        net->setModified(true);
+        ++fills;
+        break;
+      }
+      if (!cut && !(spacing && target.srcs.size() == 2)) {
+        continue;
+      }
+      bool repaired = false;
+      for (auto& via : net->getVias()) {
+        const auto* old = via->getViaDef();
+        if ((cut
+             && (!old->isMultiCut() || old->getCutLayerNum() != target.lNum))
+            || (!cut && old->getLayer1Num() != target.lNum
+                && old->getLayer2Num() != target.lNum)
+            || !via->getBBox().intersects(target.box)) {
+          continue;
+        }
+        const auto* layer = design->getTech()->getLayer(old->getCutLayerNum());
+        for (const auto* alt : layer->getViaDefs()) {
+          if (alt == old || alt->isMultiCut()
+              || alt->getLayer1Num() != old->getLayer1Num()
+              || alt->getLayer2Num() != old->getLayer2Num()
+              || alt->getLayer1Figs().size() != 1
+              || alt->getLayer2Figs().size() != 1
+              || alt->getCutFigs().size() != 1
+              || alt->getCutLayerNum() != old->getCutLayerNum()
+              || !alt->getCutShapeBox().overlaps(odb::Point(0, 0))
+              || !alt->getLayer1ShapeBox().overlaps(odb::Point(0, 0))
+              || !alt->getLayer2ShapeBox().overlaps(odb::Point(0, 0))) {
+            continue;
+          }
+          if (tryVia(design, logger, cfg, via.get(), alt, target)) {
+            net->setModified(true);
+            ++swaps;
+            repaired = true;
+            break;
+          }
+        }
+        if (repaired) {
+          break;
+        }
+      }
+      if (repaired) {
+        break;
+      }
+    }
+  }
+  logger->report(
+      "BonnRoute marker repair: {} markers, {} patches, {} via substitutions.",
+      markers.size(),
+      fills,
+      swaps);
+  return fills + swaps;
+}
 
 void repairIoPinArea(frDesign* design,
                      utl::Logger* logger,

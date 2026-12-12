@@ -1965,6 +1965,9 @@ void BonnRouteDRImpl::routeIncremental(std::vector<odb::Rect>& regions)
   // FlexDR costs a track assignment and a FlexDR routing pass instead.
   if ((params_.ripup || params_.incremental_ripup) && !failed.empty()) {
     routeRipupQueue(failed);
+    if (params_.conflict_passes > 0) {
+      repairConflicts(failed);
+    }
   }
   const double route_s = timer.elapsed() - sync_s - access_s;
 

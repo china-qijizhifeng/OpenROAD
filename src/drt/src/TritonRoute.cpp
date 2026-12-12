@@ -8,7 +8,6 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
-#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -70,6 +69,7 @@
 #include "utl/ScopedTemporaryFile.h"
 #include "utl/ServiceRegistry.h"
 #include "utl/env.h"
+#include "utl/exception.h"
 #include "utl/timer.h"
 
 using odb::dbTechLayerType;
@@ -918,7 +918,7 @@ void TritonRoute::prepareBonnRouteFallbacks(std::vector<odb::Rect>& regions)
   }
 }
 
-void TritonRoute::dr(const bool dr_obj_initialized)
+bool TritonRoute::dr(const bool dr_obj_initialized)
 {
   num_drvs_ = -1;
   dr_ = std::make_unique<FlexDR>(
@@ -959,9 +959,96 @@ void TritonRoute::dr(const bool dr_obj_initialized)
   }
   if (router_cfg_->SINGLE_STEP_DR) {
     dr_->init();
-  } else {
-    dr_->main();
+    return false;
   }
+
+  bool prepared = false;
+  if (bonnroute_ && !distributed_ && bonnroute_params_
+      && bonnroute_params_->native_closure != 0) {
+    auto* block = getDesign()->getTopBlock();
+    const int missing
+        = std::ranges::count_if(block->getNets(), [](const auto& net) {
+            return !net->isSpecial() && !net->isFake() && !net->isFixed()
+                   && net->getType() != odb::dbSigType::POWER
+                   && net->getType() != odb::dbSigType::GROUND
+                   && net->getInstTerms().size() + net->getBTerms().size() >= 2
+                   && !net->hasInitialRouting();
+          });
+    const bool max_spacing = getDesign()->getTech()->hasMaxSpacingConstraints();
+    int violations = block->getNumMarkers();
+    if (missing == 0 && !max_spacing && violations == 0) {
+      // Use the same connectivity normalization as iteration zero, then
+      // check the resulting geometry, including unchanged ECO regions.
+      dr_->init();
+      if (bonnroute_cleanup_) {
+        // Existing wires are not proof of connectivity after a pin ECO.
+        // The checker only visits nets marked as modified.
+        for (const auto& net : block->getNets()) {
+          if (net->hasInitialRouting() && !net->isFixed() && !net->isSpecial()
+              && !net->isFake()
+              && net->getInstTerms().size() + net->getBTerms().size() >= 2) {
+            net->setModified(true);
+          }
+        }
+      }
+      dr_->normalizeInitialRouting();
+      prepared = true;
+      if (bonnroute_params_->io_pin_area) {
+        br::repairIoPinArea(getDesign(), logger_, router_cfg_.get());
+      }
+      frList<std::unique_ptr<frMarker>> markers;
+      getDRCMarkers(markers, block->getBBox());
+      // Pruning a redundant via can leave a notch fill short of the wire
+      // that survives on its layer. Repair against the normalized metal
+      // once, then require the same full-chip check on the final geometry.
+      if (!markers.empty() && bonnroute_params_->repair_markers
+          && !bonnroute_cleanup_
+          && br::repairMarkers(getDesign(), logger_, router_cfg_.get(), markers)
+                 > 0) {
+        dr_->normalizeInitialRouting();
+        markers.clear();
+        getDRCMarkers(markers, block->getBBox());
+      }
+      violations = markers.size();
+      if (violations != 0 && bonnroute_params_->native_closure == 2
+          && !router_cfg_->DRC_RPT_FILE.empty()) {
+        reportDRC(router_cfg_->DRC_RPT_FILE, markers, "DRC");
+      }
+      if (violations == 0) {
+        logger_->report(
+            "BonnRoute native closure: connected, zero DRC markers; "
+            "skipping FlexDR search.");
+        dr_->end(true);
+        if (!router_cfg_->GUIDE_REPORT_FILE.empty()) {
+          dr_->reportGuideCoverage();
+        }
+        return true;
+      }
+    }
+    if (bonnroute_params_->native_closure == 2) {
+      logger_->error(
+          DRT,
+          9171,
+          "Strict BonnRoute closure failed: {} unrouted nets, {} known "
+          "markers, MAXSPACING={}. FlexDR search disabled.",
+          missing,
+          violations,
+          max_spacing);
+    }
+    // Full-chip normalization and IO patches can change geometry outside
+    // the original ECO boxes. Cover those markers in iteration zero too.
+    if (prepared) {
+      incremental_changed_regions_.reset();
+    }
+    logger_->report(
+        "BonnRoute fallback to FlexDR: {} unrouted nets, {} known "
+        "markers, MAXSPACING={}.",
+        missing,
+        violations,
+        max_spacing);
+  }
+  dr_->main(prepared);
+  return false;
 }
 
 void TritonRoute::stepDR(int size,
@@ -988,13 +1075,13 @@ void TritonRoute::stepDR(int size,
   dr_->incIter();
   num_drvs_ = design_->getTopBlock()->getNumMarkers();
 }
-void TritonRoute::endFR()
+void TritonRoute::endFR(const bool native_closed)
 {
   if (router_cfg_->SINGLE_STEP_DR) {
     dr_->end(/* done */ true);
   }
   dr_.reset();
-  if (bonnroute_ && !distributed_ && bonnroute_params_
+  if (!native_closed && bonnroute_ && !distributed_ && bonnroute_params_
       && bonnroute_params_->io_pin_area) {
     br::repairIoPinArea(getDesign(), logger_, router_cfg_.get());
     if (!router_cfg_->DRC_RPT_FILE.empty()) {
@@ -1264,11 +1351,24 @@ bool TritonRoute::setBonnRouteParam(const char* name, const double value)
   if (!bonnroute_params_) {
     bonnroute_params_ = std::make_unique<BonnRouteDRParams>();
   }
-  return bonnroute_params_->set(name, value);
+  const auto previous = *bonnroute_params_;
+  const bool known = bonnroute_params_->set(name, value);
+  if (bonnroute_dr_ && previous != *bonnroute_params_) {
+    // The resident routing space owns its own copy of the parameters.
+    bonnroute_dr_.reset();
+  }
+  return known;
 }
 
 int TritonRoute::main()
 {
+  if (bonnroute_ && bonnroute_params_ && bonnroute_params_->native_closure == 2
+      && (distributed_ || router_cfg_->SINGLE_STEP_DR)) {
+    logger_->error(
+        DRT,
+        9170,
+        "Strict BonnRoute closure requires local, non-step routing.");
+  }
   utl::Timer timer;
   // Just to verify that OMP support is compiled in correctly.
   omp_set_num_threads(2);
@@ -1306,6 +1406,23 @@ int TritonRoute::main()
       });
     } else {
       asio::post(*dist_pool_, boost::bind(&TritonRoute::sendDesignDist, this));
+    }
+  }
+  // updateDesign refreshes wires and terminals, but existing nets retain
+  // their original NDR. A native ECO must not certify stale wire rules.
+  if (bonnroute_ && bonnroute_params_ && bonnroute_params_->native_closure
+      && !distributed_ && getDesign()->getTopBlock() && db_ && db_->getChip()
+      && db_->getChip()->getBlock()) {
+    for (auto* net : db_->getChip()->getBlock()->getNets()) {
+      auto* old = getDesign()->getTopBlock()->findNet(net->getName());
+      auto* rule = net->getNonDefaultRule();
+      auto* current
+          = rule ? getDesign()->getTech()->getNondefaultRule(rule->getName())
+                 : nullptr;
+      if ((rule && !current) || (old && old->getNondefaultRule() != current)) {
+        clearDesign();
+        break;
+      }
     }
   }
   // Pin access recomputes access points everywhere, so region tracking
@@ -1515,11 +1632,20 @@ int TritonRoute::main()
     asio::post(*dist_pool_,
                [this] { sendDesignUpdates("", router_cfg_->MAX_THREADS); });
   }
-  dr(dr_obj_initialized);
+  if (run_bonnroute && bonnroute_params_->repair_markers && !has_routing) {
+    if (!dr_obj_initialized) {
+      getDesign()->getRegionQuery()->initDRObj();
+      dr_obj_initialized = true;
+    }
+    frList<std::unique_ptr<frMarker>> markers;
+    getDRCMarkers(markers, getDesign()->getTopBlock()->getBBox());
+    br::repairMarkers(getDesign(), logger_, router_cfg_.get(), markers);
+  }
+  const bool native_closed = dr(dr_obj_initialized);
   incremental_changed_regions_.reset();
   bonnroute_cleanup_ = false;
   if (!router_cfg_->SINGLE_STEP_DR) {
-    endFR();
+    endFR(native_closed);
     if (!distributed_) {
       startChangeTracking();
     }
@@ -1662,7 +1788,13 @@ void TritonRoute::fixMaxSpacing(int num_threads)
 void TritonRoute::getDRCMarkers(frList<std::unique_ptr<frMarker>>& markers,
                                 const odb::Rect& requiredDrcBox)
 {
-  std::vector<std::vector<std::unique_ptr<FlexGCWorker>>> workersBatches(1);
+  struct Window
+  {
+    odb::Rect drc;
+    odb::Rect ext;
+    std::vector<std::unique_ptr<frMarker>> markers;
+  };
+  std::vector<Window> windows;
   auto size = 7;
   auto offset = 0;
   auto gCellPatterns = design_->getTopBlock()->getGCellPatterns();
@@ -1687,47 +1819,47 @@ void TritonRoute::getDRCMarkers(frList<std::unique_ptr<frMarker>>& markers,
       if (!drcBox.intersects(requiredDrcBox)) {
         continue;
       }
-      auto gcWorker = std::make_unique<FlexGCWorker>(
-          design_->getTech(), logger_, router_cfg_.get());
-      gcWorker->setDrcBox(drcBox);
-      gcWorker->setExtBox(extBox);
-      if (workersBatches.back().size() >= router_cfg_->BATCHSIZE) {
-        workersBatches.emplace_back();
-      }
-      workersBatches.back().push_back(std::move(gcWorker));
+      windows.push_back({drcBox, extBox, {}});
     }
   }
-  std::map<MarkerId, frMarker*> mapMarkers;
+  // Keep the (usually empty) marker lists, not the polygon databases
+  // of an entire batch. Only one geometry worker per thread stays live.
+  utl::ThreadException exception;
   omp_set_num_threads(router_cfg_->MAX_THREADS);
-  for (auto& workers : workersBatches) {
 #pragma omp parallel for schedule(dynamic)
-    for (int i = 0; i < workers.size(); i++) {  // NOLINT
-      workers[i]->init(design_.get());
-      workers[i]->main();
+  for (int i = 0; i < static_cast<int>(windows.size()); ++i) {
+    try {
+      auto& window = windows[i];
+      FlexGCWorker worker(design_->getTech(), logger_, router_cfg_.get());
+      worker.setDrcBox(window.drc);
+      worker.setExtBox(window.ext);
+      worker.init(design_.get());
+      worker.main();
+      for (const auto& marker : worker.getMarkers()) {
+        const auto box = marker->getBBox();
+        // A worker may not see all shapes at the edge of its context.
+        // Match FlexDRWorker::endAddMarkers: trust only its DRC box.
+        if (box.intersects(requiredDrcBox) && box.intersects(window.drc)) {
+          window.markers.push_back(std::make_unique<frMarker>(*marker));
+        }
+      }
+    } catch (...) {
+      exception.capture();
     }
-    for (const auto& worker : workers) {
-      for (auto& marker : worker->getMarkers()) {
-        odb::Rect bbox = marker->getBBox();
-        // The extended box only supplies context. Near its edge a worker
-        // can see a via and a wire but miss the patch joining their metal.
-        // Match FlexDRWorker::endAddMarkers: trust the worker responsible
-        // for the marker, which sees the surrounding shapes as well.
-        if (!bbox.intersects(requiredDrcBox)
-            || !bbox.intersects(worker->getDrcBox())) {
-          continue;
-        }
-        auto layerNum = marker->getLayerNum();
-        auto con = marker->getConstraint();
-        if (mapMarkers.find({bbox, layerNum, con, marker->getSrcs()})
-            != mapMarkers.end()) {
-          continue;
-        }
-        markers.push_back(std::make_unique<frMarker>(*marker));
-        mapMarkers[{bbox, layerNum, con, marker->getSrcs()}]
-            = markers.back().get();
+  }
+  exception.rethrow();
+  // Preserve the original window order, independent of the OMP schedule.
+  std::set<MarkerId> seen;
+  for (auto& window : windows) {
+    for (auto& marker : window.markers) {
+      if (seen.insert({marker->getBBox(),
+                       marker->getLayerNum(),
+                       marker->getConstraint(),
+                       marker->getSrcs()})
+              .second) {
+        markers.push_back(std::move(marker));
       }
     }
-    workers.clear();
   }
 }
 

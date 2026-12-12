@@ -501,7 +501,7 @@ bool BonnRouteDRImpl::ripupSequence(const int id,
       return true;
     }
   }
-  if (depth >= params_.ripup_depth) {
+  if (depth >= params_.ripup_depth + std::min(2, worker.conflict_pass)) {
     state.outcome = kRipupDepth;
     state.outcome_depth = depth;
     return false;
@@ -528,7 +528,15 @@ bool BonnRouteDRImpl::ripupSequence(const int id,
   std::vector<int> victims;
   collectVictims(net, victims);
   for (const int victim : victims) {
-    if (nets_[victim].ripups >= params_.max_ripups) {
+    if (worker.conflict_pass > 1
+        && std::ranges::any_of(journal, [victim](const auto& saved) {
+             return saved.net == victim;
+           })) {
+      state.outcome = kRipupVictimFailed;
+      state.outcome_depth = depth;
+      return false;
+    }
+    if (nets_[victim].ripups >= params_.max_ripups + worker.conflict_pass) {
       state.outcome = kRipupVictimLimit;
       state.outcome_depth = depth;
       return false;
@@ -577,6 +585,16 @@ bool BonnRouteDRImpl::ripupSequence(const int id,
   }
   commitNet(net, local);
   setReservations(net, false, local);
+  // A victim often tries to displace the connection we just completed.
+  // Reserve that path until its dependents are reconnected. Remove the
+  // temporary reservations before the journal can be replayed.
+  const bool protect = worker.conflict_pass > 1 && !victims.empty();
+  if (protect) {
+    for (const auto& shape : net.shapes) {
+      changeShape(shape, br::ShapeType::kReservation, id, true, local);
+    }
+  }
+  bool completed = true;
   for (const int victim : victims) {
     if (!nets_[victim].routed) {
       const size_t mark = journal.size();
@@ -586,7 +604,7 @@ bool BonnRouteDRImpl::ripupSequence(const int id,
       const bool no_direct_path
           = state.outcome == kRipupNoPath && state.outcome_depth == depth + 1;
       const bool retry_nested
-          = params_.partial_fallback_all
+          = (params_.partial_fallback_all || worker.conflict_pass > 0)
             && (state.outcome == kRipupNoPath || state.outcome == kRipupDepth
                 || state.outcome == kRipupVictimLimit
                 || state.outcome == kRipupVictimFailed);
@@ -609,11 +627,20 @@ bool BonnRouteDRImpl::ripupSequence(const int id,
                            resident);
       }
       if (!ok) {
-        return false;
+        completed = false;
+        break;
       }
     }
   }
-  return true;
+  if (protect) {
+    br::FastGridBuilder::PendingRemovals removals;
+    for (const auto& shape : net.shapes) {
+      changeShape(
+          shape, br::ShapeType::kReservation, id, false, local, &removals);
+    }
+    fast_builder_.flush(removals);
+  }
+  return completed;
 }
 
 bool BonnRouteDRImpl::regionRipup(NetData& net,
@@ -722,6 +749,97 @@ void BonnRouteDRImpl::routeRipupQueue(const std::vector<int>& failed,
     net.wires.clear();
     net.vias.clear();
     net.failed = true;
+  }
+}
+
+// The partitioned passes can strand a connection whose blockers span
+// several boxes. Finish just these groups on one worker with no box
+// boundary. Keep the normal transaction (including the victims' access
+// reservations). The preceding pass already tried a plain search.
+void BonnRouteDRImpl::repairConflicts(const std::vector<int>& failed)
+{
+  std::vector<int> queue;
+  for (int id : failed) {
+    if (!nets_[id].routed && !nets_[id].skip) {
+      queue.push_back(id);
+    }
+  }
+  if (queue.empty()) {
+    return;
+  }
+  std::ranges::stable_sort(
+      queue, [&](int a, int b) { return nets_[a].hpwl < nets_[b].hpwl; });
+  Worker& w = workers_.front();
+  const size_t count = queue.size();
+  const int64_t start = w.settled;
+  const double begin = omp_get_wtime();
+  // Limit the serial tail, even when a high failure rate disabled the
+  // normal rip-up phase. Check before each path search in the group.
+  const int64_t budget = 1000000LL * params_.conflict_passes;
+  std::vector<SavedRouting> journal;
+  std::vector<int> pending;
+  for (int pass = 1; pass <= params_.conflict_passes && !queue.empty();
+       ++pass) {
+    w.conflict_pass = pass;
+    pending.clear();
+    for (const int id : queue) {
+      const int64_t remaining = budget - (w.settled - start);
+      if (remaining <= 0) {
+        pending.push_back(id);
+        continue;
+      }
+      w.effort_start = w.settled;
+      w.effort_budget = std::min<int64_t>(remaining, 250000 * pass);
+      w.effort_exceeded = false;
+      // The multi-terminal search grows a tree from term zero. A
+      // different first pin can avoid the same chain of blocked victims.
+      // The journal is created and replayed in the same permutation.
+      NetData& net = nets_[id];
+      // Keep a high fanout trunk on the first attempt. Later retries
+      // may need a different topology, so start those from a different pin.
+      if (net.partial && !incremental_active_
+          && (pass > 1 || net.terms.size() < 8)) {
+        ripupNet(net);
+      }
+      const size_t seed
+          = !incremental_active_ && !net.partial && net.terms.size() > 1
+                ? pass % net.terms.size()
+                : 0;
+      if (seed != 0) {
+        std::swap(net.terms.front(), net.terms[seed]);
+      }
+      journal.clear();
+      serial_ripup_.outcome = kRipupNotStarted;
+      serial_ripup_.outcome_depth = 0;
+      const bool ok = ripupSequence(
+          id, 0, pass + 1, journal, false, w, serial_ripup_, nullptr);
+      completeSerialRipup(id, ok, journal, pending);
+      if (seed != 0) {
+        std::swap(net.terms.front(), net.terms[seed]);
+        if (net.left_term == 0) {
+          net.left_term = seed;
+        } else if (net.left_term == static_cast<int>(seed)) {
+          net.left_term = 0;
+        }
+      }
+      net.failed = !ok;
+    }
+    queue.swap(pending);
+    if (w.settled - start >= budget) {
+      break;
+    }
+  }
+  w.conflict_pass = 0;
+  w.effort_budget = 0;
+  w.effort_exceeded = false;
+  if (params_.verbose) {
+    logger_->report(
+        "BonnRoute conflict repair: {} of {} recovered, {} "
+        "settled, {:.3f}s.",
+        count - queue.size(),
+        count,
+        w.settled - start,
+        omp_get_wtime() - begin);
   }
 }
 

@@ -665,7 +665,12 @@ bool BonnRouteDRImpl::connectWithoutOwnShapes(NetData& net,
   std::vector<std::vector<char>> valid(num_terms);
   bool options_grown = false;
   const int retry = params_.retry_dilation + extra_dilation;
-  const bool check_ripup_level = ripup && params_.critical_ripup_level > 1;
+  // A legal track vertex does not imply that the whole access path
+  // is removable. Even with a single rip-up level a foreign reservation
+  // can block a stub or a via pad away from that vertex.
+  const bool check_ripup_level
+      = ripup
+        && (params_.critical_ripup_level > 1 || params_.conflict_passes > 0);
   auto stub_plain_legal = [&](const AccessOption& opt) {
     for (const OutWire& w : opt.wires) {
       if (shapeConflicts(wireShape(w), net.id, &worker)) {

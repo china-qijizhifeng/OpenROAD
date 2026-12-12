@@ -107,12 +107,14 @@ class CUGR
   ~CUGR();
   void init(int min_routing_layer,
             int max_routing_layer,
-            const odb::PtrSet<odb::dbNet>& clock_nets);
+            const odb::PtrSet<odb::dbNet>& clock_nets,
+            bool adopting_routes = false);
   // Reset per-session netlist state (like FastRouteCore::clear); Tcl-applied
   // configuration survives, and init() rebuilds design_/grid_graph_.
   void clear();
   // Returns the nets an incremental route also moved to relieve overflow.
-  std::vector<odb::dbNet*> route(bool incremental);
+  std::vector<odb::dbNet*> route(bool incremental,
+                                 bool pin_access_updated = true);
   // Takes the current overflow as the reference the overflow relief keeps.
   void captureOverflowBaseline();
   // Keeps the overflow relief off a net whose pins here are out of date.
@@ -324,7 +326,8 @@ class CUGR
   void patternRoute(std::vector<int>& net_indices);
   void bonnRoute(std::vector<int>& net_indices);
   void bonnRouteIncremental(std::vector<int>& net_indices);
-  std::vector<int> relieveIncrementalOverflowBonnRoute();
+  void completeBonnRoute(const std::vector<GRNet*>& nets);
+  std::vector<int> relieveIncrementalOverflowBonnRoute(bool pin_access_updated);
   int fineCellIndex(int dimension, int coord) const;
   void reportBonnRouteCapacityOverflow() const;
   void exportBonnRouteExtraSpace(bool incremental,
@@ -508,6 +511,7 @@ class CUGR
 
   // Suppresses the global parasitics re-estimate during incremental routing.
   bool incremental_routing_ = false;
+  bool has_adopted_routes_ = false;
   // True once route() has done its one full parasitics estimate.
   bool full_slack_update_done_ = false;
   // Nets rerouted since the last slack sweep re-estimated their parasitics.

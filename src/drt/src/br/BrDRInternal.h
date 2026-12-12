@@ -259,6 +259,7 @@ class BonnRouteDRImpl
     frBTerm* bterm = nullptr;
     int primary = -1;
   };
+  bool pinViaCorner(const Term& term, const OutVia& via) const;
   // Why a net is left to FlexDR (reportLeftNets): the step at which its
   // last connect() failed, the outcome of its last rip-up sequence, and the
   // output guard that dropped its routing.
@@ -506,6 +507,7 @@ class BonnRouteDRImpl
     // Settled-vertex budget of the current connect (0: none), the settled
     // count at its start, and whether a search was skipped for it.
     int64_t effort_budget = 0;
+    int conflict_pass = 0;
     int64_t effort_start = 0;
     bool effort_exceeded = false;
     // Spreading tiles of the net being routed (extra space mode).
@@ -755,6 +757,7 @@ class BonnRouteDRImpl
     // The access point pin access chose for the pin (always for top-level
     // pins).
     bool preferred = true;
+    bool corner = false;
   };
   // The access points of the pin of `term` (FlexDR's: the instance's pin
   // access index, no-rotation transform; index 0 for top-level pins).
@@ -971,6 +974,8 @@ class BonnRouteDRImpl
   // this many vertices in the phase (0: unlimited).
   void routeRipupQueue(const std::vector<int>& failed,
                        int64_t settled_budget = 0);
+  void repairConflicts(const std::vector<int>& failed);
+  void repairJointly();
   // Ordered root decisions and recursive victim sequences of one pass.
   void routeSerialRipupPass(std::vector<int>& queue,
                             int pass,

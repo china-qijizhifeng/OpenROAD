@@ -330,6 +330,7 @@ cc_test(
     deps = [
         "//src/grt",
         "//src/grt:cugr",
+        "//src/grt:groute",
         "//src/odb/src/db",
         "//src/utl",
         "@googletest//:gtest",

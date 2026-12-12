@@ -101,7 +101,7 @@ detailed_route
 | `-cloud_size` | Refer to distributed arguments [here](#distributed-arguments). |
 | `-clean_patches` | Clean unneeded patches during detailed routing. | 
 | `-no_pin_access` | Disables pin access for routing. |
-| `-bonnroute` | Run the experimental BonnRoute initial detailed router after track assignment, then run FlexDR routing and DRC repair. |
+| `-bonnroute` | Run the experimental BonnRoute detailed router, followed by FlexDR routing and DRC repair by default. See `native_closure` to gate or disable the search. |
 | `-save_guide_updates` | Flag to save guides updates. |
 | `-repair_pdn_vias` | This option is used for PDKs where M1 and M2 power rails run in parallel. |
 | `-adaptive_strategy` | Enable closed-loop adaptive search-and-repair schedule. The default value is disabled. |
@@ -150,6 +150,9 @@ set_bonnroute_dr_param name value
 | `jog_factor_low` / `jog_low_utilization` | `0` / `50` | Vertex search: jogs cost `jog_factor_low` (0: off) in GCells whose global routing usage of the layer is at most `jog_low_utilization` percent of its capacity, `jog_factor` elsewhere (a wrong-way wire blocks the crossing tracks it uses). |
 | `ripup_cost` | `40` | Base rip-up penalty in pitches of the bottom routing layer. |
 | `max_ripups` | `3` | Maximum rip-ups per net. |
+| `conflict_passes` | `0` | Up to 8 serial passes on unresolved nets across partition boundaries. Check access paths against protected shapes during rip-up even with a single rip-up level. Each pass adds a million settled vertices to the total budget, one more allowed rip-up per victim and up to two extra levels of recursion. Retain partial high-fanout trees on the first pass, vary the starting pin on later attempts and roll back an incomplete group. |
+| `repair_markers` | `0` | Prefer pin access clear of foreign corners, allow same-net notch fills to overlap and try bounded local metal patches and via substitutions on the first routing. Each trial must remove its target without creating a new local marker. |
+| `native_closure` | `0` | `0`: normal FlexDR cleanup. `1`: skip FlexDR search if the BonnRoute result passes connectivity normalization and full-design DRC; otherwise use the normal fallback. `2`: require closure, reporting an error before fallback. Strict mode requires local, non-step routing. Imported markers or MAXSPACING rules require fallback. |
 | `critical_ripup_level` | `1` | Rip-up level (1..6) of the routed shapes of critical nets (clock and NDR nets, routed first); other nets have level 1. |
 | `first_pass_ripup_level` | `1` | The first rip-up pass removes routed shapes up to this level; later passes up to 6. A rip-up sequence whose victims include a net above the pass's level is rolled back. |
 | `region_ripup_effort` | `0` | A net whose connection fails inside its partition region gets a rip-up sequence there: victims at most `first_pass_ripup_level` whose area dilated by `retry_dilation` lies inside the region, rerouted there; the sequences of a region settle at most this percentage of the vertices its connections settled. A failed sequence is rolled back and the net goes on to the serial rip-up phase. `0`: no region sequences. |
@@ -279,9 +282,35 @@ rules (Section 4.4). The interpretation choices are listed in
 [OffTrack.md](src/br/OffTrack.md). Diff-net legality of off-track geometry
 still uses the adapter's spacing model; the paper's full shape-grid exception
 checker and blockage-aware future cost are not implemented.
-Unrouted nets and rule violations are handled by FlexDR. Final DRC, wirelength
+By default, unrouted nets and rule violations are handled by FlexDR. Final DRC, wirelength
 and runtime therefore describe the combined flow. The log reports BonnRoute's
 own routed/skipped/failed counts, search effort and elapsed time separately.
+
+To require BonnRoute routing without CUGR maze cleanup or FlexDR search,
+apply the settings after the profile and repeat the routing flags on ECO calls:
+
+```tcl
+set_bonnroute_profile 2013-improved
+set_bonnroute_param early_stop 1
+set_bonnroute_param goal_target_boxes 1
+set_bonnroute_param overflow_passes 12
+set_bonnroute_param native_only 1
+global_route -bonnroute
+
+set_bonnroute_dr_param conflict_passes 4
+set_bonnroute_dr_param repair_markers 1
+set_bonnroute_dr_param native_closure 2
+detailed_route -bonnroute -output_drc route.rpt
+```
+
+This still uses OpenROAD's grid, guide processing, pin access, track
+assignment, connectivity checker, geometry checker and database writer.
+Use `native_only 0`, `maze_cleanup 1` and `native_closure 1` for automatic fallback.
+If the final geometry check fails in strict mode, `-output_drc` records
+the remaining markers before the command raises an error.
+Check the final routing, DRC and antenna reports separately. A successful
+global route alone does not establish zero fractional edge overflow; inspect
+the BonnRoute overflow and congested-net reports as well.
 
 By default, nets unresolved after the partitioned phase go straight to
 FlexDR. With `ripup 1`, each unresolved net starts a rip-up sequence: victims

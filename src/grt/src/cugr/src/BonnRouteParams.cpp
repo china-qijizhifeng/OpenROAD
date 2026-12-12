@@ -74,6 +74,8 @@ bool BonnRouteParams::set(const std::string& name, const double value)
     seed = static_cast<unsigned>(value);
   } else if (name == "repair_passes") {
     repair_passes = static_cast<int>(value);
+  } else if (name == "overflow_passes") {
+    overflow_passes = std::clamp(static_cast<int>(value), 0, 16);
   } else if (name == "objective_polish_passes") {
     objective_polish_passes = std::max(0, static_cast<int>(value));
   } else if (name == "pin_sets") {
@@ -82,6 +84,8 @@ bool BonnRouteParams::set(const std::string& name, const double value)
     full_graph = value != 0.0;
   } else if (name == "maze_cleanup") {
     maze_cleanup = value != 0.0;
+  } else if (name == "native_only") {
+    native_only = value != 0.0;
   } else if (name == "capacity_model") {
     capacity_model = std::clamp(static_cast<int>(value), 0, 1);
   } else if (name == "capacity_single_tile") {

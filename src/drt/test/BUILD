@@ -54,6 +54,13 @@ cc_test(
 )
 
 cc_test(
+    name = "bonnroute_joint_selection_test",
+    size = "small",
+    srcs = ["BonnRouteJointSelectionTest.cpp"],
+    deps = ["//src/drt:bonnroute_core"],
+)
+
+cc_test(
     name = "bonnroute_partial_ripup_test",
     size = "small",
     srcs = ["BonnRoutePartialRipupTest.cpp"],
@@ -274,6 +281,17 @@ regression_test(
 
 regression_test(
     name = "bonnroute_incremental_fallback",
+    check_log = False,
+    check_passfail = True,
+    data = [
+        ":regression_resources",
+        "ta_ap_aligned.def",
+        "ta_ap_aligned.route_guide",
+    ],
+)
+
+regression_test(
+    name = "bonnroute_native_closure",
     check_log = False,
     check_passfail = True,
     data = [
