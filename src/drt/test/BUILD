@@ -263,6 +263,16 @@ PASSFAIL_TESTS = [
 ]
 
 regression_test(
+    name = "drc_window",
+    check_log = False,
+    check_passfail = True,
+    data = [
+        ":regression_resources",
+        "drc_window.def",
+    ],
+)
+
+regression_test(
     name = "bonnroute_incremental_fallback",
     check_log = False,
     check_passfail = True,
