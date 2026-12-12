@@ -19,13 +19,31 @@ set_bonnroute_dr_param incremental 1
 set_bonnroute_dr_param incremental_check 2
 # NDR nets left to FlexDR (route_ndr_nets 0) exercise the fallback path.
 set_bonnroute_dr_param route_ndr_nets 0
-detailed_route -bonnroute -verbose 0
+set_bonnroute_dr_param cleanup_incremental_attempts 1
+set_debug_level DRT bonnroute_cleanup_worker 1
+
+# The cap applies to the first clean-up only. Check the actual workers:
+# the ECO still needs the full strategy budget for the excluded net.
+proc route_and_check_budget { expected } {
+  tee -variable log { detailed_route -bonnroute -verbose 0 }
+  set budgets {}
+  foreach line [split $log "\n"] {
+    if { [regexp {worker iter 0 .*maze_end_iter (\d+)} $line -> budget] } {
+      lappend budgets $budget
+    }
+  }
+  if { [lsort -unique $budgets] ne $expected } {
+    error "Expected iteration 0 budget $expected, got: $budgets"
+  }
+}
+
+route_and_check_budget 1
 
 foreach resident {1 0} {
   set_bonnroute_dr_param incremental_resident $resident
   set net [[ord::get_db_block] findNet net_M2]
   odb::dbWire_destroy [$net getWire]
-  detailed_route -bonnroute -verbose 0
+  route_and_check_budget 3
   if { [$net getWire] eq "NULL" } {
     error "NDR fallback net was not routed (resident=$resident)"
   }

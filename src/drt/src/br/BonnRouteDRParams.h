@@ -510,6 +510,10 @@ struct BonnRouteDRParams
   // stays within the spread of BonnRoute routings; 0 hands more markers to
   // iteration 3, which then rips up BonnRoute nets (more vias).
   int cleanup_incremental_iterations = 1;
+  // Attempts per net and worker while the BonnRoute wires are locked.
+  // Zero keeps FlexDR's schedule. Unlike cleanup_incremental_iterations,
+  // this preserves the shifted passes and their boundary changes.
+  int cleanup_incremental_attempts = 0;
   // In the incremental iterations, a FlexDR worker whose nets all carry
   // initial routing has nothing to reroute; it runs the design-rule check
   // (with FlexGC's patches) and writes back the same result without

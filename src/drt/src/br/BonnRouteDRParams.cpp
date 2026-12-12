@@ -358,6 +358,8 @@ bool BonnRouteDRParams::set(const std::string& name, const double value)
     fast_grid_memory_mb = std::max(0, v);
   } else if (name == "cleanup_incremental_iterations") {
     cleanup_incremental_iterations = std::clamp(v, 0, 2);
+  } else if (name == "cleanup_incremental_attempts") {
+    cleanup_incremental_attempts = std::clamp(v, 0, 3);
   } else if (name == "cleanup_check_only_workers") {
     cleanup_check_only_workers = v != 0;
   } else if (name == "partition_check") {

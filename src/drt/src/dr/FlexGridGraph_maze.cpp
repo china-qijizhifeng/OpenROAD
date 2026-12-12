@@ -101,7 +101,8 @@ FlexGridGraph::SearchDstInfo FlexGridGraph::makeSearchDstInfo(
         info.belowBottom = (layerNum - 2 < router_cfg_->BOTTOM_ROUTING_LAYER);
         info.aboveTop = (layerNum + 2 > getTech()->getTopLayerNum());
         info.forbiddenCostMult
-            = (drWorker_->getDRIter() >= 3 ? 2 * ggMarkerCost_ : 2 * ggDRCCost_);
+            = (drWorker_->getDRIter() >= 3 ? 2 * ggMarkerCost_
+                                           : 2 * ggDRCCost_);
       }
     }
   }
@@ -165,7 +166,8 @@ void FlexGridGraph::expand(FlexWavefrontGrid& currGrid,
   if (isVia) {
     nextVLengthX = 0;
     nextVLengthY = 0;
-    nextIsPrevViaUp = (dir == frDirEnum::D);  // up via if current path goes down
+    nextIsPrevViaUp
+        = (dir == frDirEnum::D);  // up via if current path goes down
   } else if (currVLengthX != std::numeric_limits<frCoord>::max()
              && currVLengthY != std::numeric_limits<frCoord>::max()) {
     if (dir == frDirEnum::W || dir == frDirEnum::E) {
@@ -210,30 +212,12 @@ void FlexGridGraph::expand(FlexWavefrontGrid& currGrid,
       && currGrid.getSrcTaperBox()->contains(nextX, nextY, nextZ)) {
     nextWavefrontGrid.setSrcTaperBox(currGrid.getSrcTaperBox());
   }
-  // update wavefront buffer
-  const frDirEnum tailDir = nextWavefrontGrid.shiftAddBuffer(dir);
-  // commit grid prev direction if needed
-  if (tailDir != frDirEnum::UNKNOWN) {
-    // The two buffered steps from the child lead through currGrid to its
-    // parent, including when either step crosses a layer.
-    static_assert(WAVEFRONTBUFFERSIZE == 2);
-    const frMIdx tailFlatIdx = currGrid.getParentIdx();
-    const frDirEnum prevTailDir = getPrevAstarNodeDirIdx(tailFlatIdx);
-    if (prevTailDir == frDirEnum::UNKNOWN || prevTailDir == tailDir) {
-      setPrevAstarNodeDirIdx(tailFlatIdx, tailDir);
-      if (debug_) {
-        ++curr_id_;
-        printExpansion(nextWavefrontGrid, "Pushing");
-      }
-      wavefront_.push(nextWavefrontGrid);
-    }
-  } else {
-    if (debug_) {
-      ++curr_id_;
-      printExpansion(nextWavefrontGrid, "Pushing");
-    }
-    wavefront_.push(nextWavefrontGrid);
+  nextWavefrontGrid.shiftAddBuffer(dir);
+  if (debug_) {
+    ++curr_id_;
+    printExpansion(nextWavefrontGrid, "Pushing");
   }
+  wavefront_.push(nextWavefrontGrid);
   if (drWorker_->getDRIter() >= debugMazeIter) {
     std::cout << "Creating " << nextWavefrontGrid.x() << " "
               << nextWavefrontGrid.y() << " " << nextWavefrontGrid.z()
@@ -250,6 +234,28 @@ void FlexGridGraph::expandWavefront(FlexWavefrontGrid& currGrid,
                                     const odb::Point& centerPt,
                                     const bool route_with_jumpers)
 {
+  // With two buffered steps, every possible child commits the same
+  // direction at the current state's parent. A conflicting commitment
+  // rules out all six children before any edge costs are evaluated.
+  static_assert(WAVEFRONTBUFFERSIZE == 2);
+  const auto tail = currGrid.getTailDir();
+  const auto parent = currGrid.getParentIdx();
+  if (tail != frDirEnum::UNKNOWN) {
+    const auto prev = getPrevAstarNodeDirIdx(parent);
+    if (prev != frDirEnum::UNKNOWN && prev != tail) {
+      return;
+    }
+  }
+
+  // A dead end must not close the parent. The only edge to it is the
+  // reverse edge, which is never expandable, so siblings cannot see the
+  // write and it can wait until the last push.
+  const auto before = wavefront_.size();
+  // Unroll the six tests so each direction and stride are known at its
+  // call site, retaining the original push order even for tied labels.
+#ifdef __clang__
+#pragma clang loop unroll(full)
+#endif
   for (const auto dir : frDirEnumAll) {
     frMIdx nextX, nextY, nextZ, nextIdx;
     if (isExpandable(currGrid, currIdx, dir, nextX, nextY, nextZ, nextIdx)) {
@@ -264,6 +270,9 @@ void FlexGridGraph::expandWavefront(FlexWavefrontGrid& currGrid,
              centerPt,
              route_with_jumpers);
     }
+  }
+  if (tail != frDirEnum::UNKNOWN && wavefront_.size() != before) {
+    setPrevAstarNodeDirIdx(parent, tail);
   }
 }
 
@@ -575,8 +584,13 @@ frCost FlexGridGraph::getCosts(frMIdx gridX,
   const frMIdx dstIdx = getIdx(dstX, dstY, dstZ);
   const frCoord edgeLength = getEdgeLength(gridX, gridY, gridZ, dir);
   if (wrong_way_watermark_multiplier_ != 1.0f) {
-    return getCostsImpl<true>(
-        gridZ, dir, currIdx, dstIdx, edgeLength, considerNDR, route_with_jumpers);
+    return getCostsImpl<true>(gridZ,
+                              dir,
+                              currIdx,
+                              dstIdx,
+                              edgeLength,
+                              considerNDR,
+                              route_with_jumpers);
   }
   return getCostsImpl<false>(
       gridZ, dir, currIdx, dstIdx, edgeLength, considerNDR, route_with_jumpers);
@@ -591,8 +605,8 @@ frCost FlexGridGraph::getCostsImpl(const frMIdx gridZ,
                                    const bool considerNDR,
                                    const bool route_with_jumpers) const
 {
-  // Edge flags live at the lower endpoint (currIdx for E/N/U, dstIdx for W/S/D),
-  // while planar costs and guides belong to dstIdx.
+  // Edge flags live at the lower endpoint (currIdx for E/N/U, dstIdx for
+  // W/S/D), while planar costs and guides belong to dstIdx.
   const bool isLowerSrc
       = (dir == frDirEnum::E || dir == frDirEnum::N || dir == frDirEnum::U);
   const Node& edge = nodes_[isLowerSrc ? currIdx : dstIdx];
@@ -722,13 +736,14 @@ frMIdx FlexGridGraph::getUpperBoundIndex(const frVector<frCoord>& tracks,
   return it - tracks.begin();
 }
 
-bool FlexGridGraph::isExpandable(const FlexWavefrontGrid& currGrid,
-                                 const frMIdx currIdx,
-                                 const frDirEnum dir,
-                                 frMIdx& nextX,
-                                 frMIdx& nextY,
-                                 frMIdx& nextZ,
-                                 frMIdx& nextIdx) const
+[[gnu::always_inline]] inline bool FlexGridGraph::isExpandable(
+    const FlexWavefrontGrid& currGrid,
+    const frMIdx currIdx,
+    const frDirEnum dir,
+    frMIdx& nextX,
+    frMIdx& nextY,
+    frMIdx& nextZ,
+    frMIdx& nextIdx) const
 {
   // Reject immediately if stepping back in the opposite direction (no memory
   // access).
@@ -943,8 +958,7 @@ MazeSearchStatus FlexGridGraph::search(
         std::numeric_limits<frCoord>::max(),
         currDist,
         0,
-        getEstCost(
-            idx.x(), idx.y(), idx.z(), dstInfo, frDirEnum::UNKNOWN, 0));
+        getEstCost(idx.x(), idx.y(), idx.z(), dstInfo, frDirEnum::UNKNOWN, 0));
     if (ndr_ && router_cfg_->AUTO_TAPER_NDR_NETS) {
       auto it = mazeIdx2TaperBox.find(idx);
       if (it != mazeIdx2TaperBox.end()) {

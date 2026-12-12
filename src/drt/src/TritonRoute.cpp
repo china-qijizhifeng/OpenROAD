@@ -944,6 +944,8 @@ void TritonRoute::dr(const bool dr_obj_initialized)
     dr_->setInitialRoutingCleanup(
         {.incremental_iterations
          = bonnroute_params_->cleanup_incremental_iterations,
+         .incremental_attempts
+         = bonnroute_params_->cleanup_incremental_attempts,
          .check_only_workers = bonnroute_params_->cleanup_check_only_workers,
          .normalize_initial_routing
          = bonnroute_params_->cleanup_normalize_initial_routing,
