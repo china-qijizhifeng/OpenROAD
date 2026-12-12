@@ -593,14 +593,16 @@ void BonnRouteGlobal::exchangeOverflow(std::vector<double>& demand,
   constexpr double tol = 1e-9;
   const double penalty = 256 * std::max(1.0, params_.via_weight);
   std::unordered_map<uint32_t, double> history;
+  const uint32_t plane = x_size_ * y_size_;
+  std::vector<double> landing(num_layers_, 1.0);
   std::vector<std::pair<int, int>> undo;
   auto excess
       = [&](uint32_t r) { return std::max(0.0, demand[r] - capacity_[r]); };
-  auto reprice = [&](uint32_t r) {
+  auto reprice = [&](uint32_t r, double footprint) {
     const auto it = history.find(r);
     const double previous = it == history.end() ? 0.0 : it->second;
     const double shortage
-        = std::clamp(1.0 + demand[r] - capacity_[r], 0.0, 1.0);
+        = std::clamp(footprint + demand[r] - capacity_[r], 0.0, 1.0);
     weight_[r] = previous + penalty * shortage;
   };
   double delta = 0.0;
@@ -609,11 +611,11 @@ void BonnRouteGlobal::exchangeOverflow(std::vector<double>& demand,
       const double before = excess(r);
       demand[r] += scale * d;
       delta += excess(r) - before;
-      reprice(r);
+      reprice(r, landing[r / plane]);
     }
   };
   for (uint32_t r = 0; r < num_edges_; ++r) {
-    reprice(r);
+    reprice(r, 1.0);
   }
   for (int pass = 0; pass < passes; ++pass) {
     std::vector<int> active;
@@ -631,12 +633,30 @@ void BonnRouteGlobal::exchangeOverflow(std::vector<double>& demand,
     if (active.empty() || active.size() > 256) {
       break;
     }
+    // One net may keep sliding a via along a row where a wire fits
+    // but the wire and its own landing pad together do not. Reprice
+    // other equally tight edges for the combined demand before looking
+    // for the next detour. Acceptance still uses exact tree demand.
+    if (active.size() == 1 && pass > 0) {
+      const auto& net = states_[active.front()];
+      for (const auto& [r, d] : net.candidates[net.chosen].usage) {
+        const auto layer = r / plane;
+        if (excess(r) > tol && d > net.net->getNdrCost(layer) + tol
+            && d > landing[layer] + tol) {
+          landing[layer] = d;
+          for (uint32_t edge = layer * plane; edge < (layer + 1) * plane;
+               ++edge) {
+            reprice(edge, d);
+          }
+        }
+      }
+    }
     // A past bottleneck stays expensive even after temporarily removing
     // the current net. Price each edge once, irrespective of fanout.
     for (uint32_t r = 0; r < num_edges_; ++r) {
       if (excess(r) > tol) {
         history[r] += 2 * penalty;
-        reprice(r);
+        reprice(r, landing[r / plane]);
       }
     }
     int moves = 0;

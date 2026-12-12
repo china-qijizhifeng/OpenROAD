@@ -24,6 +24,7 @@
 #include "GRNet.h"
 #include "GRTree.h"
 #include "GridGraph.h"
+#include "grt/GRoute.h"
 #include "gtest/gtest.h"
 #include "odb/PtrSetMap.h"
 #include "odb/db.h"
@@ -37,6 +38,37 @@ class BonnRouteTestPeer
 {
  public:
   using Scratch = BonnRouteGlobal::Scratch;
+  static void escapeTightRows(BonnRouteGlobal& router)
+  {
+    // Every horizontal edge near the pins can carry the wire or a pad
+    // alone, but not both. Moving to the next row just moves the excess.
+    for (const int layer : {1, 3}) {
+      for (int x = 0; x + 1 < router.x_size_; ++x) {
+        for (int y = 0; y < 4; ++y) {
+          router.capacity_[router.edgeIndex(layer, x, y)] = 1.1;
+        }
+      }
+    }
+    const auto& net = router.states_.at(0);
+    std::vector<double> demand(router.capacity_.size());
+    int tight = 0;
+    for (const auto& [r, d] : net.candidates.at(net.chosen).usage) {
+      demand[r] += d;
+      tight += d > router.capacity_[r];
+    }
+    ASSERT_EQ(tight, 2);
+    router.objective_weight_ = 1;
+    router.min_weight_ = {0, 0};
+    Scratch scratch;
+    router.exchangeOverflow(demand, scratch, 3);
+    for (const auto& [r, d] : net.candidates.at(net.chosen).usage) {
+      EXPECT_LE(d, router.capacity_[r]);
+      demand[r] -= d;
+    }
+    EXPECT_TRUE(std::ranges::all_of(
+        demand, [](double d) { return d > -1e-9 && d < 1e-9; }));
+  }
+
   static void exchangeTracks(BonnRouteGlobal& router)
   {
     // One net is confined to row 0. Only the other can free the M4
@@ -259,6 +291,25 @@ TEST_F(BonnRouteIssue38Test, OverflowExchangeCommitsOnlyAnImprovingGroup)
   BonnRouteTestPeer::exchangeTracks(router);
 }
 
+TEST_F(BonnRouteIssue38Test, OverflowExchangeAccountsForWireAndLandingTogether)
+{
+  // The via demand proxy is 2 * (area / width - width) = 600 DBU,
+  // or 0.2 tracks on both flanks of each endpoint.
+  layers_[1]->setArea(40 * 340);
+  layers_[3]->setArea(40 * 340);
+  addNet("pads", {{2, 1700, 200, 1740, 240}, {2, 7700, 200, 7740, 240}});
+  build();
+  BonnRouteParams params;
+  params.capacity_model = 0;
+  params.full_graph = true;
+  params.phases = 1;
+  params.verbose = false;
+  std::vector<GRNet*> nets{nets_.front().get()};
+  BonnRouteGlobal router(grid_.get(), nets, params, &logger_);
+  router.run();
+  BonnRouteTestPeer::escapeTightRows(router);
+}
+
 TEST_F(BonnRouteIssue38Test, CandidateDemandMatchesTreeAndMultiThreadExact)
 {
   for (int i = 0; i < 16; i++) {
@@ -415,6 +466,47 @@ TEST_F(BonnRouteIssue38Test, CoarseToFineGuideProjectionAndFineGCellGrid)
       = cugr.pinFineCellsInBox(global_net, 1, coarse00);
   ASSERT_EQ(global_cells.size(), size_t{1});
   EXPECT_EQ(global_cells[0], odb::Rect(0, 0, 1500, 1500));
+}
+
+TEST_F(BonnRouteIssue38Test, RestorePreservesPinBridgesAndPhysicalDemand)
+{
+  auto* net = addNet("bridge",
+                     {{1, 100, 1600, 140, 1640},
+                      {1, 1600, 1600, 5900, 1640},
+                      {1, 6200, 1600, 6240, 1640}});
+  CUGR cugr(db_.get(), &logger_, nullptr, nullptr, nullptr);
+  cugr.setVerbose(false);
+  cugr.setCriticalNetsPercentage(0);
+  cugr.setBonnRoute(true);
+  ASSERT_TRUE(cugr.setBonnRouteParam("phases", 1));
+  ASSERT_TRUE(cugr.setBonnRouteParam("capacity_model", 0));
+  cugr.init(2, 4, {});
+  cugr.route(false);
+  auto usage = [&](int x) {
+    double cap, use;
+    cugr.gcellCongestion(1, x, 1, cap, use);
+    return use;
+  };
+  GRoute route = cugr.getNetRoute(net);
+  ASSERT_TRUE(std::ranges::any_of(route, &GSegment::is_pin_bridge));
+  const double left = usage(1);
+  const double right = usage(2);
+  // Antenna repair adopts the exported segments as a new tree. Neither
+  // the first adoption nor repeating it should charge the pin's metal.
+  ASSERT_TRUE(cugr.restoreNetRoute(net, route));
+  EXPECT_DOUBLE_EQ(usage(1), left);
+  EXPECT_DOUBLE_EQ(usage(2), right);
+  route = cugr.getNetRoute(net);
+  ASSERT_TRUE(std::ranges::any_of(route, &GSegment::is_pin_bridge));
+  // A physical wire on one half of the bridge must still count, even
+  // when the bridge was visited first in the segment list.
+  route.emplace_back(2250, 2250, 2, 3750, 2250, 2);
+  ASSERT_TRUE(cugr.restoreNetRoute(net, route));
+  EXPECT_DOUBLE_EQ(usage(1), left + 1);
+  EXPECT_DOUBLE_EQ(usage(2), right);
+  ASSERT_TRUE(cugr.restoreNetRoute(net, cugr.getNetRoute(net)));
+  EXPECT_DOUBLE_EQ(usage(1), left + 1);
+  EXPECT_DOUBLE_EQ(usage(2), right);
 }
 
 TEST_F(BonnRouteIssue38Test, IncrementalBonnRouteRoutesDirtyNetsCleanly)

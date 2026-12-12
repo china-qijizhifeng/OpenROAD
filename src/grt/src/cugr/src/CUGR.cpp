@@ -3310,6 +3310,7 @@ std::shared_ptr<GRTreeNode> CUGR::buildTreeFromRoute(const GRoute& route) const
   // Collect gcell nodes and unit edges (deduplicated) from the segments.
   std::map<uint64_t, GRPoint> nodes;
   std::map<uint64_t, std::set<uint64_t>> adjacency;
+  std::map<uint64_t, std::set<uint64_t>> bridges;
   const auto addNode = [&](const GRPoint& point) {
     const uint64_t key = grid_graph_->hashCell(point);
     nodes.emplace(key, point);
@@ -3318,12 +3319,14 @@ std::shared_ptr<GRTreeNode> CUGR::buildTreeFromRoute(const GRoute& route) const
   // Unit edges of antenna jumper wires, (lower key, higher key).
   std::set<std::pair<uint64_t, uint64_t>> jumper_edges;
   const auto addEdge
-      = [&](const GRPoint& from, const GRPoint& to, const bool jumper = false) {
+      = [&](const GRPoint& from, const GRPoint& to, const GSegment& segment) {
           const uint64_t from_key = addNode(from);
           const uint64_t to_key = addNode(to);
-          adjacency[from_key].insert(to_key);
-          adjacency[to_key].insert(from_key);
-          if (jumper) {
+          auto& edges = segment.is_pin_bridge ? bridges : adjacency;
+          edges[from_key].insert(to_key);
+          edges[to_key].insert(from_key);
+          if (!segment.isVia() && segment.isJumper()
+              && !segment.is_pin_bridge) {
             jumper_edges.emplace(std::min(from_key, to_key),
                                  std::max(from_key, to_key));
           }
@@ -3352,7 +3355,7 @@ std::shared_ptr<GRTreeNode> CUGR::buildTreeFromRoute(const GRoute& route) const
       const auto [low_layer, high_layer] = std::minmax(init_layer, final_layer);
       addNode(GRPoint(low_layer, x, y));
       for (int layer = low_layer; layer < high_layer; layer++) {
-        addEdge(GRPoint(layer, x, y), GRPoint(layer + 1, x, y));
+        addEdge(GRPoint(layer, x, y), GRPoint(layer + 1, x, y), segment);
       }
     } else {
       if (init_layer != final_layer) {
@@ -3368,20 +3371,21 @@ std::shared_ptr<GRTreeNode> CUGR::buildTreeFromRoute(const GRoute& route) const
       // edges along the crossed axis (commitTree deposits their demand on
       // the flanking edges) instead of rejecting the whole tree.
       const int axis = cells[0].low() != cells[0].high() ? 0 : 1;
-      const bool jumper = segment.isJumper();
       if (axis == 0) {
         const int y = cells[1].low();
         addNode(GRPoint(init_layer, cells[0].low(), y));
         for (int x = cells[0].low(); x < cells[0].high(); x++) {
-          addEdge(
-              GRPoint(init_layer, x, y), GRPoint(init_layer, x + 1, y), jumper);
+          addEdge(GRPoint(init_layer, x, y),
+                  GRPoint(init_layer, x + 1, y),
+                  segment);
         }
       } else {
         const int x = cells[0].low();
         addNode(GRPoint(init_layer, x, cells[1].low()));
         for (int y = cells[1].low(); y < cells[1].high(); y++) {
-          addEdge(
-              GRPoint(init_layer, x, y), GRPoint(init_layer, x, y + 1), jumper);
+          addEdge(GRPoint(init_layer, x, y),
+                  GRPoint(init_layer, x, y + 1),
+                  segment);
         }
       }
     }
@@ -3391,16 +3395,35 @@ std::shared_ptr<GRTreeNode> CUGR::buildTreeFromRoute(const GRoute& route) const
     return nullptr;
   }
 
-  // BFS spanning tree; the restored geometry must be connected.
+  // Exhaust each physical component before following an exported pin
+  // bridge. A bridge is connectivity through existing pin metal; it must
+  // neither displace a coincident wire or via nor add routing demand.
   std::map<uint64_t, std::shared_ptr<GRTreeNode>> built;
   std::queue<uint64_t> queue;
+  std::queue<std::pair<uint64_t, uint64_t>> pending;
   const uint64_t root_key = nodes.begin()->first;
   auto root = std::make_shared<GRTreeNode>(nodes.begin()->second);
   built[root_key] = root;
   queue.push(root_key);
-  while (!queue.empty()) {
+  while (!queue.empty() || !pending.empty()) {
+    if (queue.empty()) {
+      const auto [from, to] = pending.front();
+      pending.pop();
+      if (!built.contains(to)) {
+        auto node = std::make_shared<GRTreeNode>(nodes.at(to));
+        built.at(from)->addChild(node, GRTreeNode::kUnindexedPin);
+        built.emplace(to, std::move(node));
+        queue.push(to);
+      }
+      continue;
+    }
     const uint64_t key = queue.front();
     queue.pop();
+    if (const auto it = bridges.find(key); it != bridges.end()) {
+      for (const uint64_t to : it->second) {
+        pending.emplace(key, to);
+      }
+    }
     for (const uint64_t neighbor_key : adjacency[key]) {
       if (built.contains(neighbor_key)) {
         continue;

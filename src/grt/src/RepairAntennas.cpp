@@ -1231,7 +1231,7 @@ void RepairAntennas::findSegments(const GRoute& route,
     // The extended search also takes wire segments below the violation
     // layer, provided their jumper layer is in use.
     const bool is_candidate
-        = cur_node.seg_id != -1
+        = cur_node.seg_id != -1 && !route[cur_node.seg_id].is_pin_bridge
           && ((layer_level == violation_layer && !lower_layer_only)
               || (layer_level != 0 && layer_level < violation_layer
                   && layer_level >= violation_layer - candidate_layers_below))
