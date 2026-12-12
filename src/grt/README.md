@@ -87,7 +87,7 @@ VLSI Routing*, TODAES 18(2), 2013, Sections 2.1–2.5.
 | `repair_passes` | `8` | Candidate re-selection passes after rounding. |
 | `early_stop` | `0` | Stop resource sharing on convergence after at least `min_phases` phases (default 25). |
 | `goal_target_boxes` | `0` | Use per-terminal target boxes for the goal-oriented search. |
-| `overflow_passes` | `0` | Up to 16 passes after re-selection. Generate new trees only for nets touching overloaded edges, committing in net order only if total overflow decreases. Small remaining sets are repriced after removing each net's own usage. Skipped when extra space is active. Does not disable CUGR cleanup. |
+| `overflow_passes` | `0` | Up to 16 passes after re-selection. Generate new trees only for nets touching overloaded edges. Small remaining sets are repriced after removing each net's own usage. If single changes stall, the remaining passes may exchange capacity between nets at temporary prices. Keep only changes or groups that decrease total overflow. Skipped when extra space is active. Does not disable CUGR cleanup. |
 | `pin_sets` | `1` | Represent each pin by the cells of its access points (its shape cells if it has none), joined by zero-cost pin connections (Sections 2.1–2.2); `0` uses CUGR's pre-selected cell. |
 | `capacity_model` | `1` | Edge capacities: `1` estimates them as in Section 2.5; `0` keeps CUGR's capacity model. |
 | `profile` | `0` | Algorithm profile, also set by `set_bonnroute_profile`: `0` = `2013-improved`, `1` = `2013-reimpl`, `2` = `2021` (GR as `2013-reimpl`; see the drt documentation). |

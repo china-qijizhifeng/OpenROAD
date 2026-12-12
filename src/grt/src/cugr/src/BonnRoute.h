@@ -661,6 +661,9 @@ class BonnRouteGlobal
   void resourceSharing();
   void roundAndRepair();
   void repairOverflow(std::vector<double>& demand);
+  void exchangeOverflow(std::vector<double>& demand,
+                        Scratch& scratch,
+                        int passes);
   void commit();
 
   // Resource indexing over the CUGR wire edges.

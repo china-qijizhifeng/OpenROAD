@@ -556,7 +556,15 @@ void BonnRouteGlobal::repairOverflow(std::vector<double>& demand)
                       accepted);
     }
     if (accepted == 0) {
-      if (marginal_penalty_ > 0.0 || active.size() > 256) {
+      if (marginal_penalty_ > 0.0) {
+        marginal_penalty_ = 0.0;
+        if (pass + 1 < params_.overflow_passes) {
+          exchangeOverflow(
+              demand, scratch.front(), params_.overflow_passes - pass - 1);
+        }
+        break;
+      }
+      if (active.size() > 256) {
         break;
       }
       if (live) {
@@ -572,6 +580,104 @@ void BonnRouteGlobal::repairOverflow(std::vector<double>& demand)
     objective_weight_ = saved_objective;
     landmarks_valid_ = saved_landmarks;
     min_weight_ = saved_min;
+  }
+}
+
+// An overloaded edge can be relieved only by moving another net first.
+// Negotiate a small set of changes at temporary prices. Keep a journal
+// back to the best integral assignment, not the last search result.
+void BonnRouteGlobal::exchangeOverflow(std::vector<double>& demand,
+                                       Scratch& scratch,
+                                       int passes)
+{
+  constexpr double tol = 1e-9;
+  const double penalty = 256 * std::max(1.0, params_.via_weight);
+  std::unordered_map<uint32_t, double> history;
+  std::vector<std::pair<int, int>> undo;
+  auto excess
+      = [&](uint32_t r) { return std::max(0.0, demand[r] - capacity_[r]); };
+  auto reprice = [&](uint32_t r) {
+    const auto it = history.find(r);
+    const double previous = it == history.end() ? 0.0 : it->second;
+    const double shortage
+        = std::clamp(1.0 + demand[r] - capacity_[r], 0.0, 1.0);
+    weight_[r] = previous + penalty * shortage;
+  };
+  double delta = 0.0;
+  auto change = [&](const Candidate& tree, double scale) {
+    for (const auto& [r, d] : tree.usage) {
+      const double before = excess(r);
+      demand[r] += scale * d;
+      delta += excess(r) - before;
+      reprice(r);
+    }
+  };
+  for (uint32_t r = 0; r < num_edges_; ++r) {
+    reprice(r);
+  }
+  for (int pass = 0; pass < passes; ++pass) {
+    std::vector<int> active;
+    for (const int id : order_) {
+      const auto& net = states_[id];
+      if (net.chosen < 0) {
+        continue;
+      }
+      const auto& usage = net.candidates[net.chosen].usage;
+      if (std::ranges::any_of(
+              usage, [&](const auto& e) { return excess(e.first) > tol; })) {
+        active.push_back(id);
+      }
+    }
+    if (active.empty() || active.size() > 256) {
+      break;
+    }
+    // A past bottleneck stays expensive even after temporarily removing
+    // the current net. Price each edge once, irrespective of fanout.
+    for (uint32_t r = 0; r < num_edges_; ++r) {
+      if (excess(r) > tol) {
+        history[r] += 2 * penalty;
+        reprice(r);
+      }
+    }
+    int moves = 0;
+    for (const int id : active) {
+      auto& net = states_[id];
+      const Candidate& old = net.candidates[net.chosen];
+      if (!std::ranges::any_of(old.usage, [&](const auto& e) {
+            return excess(e.first) > tol;
+          })) {
+        continue;
+      }
+      change(old, -1);
+      auto result = oracle(net, scratch, false, false);
+      if (!result.ok || result.known == net.chosen) {
+        change(old, 1);
+        continue;
+      }
+      const int next = storeResult(net, std::move(result));
+      undo.emplace_back(id, net.chosen);
+      net.chosen = next;
+      change(net.candidates[next], 1);
+      ++moves;
+      if (delta < -tol) {
+        undo.clear();
+        delta = 0.0;
+      }
+    }
+    if (params_.verbose) {
+      logger_->report(
+          "BonnRoute overflow exchange {}: {} nets, {} moves, {} pending.",
+          pass + 1,
+          active.size(),
+          moves,
+          undo.size());
+    }
+  }
+  for (auto it = undo.rbegin(); it != undo.rend(); ++it) {
+    auto& net = states_[it->first];
+    change(net.candidates[net.chosen], -1);
+    net.chosen = it->second;
+    change(net.candidates[net.chosen], 1);
   }
 }
 

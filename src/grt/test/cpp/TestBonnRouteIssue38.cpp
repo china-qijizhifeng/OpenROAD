@@ -37,6 +37,49 @@ class BonnRouteTestPeer
 {
  public:
   using Scratch = BonnRouteGlobal::Scratch;
+  static void exchangeTracks(BonnRouteGlobal& router)
+  {
+    // One net is confined to row 0. Only the other can free the M4
+    // track by changing rows, but it does not touch the M2 overflow.
+    auto& flexible = router.states_.at(0);
+    auto& confined = router.states_.at(1);
+    router.order_ = {0, 1};
+    confined.region = BoxT(0, 0, 1, 0);
+    const uint32_t lower = router.edgeIndex(1, 0, 0);
+    const uint32_t upper = router.edgeIndex(3, 0, 0);
+    std::vector<double> demand(router.capacity_.size());
+    for (const auto& net : router.states_) {
+      for (const auto& [r, d] : net.candidates.at(net.chosen).usage) {
+        demand[r] += d;
+      }
+    }
+    ASSERT_EQ(demand[lower], 1.0);
+    ASSERT_EQ(demand[upper], 1.0);
+    router.capacity_[lower] = 0.95;
+    router.capacity_[upper] = 1.0;
+    router.objective_weight_ = 1;
+    router.min_weight_ = {0, 0};
+    const auto original = demand;
+    const int first = flexible.chosen;
+    const int second = confined.chosen;
+    Scratch scratch;
+    router.exchangeOverflow(demand, scratch, 1);
+    EXPECT_EQ(demand, original);
+    EXPECT_EQ(flexible.chosen, first);
+    EXPECT_EQ(confined.chosen, second);
+    router.exchangeOverflow(demand, scratch, 2);
+    EXPECT_NE(flexible.chosen, first);
+    EXPECT_NE(confined.chosen, second);
+    EXPECT_EQ(demand[lower], 0.0);
+    EXPECT_EQ(demand[upper], 1.0);
+    for (const auto& net : router.states_) {
+      for (const auto& [r, d] : net.candidates.at(net.chosen).usage) {
+        ASSERT_LE(demand[r], router.capacity_[r]);
+        demand[r] -= d;
+      }
+    }
+    EXPECT_TRUE(std::ranges::all_of(demand, [](double d) { return d == 0; }));
+  }
   static void blockAndRepair(BonnRouteGlobal& router, uint32_t edge)
   {
     auto& net = router.states_.at(0);
@@ -194,6 +237,26 @@ TEST_F(BonnRouteIssue38Test, OverflowRepairFindsDetourAndPreservesPrices)
   router.run();
   const auto edge = BonnRouteTestPeer::edgeIndex(router, 1, 2, 0);
   BonnRouteTestPeer::blockAndRepair(router, edge);
+}
+
+TEST_F(BonnRouteIssue38Test, OverflowExchangeCommitsOnlyAnImprovingGroup)
+{
+  addNet("flexible", {{3, 200, 200, 240, 240}, {3, 1800, 200, 1840, 240}});
+  addNet("confined", {{1, 200, 200, 240, 240}, {1, 1800, 200, 1840, 240}});
+  Constants constants;
+  constants.via_demand_enabled = false;
+  build(constants);
+  BonnRouteParams params;
+  params.capacity_model = 0;
+  params.phases = 1;
+  params.verbose = false;
+  std::vector<GRNet*> nets{nets_[0].get(), nets_[1].get()};
+  if (nets.front()->getName() != "flexible") {
+    std::swap(nets[0], nets[1]);
+  }
+  BonnRouteGlobal router(grid_.get(), nets, params, &logger_);
+  router.run();
+  BonnRouteTestPeer::exchangeTracks(router);
 }
 
 TEST_F(BonnRouteIssue38Test, CandidateDemandMatchesTreeAndMultiThreadExact)
