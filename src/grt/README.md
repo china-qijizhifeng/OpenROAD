@@ -102,7 +102,7 @@ VLSI Routing*, TODAES 18(2), 2013, Sections 2.1–2.5.
 | `capacity_single_tile_layers`, `capacity_single_tile_margin` | `2`, `0.25` | Layers above the lowest routable one, and the gcell growth fraction, available to single-gcell nets. |
 | `full_graph` | `0` | Search the whole grid instead of the expanded bounding box. |
 | `maze_cleanup` | `1` | Run CUGR maze routing and iterative rip-up and reroute after BonnRoute. |
-| `native_only` | `0` | Require BonnRoute tree construction for initial and incremental routing. Disables CUGR maze cleanup and reports an error if pattern routing would be needed. Does not change congestion acceptance. |
+| `native_only` | `0` | Require BonnRoute tree construction for initial and incremental routing. Disables CUGR maze cleanup and reports an error if pattern routing would be needed. After adopting existing routes, incremental routing can start from grid utilization without saved prices. Does not change congestion acceptance. |
 | `extra_space` | `0` (`1` in profiles `2013-reimpl` and `2021`) | Extra space assignment s(n, e) with the power and yield resources (Section 2.1, Fig. 1). |
 | `extra_space_step`, `extra_space_max` | `0.5`, `2.0` | Grid of extra-space values in tracks: 0, step, ..., max. |
 | `power_target`, `yield_target` | `1.0`, `1.0` | Bound of the power / yield resource as a multiple of its congestion-free value without extra space; a value `<= 0` drops the resource. |
@@ -166,6 +166,12 @@ against CUGR's capacity model. The estimator (`BonnRouteCapacity.h`) takes
 plain grid, track, blockage and pin data, so other global routers can use it.
 The single-gcell routes come from a shortest-path router on the track graph
 rather than BonnRoute's detailed router.
+
+When an ECO rebuilds the grid from existing wires or guides, the grid deducts
+obstacles and charges the adopted routes directly. With `overflow_passes`
+enabled, BonnRoute can move neighboring nets even for less than half a track
+of added overflow. To distinguish existing overload from new demand, use
+`set_debug_level GRT rrr 1` and inspect the incremental overflow report.
 
 The reuse bound
 preserves an oracle approximation factor only when that factor is valid for

@@ -331,6 +331,8 @@ void CUGR::clear()
   incremental_candidates_.clear();
   overflow_baseline_.clear();
   incremental_routing_ = false;
+  has_adopted_routes_ = false;
+  bonnroute_cugr_capacity_.clear();
   full_slack_update_done_ = false;
   parasitics_dirty_nets_.clear();
   bonnroute_dual_state_.reset();
@@ -340,15 +342,18 @@ void CUGR::clear()
 
 void CUGR::init(const int min_routing_layer,
                 const int max_routing_layer,
-                const odb::PtrSet<odb::dbNet>& clock_nets)
+                const odb::PtrSet<odb::dbNet>& clock_nets,
+                const bool adopting_routes)
 {
   clear();
   StageClock clock;
   constants_.min_routing_layer = min_routing_layer - 1;
   constants_.gcell_scale
       = bonnroute_ && bonnroute_params_ ? bonnroute_params_->gcell_scale : 1;
+  // After DR, adopted wires supply actual demand and there is no full
+  // BonnRoute estimation pass to replace the grid's obstacle deductions.
   constants_.skip_obstacle_capacity
-      = bonnroute_
+      = bonnroute_ && !adopting_routes
         && (!bonnroute_params_
             || (bonnroute_params_->capacity_model == 1
                 && !bonnroute_params_->compare_cugr_capacity));
@@ -1046,7 +1051,10 @@ std::vector<int> CUGR::relieveIncrementalOverflowBonnRoute()
 {
   const std::vector<int> rerouted = incremental_candidates_;
   std::vector<EdgeId> congested_edges = findCongestedEdges(rerouted);
-  if (congested_edges.empty() || totalOverflow() == 0) {
+  // totalOverflow() rounds each layer to whole tracks. A via pad alone
+  // can exceed the remaining headroom by a fraction of a track.
+  const bool weighted = bonnroute_params_->overflow_passes > 0;
+  if (congested_edges.empty() || (!weighted && totalOverflow() == 0)) {
     return {};
   }
   std::vector<char> is_candidate(gr_nets_.size(), 0);
@@ -1092,10 +1100,27 @@ std::vector<int> CUGR::relieveIncrementalOverflowBonnRoute()
     for (const int index : relief_batch) {
       saved.emplace_back(index, gr_nets_[index]->saveRoute());
     }
+    // Include the neighbors' original excess. On rejection restore their
+    // prices as well as the routing trees and selected access points.
+    std::vector<double> saved_prices;
+    if (weighted) {
+      congested_edges = findCongestedEdges(incremental_candidates_);
+      saved_prices = bonnroute_dual_state_->log_price;
+    }
     const double before = sumAddedOverflow(congested_edges);
     bonnRouteIncremental(relief_batch);
+    // A reroute can leave excess on an old edge or move it to a new one.
+    // Charge both, even if the new edge only touches a relief neighbor.
+    if (weighted) {
+      const auto next = findCongestedEdges(incremental_candidates_);
+      congested_edges.insert(congested_edges.end(), next.begin(), next.end());
+      utl::sort_and_unique(congested_edges);
+    }
     const double after = sumAddedOverflow(congested_edges);
     if (before - after <= kReliefTolerance) {
+      if (weighted) {
+        bonnroute_dual_state_->log_price.swap(saved_prices);
+      }
       for (const int index : relief_batch) {
         if (gr_nets_[index]->getRoutingTree()) {
           grid_graph_->removeTreeUsage(*gr_nets_[index]);
@@ -1109,7 +1134,8 @@ std::vector<int> CUGR::relieveIncrementalOverflowBonnRoute()
       }
       break;
     }
-    congested_edges = findCongestedEdges(rerouted);
+    congested_edges
+        = findCongestedEdges(weighted ? incremental_candidates_ : rerouted);
   }
   std::vector<int> moved;
   for (const auto& [index, tree] : added_trees) {
@@ -1416,17 +1442,21 @@ std::vector<odb::dbNet*> CUGR::route(bool incremental)
   }
 
   const bool use_bonnroute = bonnroute_ && !incremental;
-  const bool use_bonnroute_incr
-      = bonnroute_ && incremental && bonnroute_dual_state_
-        && bonnroute_dual_state_->valid
-        && (!bonnroute_params_ || bonnroute_params_->incremental_bonnroute);
   const bool native_only
       = bonnroute_ && bonnroute_params_ && bonnroute_params_->native_only;
+  // Rebuilding from detailed wires discards the full-route dual. Native
+  // ECOs can still start from the live utilization of the adopted grid.
+  const bool use_bonnroute_incr
+      = bonnroute_ && incremental
+        && ((bonnroute_dual_state_ && bonnroute_dual_state_->valid)
+            || (native_only && has_adopted_routes_))
+        && (!bonnroute_params_ || bonnroute_params_->incremental_bonnroute);
   if (native_only && incremental && !use_bonnroute_incr) {
     logger_->error(GRT,
                    763,
                    "Native BonnRoute incremental routing requires a previous "
-                   "BonnRoute solution and incremental_bonnroute enabled.");
+                   "BonnRoute solution or adopted routes, and "
+                   "incremental_bonnroute enabled.");
   }
   StageClock clock;
   double bonnroute_time = 0.0;
@@ -1529,6 +1559,28 @@ std::vector<odb::dbNet*> CUGR::route(bool incremental)
   }
 
   if (incremental) {
+    if (use_bonnroute_incr && logger_->debugCheck(GRT, "rrr", 1)) {
+      double initial = 0.0;
+      for (const auto& [edge, overflow] : overflow_baseline_) {
+        initial += overflow;
+      }
+      double total = 0.0;
+      double added = 0.0;
+      for (const auto& [edge, overflow] : grid_graph_->overflowedEdges()) {
+        total += overflow;
+        added += std::max(0.0, addedOverflow(edge));
+      }
+      debugPrint(logger_,
+                 GRT,
+                 "rrr",
+                 1,
+                 "BonnRoute incremental overflow: baseline {:.6f}, current "
+                 "{:.6f}, added {:.6f}, moved {} neighbors.",
+                 initial,
+                 total,
+                 added,
+                 moved.size());
+    }
     incremental_routing_ = false;
     incremental_candidates_.clear();
     verifyDemandConsistency("incremental");
@@ -3653,6 +3705,7 @@ void CUGR::adoptInitialRoutes(const std::vector<odb::dbNet*>& nets,
       failed++;
     }
   }
+  has_adopted_routes_ = from_wires > 0 || from_guides > 0;
 }
 
 void CUGR::removeNet(odb::dbNet* db_net)

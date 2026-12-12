@@ -563,6 +563,43 @@ TEST_F(BonnRouteIssue38Test, IncrementalBonnRouteRoutesDirtyNetsCleanly)
   EXPECT_THROW(cugr.route(/*incremental=*/true), std::runtime_error);
 }
 
+TEST_F(BonnRouteIssue38Test, NativeEcoRelievesFractionalOverflowAfterAdoption)
+{
+  // Adopt a wire occupying the last M2 track, as after detailed routing.
+  // There is no saved dual. A new single-cell stack needs 0.2 tracks on
+  // each of two M2 edges; the layer's integer overflow stays zero.
+  layers_[1]->setLayerAdjustment(0.95);
+  layers_[1]->setArea(40 * 340);
+  auto* wire
+      = addNet("wire", {{1, 200, 200, 240, 240}, {1, 7700, 200, 7740, 240}});
+  CUGR cugr(db_.get(), &logger_, nullptr, nullptr, nullptr);
+  cugr.setVerbose(false);
+  cugr.setCriticalNetsPercentage(0);
+  cugr.setBonnRoute(true);
+  ASSERT_TRUE(cugr.setBonnRouteParam("native_only", 1));
+  ASSERT_TRUE(cugr.setBonnRouteParam("overflow_passes", 12));
+  cugr.init(2, 4, {}, /*adopting_routes=*/true);
+  const GRoute original{GSegment(750, 750, 2, 8250, 750, 2)};
+  int wires, guides, failed;
+  cugr.adoptInitialRoutes({wire}, {original}, {nullptr}, wires, guides, failed);
+  ASSERT_EQ(wires, 1);
+  cugr.captureOverflowBaseline();
+  auto* stack
+      = addNet("stack", {{1, 3200, 200, 3240, 240}, {2, 3200, 200, 3240, 240}});
+  cugr.updateNet(stack);
+  const auto moved = cugr.route(true);
+  EXPECT_EQ(moved, std::vector<odb::dbNet*>{wire});
+  EXPECT_FALSE(cugr.getNetRoute(wire).empty());
+  for (const double overflow : cugr.edgeOverflows()) {
+    EXPECT_LE(overflow, 1e-9);
+  }
+  // Reinitializing without any adopted route must clear the permission
+  // to start from live demand alone.
+  cugr.init(2, 4, {}, /*adopting_routes=*/true);
+  cugr.updateNet(wire);
+  EXPECT_THROW(cugr.route(true), std::runtime_error);
+}
+
 TEST_F(BonnRouteIssue38Test, IncrementalBonnRouteRelocatesOverflowNeighbors)
 {
   // Narrow corridor on row 0 of M2/M4 via obstructions leaving ~1 track on

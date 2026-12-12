@@ -107,7 +107,8 @@ class CUGR
   ~CUGR();
   void init(int min_routing_layer,
             int max_routing_layer,
-            const odb::PtrSet<odb::dbNet>& clock_nets);
+            const odb::PtrSet<odb::dbNet>& clock_nets,
+            bool adopting_routes = false);
   // Reset per-session netlist state (like FastRouteCore::clear); Tcl-applied
   // configuration survives, and init() rebuilds design_/grid_graph_.
   void clear();
@@ -509,6 +510,7 @@ class CUGR
 
   // Suppresses the global parasitics re-estimate during incremental routing.
   bool incremental_routing_ = false;
+  bool has_adopted_routes_ = false;
   // True once route() has done its one full parasitics estimate.
   bool full_slack_update_done_ = false;
   // Nets rerouted since the last slack sweep re-estimated their parasitics.

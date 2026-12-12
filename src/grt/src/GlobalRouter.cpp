@@ -328,7 +328,8 @@ void GlobalRouter::initRoutingGrid(int min_routing_layer, int max_routing_layer)
 }
 
 std::vector<Net*> GlobalRouter::initCUGR(int min_routing_layer,
-                                         int max_routing_layer)
+                                         int max_routing_layer,
+                                         bool adopting_routes)
 {
   initRoutingGrid(min_routing_layer, max_routing_layer);
   // Propagate the global adjustment to per-layer values that CUGR reads from
@@ -353,7 +354,8 @@ std::vector<Net*> GlobalRouter::initCUGR(int min_routing_layer,
   }
   // Set before init so Design::read() gates its statistics on verbosity.
   cugr_->setVerbose(verbose_);
-  cugr_->init(min_routing_layer, max_routing_layer, clock_nets);
+  cugr_->init(
+      min_routing_layer, max_routing_layer, clock_nets, adopting_routes);
   return nets;
 }
 
@@ -859,7 +861,7 @@ void GlobalRouter::initEngineWithExistingRouting()
   int min_layer, max_layer;
   getMinMaxLayer(min_layer, max_layer);
   if (use_cugr_) {
-    initCUGR(min_layer, max_layer);
+    initCUGR(min_layer, max_layer, /*adopting_routes=*/true);
     // Adopt the existing routing into CUGR's demand, like FastRoute's
     // findNetsObstructions: real wires for detailed-routed nets, guide
     // routes otherwise. updateNet releases a net's demand on reroute.
