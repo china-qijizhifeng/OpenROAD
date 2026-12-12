@@ -1249,6 +1249,51 @@ bool BonnRouteDRImpl::pinShapes(const Term& term,
   return false;
 }
 
+// Pin access ignores corner spacing. Prefer another feasible access over
+// a lower pad next to a foreign corner on the same cell.
+bool BonnRouteDRImpl::pinViaCorner(const Term& term, const OutVia& v) const
+{
+  if (!term.inst_term) {
+    return false;
+  }
+  const auto* inst = term.inst_term->getInst();
+  const auto layer = v.def->getLayer1Num();
+  frCoord spacing = 0;
+  for (const auto* c : design_->getTech()
+                           ->getLayer(layer)
+                           ->getLef58CornerSpacingConstraints()) {
+    if (c->getCornerType() == frCornerTypeEnum::CONVEX) {
+      spacing = std::max(spacing, c->findMax());
+    }
+  }
+  if (spacing <= 0) {
+    return false;
+  }
+  const auto pad = frVia(v.def, v.point).getLayer1BBox();
+  odb::Rect box;
+  pad.bloat(spacing, box);
+  frRegionQuery::Objects<frBlockObject> objects;
+  design_->getRegionQuery()->query(box, layer, objects);
+  for (const auto& [r, obj] : objects) {
+    if (obj->typeId() == frcInstTerm) {
+      const auto* other = static_cast<const frInstTerm*>(obj);
+      if (other->getInst() != inst
+          || other->getNet() == term.inst_term->getNet()) {
+        continue;
+      }
+    } else if (obj->typeId() != frcInstBlockage
+               || static_cast<const frInstBlockage*>(obj)->getInst() != inst) {
+      continue;
+    }
+    const int dx = std::max(pad.xMin() - r.xMax(), r.xMin() - pad.xMax());
+    const int dy = std::max(pad.yMin() - r.yMax(), r.yMin() - pad.yMax());
+    if (dx > 0 && dy > 0 && std::max(dx, dy) < spacing) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool BonnRouteDRImpl::optionLegal(const AccessOption& option,
                               const int net,
                               const Worker* worker) const
@@ -1516,6 +1561,22 @@ void BonnRouteDRImpl::offTrackCatalogue(const int net,
           && (z_of_fr_[a.layer] >= 0 || a.via != nullptr)) {
         aps.push_back(a);
         pin.emplace_back(a.point, a.point);
+      }
+    }
+    // Apply the preference before shortest paths are deduplicated by
+    // their on-track target. Otherwise only the bad access may survive.
+    if (params_.repair_markers && aps.size() > 1) {
+      bool clean = false;
+      bool conflict = false;
+      for (auto& a : aps) {
+        a.corner = a.via && pinViaCorner(term, {a.via, a.point});
+        clean |= !a.corner;
+        conflict |= a.corner;
+      }
+      if (clean && conflict) {
+        for (auto& a : aps) {
+          a.preferred = !a.corner;
+        }
       }
     }
     if (aps.empty()) {

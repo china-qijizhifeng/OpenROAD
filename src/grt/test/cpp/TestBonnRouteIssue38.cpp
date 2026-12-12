@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,6 +36,27 @@ namespace grt {
 class BonnRouteTestPeer
 {
  public:
+  using Scratch = BonnRouteGlobal::Scratch;
+  static void blockAndRepair(BonnRouteGlobal& router, uint32_t edge)
+  {
+    auto& net = router.states_.at(0);
+    std::vector<double> demand(router.capacity_.size(), 0.0);
+    for (const auto& [r, d] : net.candidates.at(net.chosen).usage) {
+      demand[r] += d;
+    }
+    ASSERT_GE(demand[edge], 1.0);
+    router.capacity_[edge] = 0.0;
+    const auto prices = router.weight_;
+    const auto objective = router.objective_weight_;
+    router.repairOverflow(demand);
+    EXPECT_EQ(router.weight_, prices);
+    EXPECT_EQ(router.objective_weight_, objective);
+    EXPECT_EQ(demand[edge], 0.0);
+    for (const auto& [r, d] : net.candidates.at(net.chosen).usage) {
+      demand[r] -= d;
+    }
+    EXPECT_TRUE(std::ranges::all_of(demand, [](double d) { return d == 0; }));
+  }
   static std::vector<std::pair<uint32_t, double>> usage(
       const BonnRouteGlobal& router,
       int index)
@@ -133,6 +155,46 @@ class BonnRouteIssue38Test : public testing::Test
   std::unique_ptr<GridGraph> grid_;
   std::vector<std::unique_ptr<GRNet>> nets_;
 };
+
+TEST(BonnRoutePath, ViaStateRevisitStillConnectsToTree)
+{
+  // Backtrace 4 -> 3 (via up) -> 2 -> 3 (via down) -> 1 -> tree.
+  // Stopping on the repeated vertex would leave a disconnected cycle.
+  BonnRouteTestPeer::Scratch scratch;
+  scratch.epoch = 3;
+  scratch.tree_stamp = {3, 0, 0, 0, 0};
+  scratch.parent.resize(15, -1);
+  scratch.parent[12] = 10;
+  scratch.parent[10] = 6;
+  scratch.parent[6] = 11;
+  scratch.parent[11] = 3;
+  scratch.parent[3] = 0;
+  scratch.attachPath(12);
+  const std::vector<std::array<int64_t, 2>> expected{{4, 3}, {3, 1}, {1, 0}};
+  EXPECT_EQ(scratch.edges, expected);
+  EXPECT_EQ(scratch.added, (std::vector<int64_t>{4, 3, 1}));
+  EXPECT_NE(scratch.tree_stamp[2], scratch.epoch);
+  // A later branch at the discarded vertex must also reach the tree.
+  scratch.attachPath(6);
+  EXPECT_EQ(scratch.edges.back(), (std::array<int64_t, 2>{2, 3}));
+  EXPECT_EQ(scratch.edges.size(), scratch.edge_pins.size());
+}
+
+TEST_F(BonnRouteIssue38Test, OverflowRepairFindsDetourAndPreservesPrices)
+{
+  addNet("straight", {{1, 200, 200, 240, 240}, {1, 7700, 200, 7740, 240}});
+  build();
+  BonnRouteParams params;
+  params.phases = 1;
+  params.verbose = false;
+  params.capacity_model = 0;
+  ASSERT_TRUE(params.set("overflow_passes", 8));
+  std::vector<GRNet*> nets{nets_.front().get()};
+  BonnRouteGlobal router(grid_.get(), nets, params, &logger_);
+  router.run();
+  const auto edge = BonnRouteTestPeer::edgeIndex(router, 1, 2, 0);
+  BonnRouteTestPeer::blockAndRepair(router, edge);
+}
 
 TEST_F(BonnRouteIssue38Test, CandidateDemandMatchesTreeAndMultiThreadExact)
 {
@@ -310,7 +372,7 @@ TEST_F(BonnRouteIssue38Test, IncrementalBonnRouteRoutesDirtyNetsCleanly)
   ASSERT_TRUE(cugr.setBonnRouteParam("phases", 10));
   ASSERT_TRUE(cugr.setBonnRouteParam("incremental_bonnroute", 1));
   ASSERT_TRUE(cugr.setBonnRouteParam("incremental_phases", 10));
-  ASSERT_TRUE(cugr.setBonnRouteParam("maze_cleanup", 0));
+  ASSERT_TRUE(cugr.setBonnRouteParam("native_only", 1));
   cugr.init(2, 4, {});
   cugr.route(/*incremental=*/false);
   EXPECT_EQ(cugr.totalOverflow(), 0);
@@ -338,6 +400,12 @@ TEST_F(BonnRouteIssue38Test, IncrementalBonnRouteRoutesDirtyNetsCleanly)
   cugr.route(/*incremental=*/true);
   EXPECT_EQ(cugr.totalOverflow(), 0);
   EXPECT_FALSE(cugr.getNetRoute(dirty3).empty());
+
+  // The same call must not silently switch to pattern routing when the
+  // native incremental engine is disabled.
+  ASSERT_TRUE(cugr.setBonnRouteParam("incremental_bonnroute", 0));
+  cugr.updateNet(dirty3);
+  EXPECT_THROW(cugr.route(/*incremental=*/true), std::runtime_error);
 }
 
 TEST_F(BonnRouteIssue38Test, IncrementalBonnRouteRelocatesOverflowNeighbors)

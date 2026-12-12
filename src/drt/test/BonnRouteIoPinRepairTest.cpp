@@ -2,6 +2,7 @@
 // Copyright (c) 2026, The OpenROAD Authors
 
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -12,11 +13,13 @@
 #include "db/obj/frBTerm.h"
 #include "db/obj/frBlock.h"
 #include "db/obj/frBoundary.h"
+#include "db/obj/frMarker.h"
 #include "db/obj/frNet.h"
 #include "db/obj/frShape.h"
 #include "db/tech/frConstraint.h"
 #include "db/tech/frLayer.h"
 #include "fixture.h"
+#include "gc/FlexGC.h"
 #include "gtest/gtest.h"
 
 namespace drt {
@@ -50,6 +53,21 @@ class IoPinRepairTest : public Fixture
     design->getTopBlock()->addTerm(std::move(term));
   }
 
+  std::list<std::unique_ptr<frMarker>> checkGeometry()
+  {
+    FlexGCWorker checker(design->getTech(), logger.get(), router_cfg.get());
+    const odb::Rect box(0, 0, 5000, 5000);
+    checker.setDrcBox(box);
+    checker.setExtBox(box);
+    checker.init(design.get());
+    checker.main();
+    std::list<std::unique_ptr<frMarker>> markers;
+    for (const auto& marker : checker.getMarkers()) {
+      markers.push_back(std::make_unique<frMarker>(*marker));
+    }
+    return markers;
+  }
+
   int64_t area(const frNet* net)
   {
     std::vector<br::Box> boxes;
@@ -64,6 +82,49 @@ class IoPinRepairTest : public Fixture
     return br::unionArea(boxes);
   }
 };
+
+TEST_F(IoPinRepairTest, NativeAreaPatchFitsAsymmetricGap)
+{
+  frNet* net = makeNet("internal");
+  net->setHasInitialRouting(true);
+  makePathsegExt(net, 2, {1000, 1000}, {1010, 1000});
+  // After 100 spacing, only [930,1130] is free. Neither a centered
+  // extension nor a one-sided extension fits.
+  makePathsegExt(makeNet("left"), 2, {400, 1000}, {780, 1000});
+  makePathsegExt(makeNet("right"), 2, {1280, 1000}, {1700, 1000});
+  initRegionQuery();
+  const auto before = checkGeometry();
+  ASSERT_EQ(before.size(), 1);
+  ASSERT_EQ(
+      br::repairMarkers(design.get(), logger.get(), router_cfg.get(), before),
+      1);
+  ASSERT_EQ(net->getPatchWires().size(), 1);
+  EXPECT_EQ(net->getPatchWires().front()->getBBox(),
+            odb::Rect(930, 950, 1130, 1050));
+  EXPECT_TRUE(checkGeometry().empty());
+}
+
+TEST_F(IoPinRepairTest, NativeAreaPatchRollsBackWhenSurrounded)
+{
+  frNet* net = makeNet("internal");
+  net->setHasInitialRouting(true);
+  makePathsegExt(net, 2, {1000, 1000}, {1010, 1000});
+  makePathsegExt(makeNet("left"), 2, {400, 1000}, {790, 1000});
+  makePathsegExt(makeNet("right"), 2, {1210, 1000}, {1700, 1000});
+  makePathsegExt(makeNet("top"), 2, {930, 1210}, {1070, 1210});
+  makePathsegExt(makeNet("bottom"), 2, {930, 790}, {1070, 790});
+  initRegionQuery();
+  const auto before = checkGeometry();
+  ASSERT_EQ(before.size(), 1);
+  EXPECT_EQ(
+      br::repairMarkers(design.get(), logger.get(), router_cfg.get(), before),
+      0);
+  EXPECT_TRUE(net->getPatchWires().empty());
+  const auto after = checkGeometry();
+  ASSERT_EQ(after.size(), 1);
+  EXPECT_EQ(before.front()->getBBox(), after.front()->getBBox());
+  EXPECT_EQ(before.front()->getConstraint(), after.front()->getConstraint());
+}
 
 TEST_F(IoPinRepairTest, PreservesRoutedWiresAndIsIdempotent)
 {

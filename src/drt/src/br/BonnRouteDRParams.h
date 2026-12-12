@@ -480,6 +480,12 @@ struct BonnRouteDRParams
   int speculative_ripup = 0;
   // Skip that phase when more than this percentage of the nets failed.
   int final_ripup_max_share = 2;
+  // Bounded, cross-partition recovery of the last unresolved connections.
+  int conflict_passes = 0;
+  // 0: conventional cleanup, 1: accept a clean native solution, 2: require it.
+  int native_closure = 0;
+  // Check local via and same-net metal repairs against the geometry checker.
+  bool repair_markers = false;
   // Catalogue paths start at the pin's OpenROAD access points (1) or
   // anywhere on the pin (0, as in the paper). FlexDR's clean-up needs every
   // pin contact at an access point, so 0 is incompatible with it (see
@@ -627,6 +633,7 @@ struct BonnRouteDRParams
   int profile = 0;
 
   bool set(const std::string& name, double value);
+  bool operator==(const BonnRouteDRParams&) const = default;
   void applyProfile(int which);
   const char* profileName() const;
 };

@@ -324,6 +324,7 @@ class CUGR
   void patternRoute(std::vector<int>& net_indices);
   void bonnRoute(std::vector<int>& net_indices);
   void bonnRouteIncremental(std::vector<int>& net_indices);
+  void completeBonnRoute(const std::vector<GRNet*>& nets);
   std::vector<int> relieveIncrementalOverflowBonnRoute();
   int fineCellIndex(int dimension, int coord) const;
   void reportBonnRouteCapacityOverflow() const;

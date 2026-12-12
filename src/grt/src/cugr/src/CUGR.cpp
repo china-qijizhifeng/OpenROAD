@@ -976,18 +976,7 @@ void CUGR::bonnRoute(std::vector<int>& net_indices)
           {space.net, space.tree, bonnroute::encodeExtraSpace(fine_edges)});
     }
   }
-  // Nets without a BonnRoute tree fall back to pattern routing.
-  for (GRNet* net : nets) {
-    if (net->getRoutingTree() != nullptr) {
-      continue;
-    }
-    PatternRoute pattern_route(
-        net, grid_graph_.get(), stt_builder_, constants_, logger_);
-    pattern_route.constructSteinerTree();
-    pattern_route.constructRoutingDAG();
-    pattern_route.run();
-    grid_graph_->addTreeUsage(net->getRoutingTree(), net->getNdrCosts());
-  }
+  completeBonnRoute(nets);
   debugNetTopology(CugrStage::patternRoute, 0);
 }
 
@@ -1027,10 +1016,22 @@ void CUGR::bonnRouteIncremental(std::vector<int>& net_indices)
   }
   BonnRouteGlobal router(grid_graph_.get(), nets, params, logger_);
   router.runIncremental(*bonnroute_dual_state_);
+  completeBonnRoute(nets);
+}
+
+void CUGR::completeBonnRoute(const std::vector<GRNet*>& nets)
+{
   // Nets without a BonnRoute tree fall back to pattern routing.
   for (GRNet* net : nets) {
     if (net->getRoutingTree() != nullptr) {
       continue;
+    }
+    if (bonnroute_params_->native_only) {
+      logger_->error(
+          GRT,
+          764,
+          "BonnRoute found no tree for {}. Pattern fallback disabled.",
+          net->getName());
     }
     PatternRoute pattern_route(
         net, grid_graph_.get(), stt_builder_, constants_, logger_);
@@ -1419,6 +1420,14 @@ std::vector<odb::dbNet*> CUGR::route(bool incremental)
       = bonnroute_ && incremental && bonnroute_dual_state_
         && bonnroute_dual_state_->valid
         && (!bonnroute_params_ || bonnroute_params_->incremental_bonnroute);
+  const bool native_only
+      = bonnroute_ && bonnroute_params_ && bonnroute_params_->native_only;
+  if (native_only && incremental && !use_bonnroute_incr) {
+    logger_->error(GRT,
+                   763,
+                   "Native BonnRoute incremental routing requires a previous "
+                   "BonnRoute solution and incremental_bonnroute enabled.");
+  }
   StageClock clock;
   double bonnroute_time = 0.0;
   double congested_time = 0.0;
@@ -1460,9 +1469,10 @@ std::vector<odb::dbNet*> CUGR::route(bool incremental)
   debugPass("stage 3");
   // maze_cleanup=0 keeps the BonnRoute result exactly: no CUGR maze stage
   // and no iterative rip-up and reroute.
-  const bool cugr_cleanup = (!use_bonnroute && !use_bonnroute_incr)
-                            || !bonnroute_params_
-                            || bonnroute_params_->maze_cleanup;
+  const bool cugr_cleanup
+      = !native_only
+        && ((!use_bonnroute && !use_bonnroute_incr) || !bonnroute_params_
+            || bonnroute_params_->maze_cleanup);
   if (cugr_cleanup) {
     if (verbose_ && !net_indices.empty()) {
       logger_->report("Stage 4: Maze routing on sparsified graph.");

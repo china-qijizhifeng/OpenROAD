@@ -43,7 +43,7 @@ double BonnRouteGlobal::wireCost(const int layer,
                                  const double factor) const
 {
   return objectiveWeight() * wireObjective(layer, x, y)
-         + price(edgeIndex(layer, x, y)) * factor;
+         + demandCost(edgeIndex(layer, x, y), factor);
 }
 
 double BonnRouteGlobal::padCost(const int layer,
@@ -108,12 +108,42 @@ double BonnRouteGlobal::padCostQuotient(const int layer,
   if (flank.lower) {
     const int lx = direction == MetalLayer::H ? x - 1 : x;
     const int ly = direction == MetalLayer::H ? y : y - 1;
-    cost += price(edgeIndex(layer, lx, ly)) * demand;
+    cost += demandCost(edgeIndex(layer, lx, ly), demand);
   }
   if (flank.higher) {
-    cost += price(edgeIndex(layer, x, y)) * demand;
+    cost += demandCost(edgeIndex(layer, x, y), demand);
   }
   return cost;
+}
+
+void BonnRouteGlobal::Scratch::attachPath(int64_t node)
+{
+  // Do not mark vertices until reaching the existing tree. The parent
+  // chain can revisit a vertex in a different via state; stopping there
+  // would discard the part that connects this branch to the tree.
+  added.clear();
+  while (tree_stamp[node / 3] != epoch) {
+    added.push_back(node / 3);
+    node = parent[node];
+  }
+  // Erase cycles in the projected path. Only its surviving vertices
+  // become sources for the next connection.
+  size_t kept = 0;
+  for (const auto vertex : added) {
+    if (tree_stamp[vertex] == epoch) {
+      while (added[kept - 1] != vertex) {
+        tree_stamp[added[--kept]] = 0;
+      }
+    } else {
+      tree_stamp[vertex] = epoch;
+      added[kept++] = vertex;
+    }
+  }
+  added.resize(kept);
+  for (size_t i = 0; i < kept; ++i) {
+    edges.push_back({added[i], i + 1 < kept ? added[i + 1] : node / 3});
+    edge_pins.push_back(-1);
+  }
 }
 
 // Algorithm 1 under the current prices. Search states are (vertex, how a
@@ -459,16 +489,7 @@ BonnRouteGlobal::OracleResult BonnRouteGlobal::oracleImpl(
       // Algorithm 1, step 5: add the path to the tree, then let the pins
       // it reached join with all their vertices.
       last_connection_cost = d;
-      int64_t cur = node;
-      added.clear();
-      while (scratch.tree_stamp[cur / 3] != scratch.epoch) {
-        const int64_t p = scratch.parent[cur];
-        edges.push_back({cur / 3, p / 3});
-        edge_pins.push_back(-1);
-        scratch.tree_stamp[cur / 3] = scratch.epoch;
-        added.push_back(cur / 3);
-        cur = p;
-      }
+      scratch.attachPath(node);
       if (segments != nullptr) {
         uint64_t key = 1469598103934665603ULL;
         for (const int64_t v : added) {

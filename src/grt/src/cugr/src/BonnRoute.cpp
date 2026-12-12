@@ -451,6 +451,130 @@ void BonnRouteGlobal::reportCapacities() const
   }
 }
 
+// Resource sharing optimizes fractional usage. A nearly feasible solution
+// can still have a few saturated edges for which none of the sampled trees
+// is a good integral choice. Search just those nets at snapshot prices,
+// then accept in net order against the live demand. Keep the dual state
+// for incremental routing independent of these temporary costs.
+void BonnRouteGlobal::repairOverflow(std::vector<double>& demand)
+{
+  if (use_space_) {
+    return;
+  }
+  const int threads = std::max(1, params_.threads);
+  std::vector<Scratch> scratch(threads);
+  std::vector<double> prices;
+  const double saved_objective = objective_weight_;
+  const bool saved_landmarks = landmarks_valid_;
+  const auto saved_min = min_weight_;
+  for (int pass = 0; pass < params_.overflow_passes; ++pass) {
+    std::vector<int> active;
+    for (int index : order_) {
+      const NetState& net = states_[index];
+      if (net.chosen >= 0
+          && std::ranges::any_of(
+              net.candidates[net.chosen].usage, [&](const auto& edge) {
+                return demand[edge.first] > capacity_[edge.first] + 1e-9;
+              })) {
+        active.push_back(index);
+      }
+    }
+    if (active.empty()) {
+      break;
+    }
+    if (pass == 0) {
+      prices = weight_;
+      objective_weight_ = 1.0;
+      // The previous landmark bounds do not apply at the new prices.
+      landmarks_valid_ = false;
+      min_weight_ = {0.0, 0.0};
+    }
+    // In the sparse tail each search can see the actual slack after
+    // removing its own tree. In particular, a saturated edge already
+    // used by the net is not necessarily expensive for it to keep.
+    const bool live
+        = marginal_penalty_ > 0.0 || (pass >= 2 && active.size() <= 256);
+    const double penalty = std::max(1.0, params_.via_weight)
+                           * (live ? (32 << std::min(pass, 8)) : pass + 1);
+    auto reprice = [&](size_t r) {
+      const double slack = capacity_[r] - demand[r];
+      if (marginal_penalty_ > 0.0) {
+        weight_[r] = std::max(0.0, slack);
+        return;
+      }
+      weight_[r] = slack < -1e-9 ? 4 * penalty
+                   : slack < 1.0 ? penalty * (1.0 - slack)
+                                 : 0.0;
+    };
+    for (size_t r = 0; r < demand.size(); ++r) {
+      reprice(r);
+    }
+    std::vector<OracleResult> trial(active.size());
+    if (!live) {
+#pragma omp parallel for num_threads(threads) schedule(dynamic, 8)
+      for (int i = 0; i < static_cast<int>(active.size()); ++i) {
+        trial[i] = oracle(
+            states_[active[i]], scratch[omp_get_thread_num()], false, false);
+      }
+    }
+    auto change = [&](const auto& usage, double factor) {
+      double delta = 0;
+      for (const auto& [r, d] : usage) {
+        const double excess = demand[r] - capacity_[r];
+        delta += std::max(0.0, excess + factor * d) - std::max(0.0, excess);
+        demand[r] += factor * d;
+        if (live) {
+          reprice(r);
+        }
+      }
+      return delta;
+    };
+    int accepted = 0;
+    for (size_t i = 0; i < active.size(); ++i) {
+      NetState& net = states_[active[i]];
+      const auto& old = net.candidates[net.chosen].usage;
+      const double removed = change(old, -1.0);
+      OracleResult& result = trial[i];
+      if (live && removed < -1e-9) {
+        result = oracle(net, scratch.front(), false, false);
+      }
+      if (result.ok && result.known != net.chosen) {
+        const auto& next = resultUsage(net, result);
+        if (removed + change(next, 1.0) < -1e-9) {
+          net.chosen = storeResult(net, std::move(result));
+          ++accepted;
+          continue;
+        }
+        change(next, -1.0);
+      }
+      change(old, 1.0);
+    }
+    if (params_.verbose) {
+      logger_->report("BonnRoute overflow pass {}: {} nets, {} improved.",
+                      pass + 1,
+                      active.size(),
+                      accepted);
+    }
+    if (accepted == 0) {
+      if (marginal_penalty_ > 0.0 || active.size() > 256) {
+        break;
+      }
+      if (live) {
+        // Pricing every pad like a wire can strand sub-track overflow.
+        // On a plateau, charge the excess for each actual resource use.
+        marginal_penalty_ = penalty;
+      }
+    }
+  }
+  marginal_penalty_ = 0.0;
+  if (!prices.empty()) {
+    weight_.swap(prices);
+    objective_weight_ = saved_objective;
+    landmarks_valid_ = saved_landmarks;
+    min_weight_ = saved_min;
+  }
+}
+
 void BonnRouteGlobal::roundAndRepair()
 {
   std::vector<double> demand(capacity_.size(), 0.0);
@@ -579,6 +703,10 @@ void BonnRouteGlobal::roundAndRepair()
     logger_->report("BonnRoute re-choose: {} candidate changes.", changes);
   }
   report("after re-choose");
+  if (params_.overflow_passes > 0) {
+    repairOverflow(demand);
+    report("after overflow repair");
+  }
 
   if (params_.objective_polish_passes > 0) {
     int polish_changes = 0;
@@ -705,7 +833,7 @@ void BonnRouteGlobal::commit()
   if (use_space_) {
     trimAndExportSpace();
   }
-  if (failed > 0) {
+  if (failed > 0 && !params_.native_only) {
     logger_->warn(GRT,
                   760,
                   "BonnRoute found no route for {} nets; they fall back to "

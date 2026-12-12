@@ -109,7 +109,7 @@ class TritonRoute : public PinAccessService
   }
 
   int main();
-  void endFR();
+  void endFR(bool native_closed = false);
   void pinAccess(const std::vector<odb::dbInst*>& target_insts
                  = std::vector<odb::dbInst*>());
   void stepDR(int size,
@@ -296,7 +296,8 @@ class TritonRoute : public PinAccessService
   // Some layer of the technology has an antenna rule (check_antennas /
   // repair_antennas can follow detailed routing).
   bool techHasAntennaRules() const;
-  void dr(bool dr_obj_initialized = false);
+  // True if BonnRoute passed the final checks without a FlexDR search.
+  bool dr(bool dr_obj_initialized = false);
   void applyUpdates(const std::vector<std::vector<drUpdate>>& updates);
   void getDRCMarkers(std::list<std::unique_ptr<frMarker>>& markers,
                      const odb::Rect& requiredDrcBox);

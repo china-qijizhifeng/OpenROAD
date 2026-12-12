@@ -85,6 +85,9 @@ VLSI Routing*, TODAES 18(2), 2013, Sections 2.1–2.5.
 | `threads` | OpenROAD thread count | Number of parallel oracle workers. |
 | `seed` | `1` | Randomized-rounding seed. |
 | `repair_passes` | `8` | Candidate re-selection passes after rounding. |
+| `early_stop` | `0` | Stop resource sharing on convergence after at least `min_phases` phases (default 25). |
+| `goal_target_boxes` | `0` | Use per-terminal target boxes for the goal-oriented search. |
+| `overflow_passes` | `0` | Up to 16 passes after re-selection. Generate new trees only for nets touching overloaded edges, committing in net order only if total overflow decreases. Small remaining sets are repriced after removing each net's own usage. Skipped when extra space is active. Does not disable CUGR cleanup. |
 | `pin_sets` | `1` | Represent each pin by the cells of its access points (its shape cells if it has none), joined by zero-cost pin connections (Sections 2.1–2.2); `0` uses CUGR's pre-selected cell. |
 | `capacity_model` | `1` | Edge capacities: `1` estimates them as in Section 2.5; `0` keeps CUGR's capacity model. |
 | `profile` | `0` | Algorithm profile, also set by `set_bonnroute_profile`: `0` = `2013-improved`, `1` = `2013-reimpl`, `2` = `2021` (GR as `2013-reimpl`; see the drt documentation). |
@@ -99,6 +102,7 @@ VLSI Routing*, TODAES 18(2), 2013, Sections 2.1–2.5.
 | `capacity_single_tile_layers`, `capacity_single_tile_margin` | `2`, `0.25` | Layers above the lowest routable one, and the gcell growth fraction, available to single-gcell nets. |
 | `full_graph` | `0` | Search the whole grid instead of the expanded bounding box. |
 | `maze_cleanup` | `1` | Run CUGR maze routing and iterative rip-up and reroute after BonnRoute. |
+| `native_only` | `0` | Require BonnRoute tree construction for initial and incremental routing. Disables CUGR maze cleanup and reports an error if pattern routing would be needed. Does not change congestion acceptance. |
 | `extra_space` | `0` (`1` in profiles `2013-reimpl` and `2021`) | Extra space assignment s(n, e) with the power and yield resources (Section 2.1, Fig. 1). |
 | `extra_space_step`, `extra_space_max` | `0.5`, `2.0` | Grid of extra-space values in tracks: 0, step, ..., max. |
 | `power_target`, `yield_target` | `1.0`, `1.0` | Bound of the power / yield resource as a multiple of its congestion-free value without extra space; a value `<= 0` drops the resource. |

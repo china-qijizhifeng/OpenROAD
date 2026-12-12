@@ -571,6 +571,9 @@ void BonnRouteDRImpl::main()
         tail_regens,
         ripup_regens);
   }
+  if (params_.conflict_passes > 0) {
+    repairConflicts(failed_first);
+  }
   if (params_.keep_partial) {
     int64_t commits = 0;
     int64_t resumes = 0;

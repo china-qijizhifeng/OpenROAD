@@ -3653,13 +3653,15 @@ void probeAfterIteration(const frDesign* design,
 
 }  // namespace
 
-int FlexDR::main()
+int FlexDR::main(const bool initial_routing_prepared)
 {
   ProfileTask profile("DR:main");
   auto reporter = logger_->progress()->startIterationReporting(
       "detailed routing", std::min(64, router_cfg_->END_ITERATION), {});
 
-  init();
+  if (!initial_routing_prepared) {
+    init();
+  }
   incremental_changed_regions_.reset();
   iter0_full_checked_ = false;
   if (const auto& regions = router_->getIncrementalChangedRegions();
@@ -3704,7 +3706,8 @@ int FlexDR::main()
       break;
     }
   }
-  if (initial_routing_cleanup_.normalize_initial_routing && incremental
+  if (!initial_routing_prepared
+      && initial_routing_cleanup_.normalize_initial_routing && incremental
       && iter_ == 0 && num_db_markers == 0) {
     normalizeInitialRouting();
   }

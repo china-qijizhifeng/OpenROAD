@@ -183,7 +183,10 @@ class FlexDR
   frRegionQuery* getRegionQuery() const { return design_->getRegionQuery(); }
   // others
   void init();
-  int main();
+  // Connectivity check over the nets with initial routing before
+  // iteration 0; drops the Recheck markers it leaves.
+  void normalizeInitialRouting();
+  int main(bool initial_routing_prepared = false);
   void searchRepair(const SearchRepairArgs& args);
   void end(bool done = false);
   static constexpr int kAdaptiveMinInitialDrvs = 700;
@@ -317,9 +320,6 @@ class FlexDR
   void reportIterationViolations() const;
   // Records the extended boxes of workers that changed the design in
   // changed_regions when it is not null.
-  // Connectivity check over the nets with initial routing before
-  // iteration 0; drops the Recheck markers it leaves.
-  void normalizeInitialRouting();
   void endWorkersBatch(
       std::vector<std::unique_ptr<FlexDRWorker>>& workers_batch,
       ChangedRegionIndex* changed_regions = nullptr);
