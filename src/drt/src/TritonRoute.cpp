@@ -999,6 +999,10 @@ bool TritonRoute::dr(const bool dr_obj_initialized)
       frList<std::unique_ptr<frMarker>> markers;
       getDRCMarkers(markers, block->getBBox());
       violations = markers.size();
+      if (violations != 0 && bonnroute_params_->native_closure == 2
+          && !router_cfg_->DRC_RPT_FILE.empty()) {
+        reportDRC(router_cfg_->DRC_RPT_FILE, markers, "DRC");
+      }
       if (violations == 0) {
         logger_->report(
             "BonnRoute native closure: connected, zero DRC markers; "

@@ -113,7 +113,8 @@ class CUGR
   // configuration survives, and init() rebuilds design_/grid_graph_.
   void clear();
   // Returns the nets an incremental route also moved to relieve overflow.
-  std::vector<odb::dbNet*> route(bool incremental);
+  std::vector<odb::dbNet*> route(bool incremental,
+                                 bool pin_access_updated = true);
   // Takes the current overflow as the reference the overflow relief keeps.
   void captureOverflowBaseline();
   // Keeps the overflow relief off a net whose pins here are out of date.
@@ -326,7 +327,7 @@ class CUGR
   void bonnRoute(std::vector<int>& net_indices);
   void bonnRouteIncremental(std::vector<int>& net_indices);
   void completeBonnRoute(const std::vector<GRNet*>& nets);
-  std::vector<int> relieveIncrementalOverflowBonnRoute();
+  std::vector<int> relieveIncrementalOverflowBonnRoute(bool pin_access_updated);
   int fineCellIndex(int dimension, int coord) const;
   void reportBonnRouteCapacityOverflow() const;
   void exportBonnRouteExtraSpace(bool incremental,

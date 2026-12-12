@@ -544,7 +544,9 @@ class GlobalRouter
                                 bool has_access_points);
   void updatePinAccessPoints();
   void updatePinAccessPoints(Net* net, odb::dbNet* db_net);
-  void findRoutingCugr(std::vector<Net*>& nets, bool incremental);
+  void findRoutingCugr(std::vector<Net*>& nets,
+                       bool incremental,
+                       bool pin_access_updated = true);
   void suggestAdjustment();
   void findFastRoutePins(Net* net,
                          std::vector<RoutePt>& pins_on_grid,
@@ -605,7 +607,8 @@ class GlobalRouter
   // incremental funcions
   std::vector<Net*> updateDirtyRoutes(bool save_guides = false,
                                       bool update_pin_access = true);
-  std::vector<Net*> updateDirtyRoutesCugr(bool save_guides);
+  std::vector<Net*> updateDirtyRoutesCugr(bool save_guides,
+                                          bool pin_access_updated);
   std::vector<Net*> updateDirtyRoutesFastRoute(bool save_guides);
   void mergeResults(NetRouteMap& routes);
   void updateDirtyNets(std::vector<Net*>& dirty_nets);

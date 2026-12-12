@@ -170,7 +170,9 @@ rather than BonnRoute's detailed router.
 When an ECO rebuilds the grid from existing wires or guides, the grid deducts
 obstacles and charges the adopted routes directly. With `overflow_passes`
 enabled, BonnRoute can move neighboring nets even for less than half a track
-of added overflow. To distinguish existing overload from new demand, use
+of added overflow after a pin access update. Intermediate timing trials with
+provisional pin locations retain the whole-track threshold for moving neighbors.
+To distinguish existing overload from new demand, use
 `set_debug_level GRT rrr 1` and inspect the incremental overflow report.
 
 The reuse bound

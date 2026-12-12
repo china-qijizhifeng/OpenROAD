@@ -587,7 +587,14 @@ TEST_F(BonnRouteIssue38Test, NativeEcoRelievesFractionalOverflowAfterAdoption)
   auto* stack
       = addNet("stack", {{1, 3200, 200, 3240, 240}, {2, 3200, 200, 3240, 240}});
   cugr.updateNet(stack);
-  const auto moved = cugr.route(true);
+  // A timing trial runs before legalization. Its provisional pin centers
+  // must not displace the wire just to eliminate fractional overflow.
+  EXPECT_TRUE(cugr.route(true, /*pin_access_updated=*/false).empty());
+  EXPECT_EQ(cugr.totalOverflow(), 0);
+  const auto trial = cugr.edgeOverflows();
+  EXPECT_NEAR(*std::ranges::max_element(trial), 0.2, 1e-9);
+  cugr.updateNet(stack);
+  const auto moved = cugr.route(true, /*pin_access_updated=*/true);
   EXPECT_EQ(moved, std::vector<odb::dbNet*>{wire});
   EXPECT_FALSE(cugr.getNetRoute(wire).empty());
   for (const double overflow : cugr.edgeOverflows()) {

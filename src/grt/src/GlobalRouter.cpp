@@ -2295,10 +2295,13 @@ void GlobalRouter::updatePinAccessPoints()
 // CUGR analog of findRouting(): route, then export into routes_ in place so
 // incremental callers merge instead of replace. The mode is explicit since
 // is_incremental_ is unset on the IncrementalGRoute path.
-void GlobalRouter::findRoutingCugr(std::vector<Net*>& nets, bool incremental)
+void GlobalRouter::findRoutingCugr(std::vector<Net*>& nets,
+                                   bool incremental,
+                                   bool pin_access_updated)
 {
   // Nets CUGR moved to clear overflow need new routes and guides too.
-  const std::vector<odb::dbNet*> moved = cugr_->route(incremental);
+  const std::vector<odb::dbNet*> moved
+      = cugr_->route(incremental, pin_access_updated);
   if (incremental) {
     for (odb::dbNet* db_net : moved) {
       const auto it = db_net_map_.find(db_net);
@@ -7826,9 +7829,9 @@ std::vector<Net*> GlobalRouter::updateDirtyRoutes(bool save_guides,
     }
   }
 
-  std::vector<Net*> rerouted = use_cugr_
-                                   ? updateDirtyRoutesCugr(save_guides)
-                                   : updateDirtyRoutesFastRoute(save_guides);
+  std::vector<Net*> rerouted
+      = use_cugr_ ? updateDirtyRoutesCugr(save_guides, update_pin_access)
+                  : updateDirtyRoutesFastRoute(save_guides);
 
   updateDbCongestionTiles();
   return rerouted;
@@ -7879,7 +7882,8 @@ void GlobalRouter::updateDbCongestionTiles()
   }
 }
 
-std::vector<Net*> GlobalRouter::updateDirtyRoutesCugr(bool save_guides)
+std::vector<Net*> GlobalRouter::updateDirtyRoutesCugr(bool save_guides,
+                                                      bool pin_access_updated)
 {
   cugr_->setVerbose(false);
   std::vector<Net*> dirty_nets;
@@ -7930,7 +7934,7 @@ std::vector<Net*> GlobalRouter::updateDirtyRoutesCugr(bool save_guides)
   }
 
   dirty_nets_.clear();
-  findRoutingCugr(dirty_nets, /*incremental=*/true);
+  findRoutingCugr(dirty_nets, /*incremental=*/true, pin_access_updated);
   // Restored nets keep their guide-derived route; sync pins to the access
   // points restoreNetRoute recorded so later dirty rounds compare cleanly.
   for (odb::dbNet* db_net : restored_nets) {

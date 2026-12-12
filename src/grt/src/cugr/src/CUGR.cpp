@@ -1047,13 +1047,17 @@ void CUGR::completeBonnRoute(const std::vector<GRNet*>& nets)
   }
 }
 
-std::vector<int> CUGR::relieveIncrementalOverflowBonnRoute()
+std::vector<int> CUGR::relieveIncrementalOverflowBonnRoute(
+    const bool pin_access_updated)
 {
   const std::vector<int> rerouted = incremental_candidates_;
   std::vector<EdgeId> congested_edges = findCongestedEdges(rerouted);
   // totalOverflow() rounds each layer to whole tracks. A via pad alone
   // can exceed the remaining headroom by a fraction of a track.
-  const bool weighted = bonnroute_params_->overflow_passes > 0;
+  // During timing trials the resizer routes from provisional pin centers.
+  // Avoid moving clean neighbors for fractional demand at those locations.
+  const bool weighted
+      = pin_access_updated && bonnroute_params_->overflow_passes > 0;
   if (congested_edges.empty() || (!weighted && totalOverflow() == 0)) {
     return {};
   }
@@ -1396,7 +1400,7 @@ double CUGR::mazeRoute(std::vector<int>& net_indices,
   return overflow_change;
 }
 
-std::vector<odb::dbNet*> CUGR::route(bool incremental)
+std::vector<odb::dbNet*> CUGR::route(bool incremental, bool pin_access_updated)
 {
   // The incremental scope comes exclusively from nets_to_route_; without it
   // the fallback below would treat the whole design as dirty.
@@ -1476,7 +1480,8 @@ std::vector<odb::dbNet*> CUGR::route(bool incremental)
   } else if (use_bonnroute_incr) {
     bonnRouteIncremental(net_indices);
     bonnroute_time = clock.lap();
-    bonnroute_moved_indices = relieveIncrementalOverflowBonnRoute();
+    bonnroute_moved_indices
+        = relieveIncrementalOverflowBonnRoute(pin_access_updated);
     updateCongestedNets(net_indices);
     congested_time += clock.lap();
     congested_after_bonnroute = net_indices.size();

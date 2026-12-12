@@ -306,6 +306,8 @@ detailed_route -bonnroute -output_drc route.rpt
 This still uses OpenROAD's grid, guide processing, pin access, track
 assignment, connectivity checker, geometry checker and database writer.
 Use `native_only 0`, `maze_cleanup 1` and `native_closure 1` for automatic fallback.
+If the final geometry check fails in strict mode, `-output_drc` records
+the remaining markers before the command raises an error.
 Check the final routing, DRC and antenna reports separately. A successful
 global route alone does not establish zero fractional edge overflow; inspect
 the BonnRoute overflow and congested-net reports as well.
